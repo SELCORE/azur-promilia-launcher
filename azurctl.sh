@@ -8,7 +8,7 @@
 #   ./azurctl.sh settings         설정 보기 / set <이름> <값> 으로 바꾸기
 #     metal_hud(0/1) retina(0/1) left_cmd_ctrl(0/1) minimize_plug(0/1) after_game(restore/quit/none) avx2(0/1)
 #     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_resolution(0/1) width height custom_fps(0/1) fps
-#     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게)
+#     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
 #           configure, link-game, import-crossover, game-direct, winecfg, shell,
@@ -402,7 +402,7 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse"
 setting_default() {
   case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
 }
@@ -416,7 +416,7 @@ cmd_set() { # key value
   local k="${1:?설정 이름}" v="${2:?값}"
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr|sem_reuse) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     width|height) [[ "$v" =~ ^[0-9]{3,5}$ ]] && [ "$v" -ge 640 ] || die "$k 는 640 이상의 숫자예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
@@ -727,6 +727,11 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # M5 Pro 필드에서 가만히 섰을 때 FPS 중간값이 64에서 67로 올랐어요. 인텔 맥에서는 아무 영향이 없어요.
   local avx=""
   [ "$(setting avx2)" = 1 ] && avx=1
+  # 세마포어 재사용 (런타임 p9의 Wine 9번 패치): 게임 메인 스레드가 쓰지 않고 닫는 세마포어를 Wine이 다시 써서
+  # 필드 FPS가 61에서 74로 올랐지만, 켠 날 게임이 장면 전환 뒤 멈춘 일이 한 번 있어서 기본은 꺼 둬요 (0.4.9).
+  # WINE_AZUR_SEMAPHORE_REUSE를 직접 주면 그 값이 이겨요.
+  local semreuse=0
+  [ "$(setting sem_reuse)" = 1 ] && semreuse=1
   # HDR (런타임 p8의 DXMT): 게임은 SDR로 그리고, DXMT가 맥의 HDR(EDR) 화면에 맞게 넓혀요.
   # 단계(hdr_peak 2/4/8)마다 밝은 부분의 최대 배수, 색 넓히기, 밝은 화면에서 흰색을 낮추는 한도가 함께 바뀌어요.
   local hdr="" hdr_peak="" hdr_sat="" hdr_pmin=""
@@ -743,6 +748,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   nohup env WINEPREFIX="$PREFIX" WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC=1 WINEESYNC=1 DXMT_LOG_PATH="$LOG_DIR" \
     DYLD_FALLBACK_LIBRARY_PATH="$WINE_DIR/lib:/usr/lib" MTL_HUD_ENABLED="$hud" DXMT_CONFIG="$dxmt_config" DXMT_LOG_LEVEL="${DXMT_LOG_LEVEL:-error}" \
     ${no_bundle:+AZUR_NO_APP_BUNDLE=1} ${avx:+ROSETTA_ADVERTISE_AVX=1} \
+    WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
 }

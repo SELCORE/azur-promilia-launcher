@@ -128,6 +128,8 @@ final class LauncherModel: ObservableObject {
     @Published var gameMode = true
     @Published var minimizePlug = true
     @Published var avx2 = true
+    /// 세마포어 재사용 (실험, 런타임 p9). 기본 꺼짐.
+    @Published var semReuse = false
     @Published var afterGame = "restore"
     @Published var batteryFps = true
     @Published var menuBar = true { didSet { if menuBar != oldValue { save("menu_bar", menuBar) } } }
@@ -505,6 +507,7 @@ final class LauncherModel: ObservableObject {
         gameMode = kv["game_mode"] != "0"
         minimizePlug = kv["minimize_plug"] != "0"
         avx2 = kv["avx2"] != "0"
+        semReuse = kv["sem_reuse"] == "1"
         afterGame = kv["after_game"] ?? "restore"
         batteryFps = kv["battery_fps"] != "0"
         menuBar = kv["menu_bar"] != "0"
@@ -1178,6 +1181,9 @@ struct SettingsPanel: View {
                         line
                         row("AVX2 명령어 (Rosetta)", "게임 일부(Unity Burst)가 더 빠른 코드로 돌아요. 필드 64 → 67 FPS. 자주 튕기면 꺼 보세요.",
                             $m.avx2, restart: true) { m.save("avx2", $0) }
+                        line
+                        row("세마포어 재사용 (실험)", "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 날 게임이 멈춘 일이 있어 기본은 꺼 뒀어요.",
+                            $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
                         line
                         row("Metal HUD", "게임 화면 위에 FPS와 GPU 정보를 보여 줘요.",
                             $m.metalHud, restart: true) { m.save("metal_hud", $0) }
