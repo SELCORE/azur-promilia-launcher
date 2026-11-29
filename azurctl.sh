@@ -16,6 +16,7 @@
 #           minimize-plug (넥슨 플러그 창 최소화. 게임이 켜지면 런처가 알아서 해요),
 #           play (넥슨 플러그를 켜고 로그인되면 바로 게임 실행), live (지금 상태 한 줄),
 #           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기)
+#           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
 # 내려받는 곳: 이 저장소의 GitHub 릴리스(직접 빌드한 Wine + DXMT 런타임), Microsoft(WebView2), 넥슨 공식 서버.
 set -euo pipefail
 
@@ -28,10 +29,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
-RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p8"
-RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p8"
+RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p9"
+RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p9"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
-RUNTIME_SHA256="f276a6807032be588cc0ee63471d8f8b14af620ddf1b2e0fb1f28cb9f0f2fee2"
+RUNTIME_SHA256="84f44a8cf32f74b707e03afa676a3c002d9fe5cf0fac0b49d79c524f9414c58c"
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
@@ -1023,6 +1024,139 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
   say "준비 완료. ./azurctl.sh plug 로 넥슨 플러그를 켜세요."
 }
 
+# ---- 런처 업데이트 ----
+# 이 저장소의 GitHub 릴리스에서 새 런처(zip)를 받아 바꿔요. 런처의 "업데이트" 버튼이 불러요.
+#   self-update --app <런처 .app> [--version X.Y.Z] [--wait-pid <런처 pid>]
+# 1. GitHub API에서 가장 최근 런처 릴리스와 zip의 sha256(GitHub가 올라간 파일로 계산한 값)을 받아요.
+# 2. zip을 받아 sha256을 맞춰 보고, 풀어서 번들 ID, 버전, 코드 서명이 맞는지 봐요.
+# 3. --wait-pid가 있으면 그 런처가 꺼진 뒤에 바꾸고 다시 열어요. 런처가 꺼질 때 같이 꺼지지 않게 launchd 작업으로 돌려요.
+#    없으면 바로 바꿔요(터미널에서 쓸 때). 바꾸다 실패하면 원래 앱으로 되돌려요.
+# 결과는 .update/result에 남겨요. 새 런처가 켜질 때 읽어서 알려 주고, 그때는 "열면 바로 게임 시작"을 건너뛰어요.
+UPDATE_REPO="SELCORE/azur-promilia-launcher"
+UPDATE_ASSET="Azur-Promilia-Launcher.zip"
+UPDATE_DIR="$APP_HOME/.update"
+LAUNCHER_ID="local.azur-promilia-launcher"
+
+version_newer() { # <a> <b>: a가 b보다 새 버전이면 참
+  python3 -I -c '
+import sys
+p = lambda s: [int(x) if x.isdigit() else 0 for x in s.split(".")]
+a, b = p(sys.argv[1]), p(sys.argv[2]); n = max(len(a), len(b))
+sys.exit(0 if a + [0] * (n - len(a)) > b + [0] * (n - len(b)) else 1)' "$1" "$2"
+}
+
+plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
+
+cmd_self_update() {
+  local app="" want="" wait_pid="" cur info ver sha url got new label relaunch=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --app) app="${2:-}"; shift 2 ;;
+      --version) want="${2:-}"; shift 2 ;;
+      --wait-pid) wait_pid="${2:-}"; shift 2 ;;
+      *) die "모르는 옵션이에요: $1" ;;
+    esac
+  done
+  [ -n "$app" ] && [ -f "$app/Contents/Info.plist" ] || die "런처 앱 위치를 --app 으로 알려 주세요."
+  app="$(cd "$app" && pwd -P)"
+  [ -z "$wait_pid" ] || [[ "$wait_pid" =~ ^[0-9]+$ ]] || die "--wait-pid 는 숫자예요."
+  case "$app" in
+    */AppTranslocation/*) die "런처가 받은 위치에서 바로 켜져 있어서 바꿀 수 없어요. 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요." ;;
+  esac
+  [ "$(plist_get "$app" CFBundleIdentifier)" = "$LAUNCHER_ID" ] || die "$app 은 이 런처가 아니에요."
+  [ -w "$(dirname "$app")" ] && [ -w "$app" ] || die "런처가 있는 폴더에 쓸 수 없어요. 릴리스 페이지에서 직접 받아 주세요."
+  pgrep -f 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null && die "게임을 끈 뒤에 업데이트해 주세요."
+  launchctl list 2>/dev/null | grep -q "$LAUNCHER_ID.self-update" && die "이미 업데이트하는 중이에요."
+  cur="$(plist_get "$app" CFBundleShortVersionString)"
+
+  say "새 런처 찾기"
+  info="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -A "$UA" \
+            -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$UPDATE_REPO/releases?per_page=15" |
+          python3 -I -c '
+import json, sys
+want, asset = sys.argv[1], sys.argv[2]
+for r in json.load(sys.stdin):
+    tag = r.get("tag_name") or ""
+    if not tag.startswith("v") or r.get("draft") or (want and tag[1:] != want):
+        continue
+    for a in r.get("assets") or []:
+        d = a.get("digest") or ""
+        if a.get("name") == asset and d.startswith("sha256:"):
+            print(tag[1:], d[7:], a.get("browser_download_url") or "")
+            sys.exit(0)
+    sys.exit(3)   # 이 릴리스에는 zip이 없어요
+sys.exit(2)' "$want" "$UPDATE_ASSET")" ||
+    die "GitHub에서 새 런처를 찾지 못했어요. 잠시 뒤에 다시 해 보거나 릴리스 페이지에서 직접 받아 주세요."
+  read -r ver sha url <<< "$info"
+  [[ "$ver" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]] &&
+    [ "$url" = "https://github.com/$UPDATE_REPO/releases/download/v$ver/$UPDATE_ASSET" ] ||
+    die "GitHub 릴리스 정보가 예상과 달라요."
+  version_newer "$ver" "$cur" || { echo "이미 최신이에요 (v$cur)."; return 0; }
+
+  say "v$ver 받기 (지금 v$cur)"
+  rm -rf "$UPDATE_DIR"; mkdir -p "$UPDATE_DIR"
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -A "$UA" -o "$UPDATE_DIR/$UPDATE_ASSET" "$url" ||
+    die "새 런처를 받지 못했어요. 네트워크를 확인하고 다시 해 보세요."
+  got="$(shasum -a 256 "$UPDATE_DIR/$UPDATE_ASSET" | awk '{print $1}')"
+  [ "$got" = "$sha" ] || die "받은 파일이 GitHub에 올라간 파일과 달라요 (sha256). 다시 해 보세요."
+
+  say "새 런처 검사"
+  ditto -x -k "$UPDATE_DIR/$UPDATE_ASSET" "$UPDATE_DIR/new" || die "zip을 풀지 못했어요."
+  rm -f "$UPDATE_DIR/$UPDATE_ASSET"
+  new="$UPDATE_DIR/new/Azur Promilia Launcher.app"
+  [ -f "$new/Contents/Info.plist" ] || die "zip 안에 런처 앱이 없어요."
+  [ "$(plist_get "$new" CFBundleIdentifier)" = "$LAUNCHER_ID" ] && [ "$(plist_get "$new" CFBundleShortVersionString)" = "$ver" ] ||
+    die "zip 안의 앱이 v$ver 런처가 아니에요."
+  codesign --verify --deep --strict "$new" 2>/dev/null || die "새 런처의 코드 서명이 깨져 있어요."
+
+  # 마무리 스크립트: 런처가 꺼지길 기다렸다가(최대 60초) 바꾸고, 결과를 남기고, 다시 열어요.
+  cat > "$UPDATE_DIR/finish.sh" <<'FINISH'
+#!/bin/bash
+dir="$1" app="$2" ver="$3" pid="$4" relaunch="$5" label="${6:-}"
+new="$dir/new/Azur Promilia Launcher.app" old="$dir/old.app"
+result() { printf '%s\n' "$*" > "$dir/result"; echo "$*"; }
+if [ -n "$pid" ]; then
+  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+fi
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  result "fail 런처가 꺼지지 않아서 업데이트를 그만뒀어요."; relaunch=0
+elif rm -rf "$old" && mv "$app" "$old"; then
+  if mv "$new" "$app"; then
+    rm -rf "$old" "$dir/new"; result "ok $ver"
+  else
+    mv "$old" "$app"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요."
+  fi
+else
+  result "fail 지금 런처를 옮기지 못했어요."
+fi
+[ "$relaunch" = 1 ] && open -a "$app"
+rm -f "$dir/finish.plist"
+[ -n "$label" ] && launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+exit 0
+FINISH
+
+  if [ -z "$wait_pid" ]; then
+    bash "$UPDATE_DIR/finish.sh" "$UPDATE_DIR" "$app" "$ver" "" 0 >/dev/null
+    grep -q '^ok ' "$UPDATE_DIR/result" || die "$(cut -d' ' -f2- "$UPDATE_DIR/result" 2>/dev/null)"
+    rm -f "$UPDATE_DIR/result"
+    say "v$ver 으로 바꿨어요: $app"
+    return 0
+  fi
+  [ "${AZUR_UPDATE_NO_RELAUNCH:-0}" = 1 ] && relaunch=0
+  label="$LAUNCHER_ID.self-update.$(date +%s).$$"
+  python3 -I - "$UPDATE_DIR/finish.plist" "$label" "$UPDATE_DIR/finish.log" \
+      "$UPDATE_DIR" "$app" "$ver" "$wait_pid" "$relaunch" <<'PLIST' || die "업데이트 마무리 작업을 만들지 못했어요."
+import plistlib, sys
+plist, label, log, *args = sys.argv[1:]
+with open(plist, "wb") as f:
+    plistlib.dump({"Label": label, "ProgramArguments": ["/bin/bash", args[0] + "/finish.sh", *args, label],
+                   "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": True,
+                   "ProcessType": "Interactive", "LimitLoadToSessionType": "Aqua"}, f)
+PLIST
+  launchctl bootstrap "gui/$(id -u)" "$UPDATE_DIR/finish.plist" || die "업데이트 마무리 작업을 시작하지 못했어요."
+  echo "self-update: ready v$ver"
+}
+
 # ---- Wine 프로그램은 런처 밖에서 켜요 ----
 # 앱(런처)이 띄운 프로세스는 앱의 launchd 영역(pid/<런처>)을 물려받아요. 게임의 Metal 셰이더 컴파일러
 # (MTLCompilerService)도 그 영역에서 떠서, 런처를 끄거나 업데이트하면 launchd가 영역을 정리하며 그것까지 죽여요.
@@ -1039,7 +1173,8 @@ run_detached() { # <명령> [인자...]  끝날 때까지 기다렸다가 출력
 import os, plistlib, sys
 plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
-for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION"):
+for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
+          "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE"):
     if os.environ.get(k):
         env[k] = os.environ[k]
 with open(plist, "wb") as f:
@@ -1075,7 +1210,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update)
     "cmd_${sub//-/_}" "$@" ;;
-  *) sed -n '2,18p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

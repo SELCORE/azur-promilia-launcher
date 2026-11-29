@@ -68,6 +68,18 @@ Running it again on an already patched tree is fine: patches that are already in
    instead, which follows the system default by itself (it also converts to the new device's
    sample rate and channels). Streams on a device the program picked by name stay pinned, and
    capture is unchanged. WINE_COREAUDIO_FOLLOW_DEFAULT=0 restores the old behaviour (p8).
+
+9. semaphore-reuse (dlls/ntdll/unix/sync.c, server.c, file.c, unix_private.h)
+   Azur Promilia's main thread creates an unnamed semaphore and closes it again right away, about
+   10,000 times a second (166 times a frame), never waiting on it in between. Each create and each
+   close is a round trip to wineserver: 20 us a pair under Rosetta, 3+ ms of every frame on the
+   thread that limits the frame rate. A semaphore that was closed without ever being released,
+   waited on, queried or duplicated is exactly what a new one would be, so NtClose parks it (the
+   server keeps the handle) and the next NtCreateSemaphore with the same access and maximum gets it
+   back without asking the server. Only unnamed, non-inheritable semaphores created with count 0 take
+   part, at most 16 are parked, and a parked handle behaves as closed: every entry point that could
+   use it (release, query, the waits, duplicate, object info, close) rejects it.
+   WINE_AZUR_SEMAPHORE_REUSE=0 turns it off.
 """
 import os
 import sys
@@ -635,5 +647,276 @@ patch("dlls/winecoreaudio.drv/coreaudio.c", "audio-follow-default device",
 
     return unit;
 }""")
+
+# ---------------------------------------------------------------- 9. semaphore-reuse
+insert_before("dlls/ntdll/unix/sync.c", "semaphore-reuse helpers",
+              "/******************************************************************************\n *              NtCreateSemaphore (NTDLL.@)",
+              r"""/* azur semaphore-reuse: see runtime/patches/apply.py (9) in azur-promilia-launcher.
+ * A semaphore created unnamed with count 0 is "fresh" until anything other than NtClose uses its handle.
+ * NtClose parks a fresh one instead of closing it, and NtCreateSemaphore hands parked ones out again.
+ * Lock-free (compare-and-swap only): a thread can be suspended by a signal at any point. */
+#define AZUR_SEM_HANDLES 0x100000   /* handle values are multiples of 4 below this */
+#define AZUR_SEM_POOL    16
+enum { AZUR_SEM_NONE, AZUR_SEM_FRESH, AZUR_SEM_PARKED };
+static unsigned char azur_sem_state[AZUR_SEM_HANDLES / 4];
+static ACCESS_MASK azur_sem_access[AZUR_SEM_HANDLES / 4];
+static LONG azur_sem_max[AZUR_SEM_HANDLES / 4];
+static ULONG_PTR azur_sem_pool[AZUR_SEM_POOL];
+
+static BOOL azur_sem_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *env = getenv( "WINE_AZUR_SEMAPHORE_REUSE" );
+        enabled = !(env && env[0] == '0');
+    }
+    return enabled;
+}
+
+static int azur_sem_index( HANDLE handle )
+{
+    ULONG_PTR h = (ULONG_PTR)handle;
+    if (!h || (h & 3) || h >= AZUR_SEM_HANDLES) return -1;
+    return h / 4;
+}
+
+/* Any use of a handle other than closing it. A parked handle is closed as far as the program knows;
+ * a fresh one is no longer known to be untouched. */
+NTSTATUS azur_sem_touch( HANDLE handle )
+{
+    int i = azur_sem_index( handle );
+    unsigned char state;
+
+    if (i < 0) return STATUS_SUCCESS;
+    for (;;)
+    {
+        state = __atomic_load_n( &azur_sem_state[i], __ATOMIC_ACQUIRE );
+        if (state == AZUR_SEM_NONE) return STATUS_SUCCESS;
+        if (state == AZUR_SEM_PARKED) return STATUS_INVALID_HANDLE;
+        if (__atomic_compare_exchange_n( &azur_sem_state[i], &state, AZUR_SEM_NONE, FALSE,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+            return STATUS_SUCCESS;
+    }
+}
+
+/* NtClose: park a fresh semaphore. STATUS_NOT_IMPLEMENTED means close it normally. */
+NTSTATUS azur_sem_close( HANDLE handle )
+{
+    int i = azur_sem_index( handle ), k;
+    unsigned char state = AZUR_SEM_FRESH;
+    struct inproc_sync *sync;
+
+    if (i < 0) return STATUS_NOT_IMPLEMENTED;
+    switch (__atomic_load_n( &azur_sem_state[i], __ATOMIC_ACQUIRE ))
+    {
+    case AZUR_SEM_NONE:   return STATUS_NOT_IMPLEMENTED;
+    case AZUR_SEM_PARKED: return STATUS_INVALID_HANDLE;
+    }
+    if ((sync = get_cached_inproc_sync( handle )))   /* it was used in-process after all */
+    {
+        release_inproc_sync( sync );
+        azur_sem_touch( handle );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (!__atomic_compare_exchange_n( &azur_sem_state[i], &state, AZUR_SEM_PARKED, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+        return state == AZUR_SEM_PARKED ? STATUS_INVALID_HANDLE : STATUS_NOT_IMPLEMENTED;
+    for (k = 0; k < AZUR_SEM_POOL; k++)
+    {
+        ULONG_PTR empty = 0;
+        if (__atomic_compare_exchange_n( &azur_sem_pool[k], &empty, (ULONG_PTR)handle, FALSE,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+            return STATUS_SUCCESS;
+    }
+    /* pool full: close it for real */
+    __atomic_store_n( &azur_sem_state[i], AZUR_SEM_NONE, __ATOMIC_RELEASE );
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+static BOOL azur_sem_plain_attr( const OBJECT_ATTRIBUTES *attr )
+{
+    if (!attr) return TRUE;
+    if (attr->RootDirectory || attr->SecurityDescriptor) return FALSE;
+    if (attr->ObjectName && attr->ObjectName->Length) return FALSE;
+    return !(attr->Attributes & ~(OBJ_OPENIF | OBJ_CASE_INSENSITIVE));
+}
+
+/* NtCreateSemaphore: a parked semaphore with the same access and maximum, or 0 */
+static HANDLE azur_sem_unpark( ACCESS_MASK access, LONG max )
+{
+    int k, i;
+    for (k = 0; k < AZUR_SEM_POOL; k++)
+    {
+        ULONG_PTR h = __atomic_load_n( &azur_sem_pool[k], __ATOMIC_ACQUIRE );
+        if (!h || (i = azur_sem_index( (HANDLE)h )) < 0) continue;
+        if (azur_sem_access[i] != access || azur_sem_max[i] != max) continue;
+        if (!__atomic_compare_exchange_n( &azur_sem_pool[k], &h, 0, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+            continue;
+        __atomic_store_n( &azur_sem_state[i], AZUR_SEM_FRESH, __ATOMIC_RELEASE );
+        return (HANDLE)h;
+    }
+    return 0;
+}
+
+static void azur_sem_created( HANDLE handle, ACCESS_MASK access, LONG max )
+{
+    int i = azur_sem_index( handle );
+    if (i < 0) return;
+    azur_sem_access[i] = access;
+    azur_sem_max[i] = max;
+    __atomic_store_n( &azur_sem_state[i], AZUR_SEM_FRESH, __ATOMIC_RELEASE );
+}
+
+
+""", "azur semaphore-reuse: see runtime/patches/apply.py (9)")
+
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse create",
+      """    *handle = 0;
+    if (max <= 0 || initial < 0 || initial > max) return STATUS_INVALID_PARAMETER;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+
+    SERVER_START_REQ( create_semaphore )
+    {
+        req->access  = access;
+        req->initial = initial;
+        req->max     = max;
+        wine_server_add_data( req, objattr, len );
+        ret = wine_server_call( req );
+        *handle = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+
+    free( objattr );
+    return ret;
+}""",
+      """    *handle = 0;
+    if (max <= 0 || initial < 0 || initial > max) return STATUS_INVALID_PARAMETER;
+    poolable = azur_sem_enabled() && !initial && azur_sem_plain_attr( attr );  /* azur semaphore-reuse */
+    if (poolable && (*handle = azur_sem_unpark( access, max ))) return STATUS_SUCCESS;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+
+    SERVER_START_REQ( create_semaphore )
+    {
+        req->access  = access;
+        req->initial = initial;
+        req->max     = max;
+        wine_server_add_data( req, objattr, len );
+        ret = wine_server_call( req );
+        *handle = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+
+    free( objattr );
+    if (!ret && poolable) azur_sem_created( *handle, access, max );
+    return ret;
+}""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse create locals",
+      """    unsigned int ret;
+    data_size_t len;
+    struct object_attributes *objattr;
+
+    TRACE( "access %#x, name %s, initial %d, max %d\\n", access,""",
+      """    unsigned int ret;
+    data_size_t len;
+    struct object_attributes *objattr;
+    BOOL poolable;
+
+    TRACE( "access %#x, name %s, initial %d, max %d\\n", access,""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse query",
+      """    if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+""",
+      """    if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+    if ((ret = azur_sem_touch( handle ))) return ret;  /* azur semaphore-reuse */
+""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse release",
+      """    TRACE( "handle %p, count %u, prev_count %p\\n", handle, count, previous );
+
+    if ((ret = inproc_release_semaphore( handle, count, previous )) != STATUS_NOT_IMPLEMENTED)""",
+      """    TRACE( "handle %p, count %u, prev_count %p\\n", handle, count, previous );
+
+    if ((ret = azur_sem_touch( handle ))) return ret;  /* azur semaphore-reuse */
+    if ((ret = inproc_release_semaphore( handle, count, previous )) != STATUS_NOT_IMPLEMENTED)""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse wait multiple",
+      """        if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
+    }
+""",
+      """        if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
+        if ((ret = azur_sem_touch( handles[i] ))) return ret;  /* azur semaphore-reuse */
+    }
+""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse wait single",
+      """    TRACE( "handle %p, alertable %u, timeout %s\\n", handle, alertable, debugstr_timeout(timeout) );
+
+    if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)""",
+      """    TRACE( "handle %p, alertable %u, timeout %s\\n", handle, alertable, debugstr_timeout(timeout) );
+
+    if ((ret = azur_sem_touch( handle ))) return ret;  /* azur semaphore-reuse */
+    if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)""")
+patch("dlls/ntdll/unix/sync.c", "semaphore-reuse signal and wait",
+      """    if (!signal) return STATUS_INVALID_HANDLE;
+
+    if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)""",
+      """    if (!signal) return STATUS_INVALID_HANDLE;
+    if ((ret = azur_sem_touch( signal )) || (ret = azur_sem_touch( wait ))) return ret;  /* azur semaphore-reuse */
+
+    if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)""")
+patch("dlls/ntdll/unix/unix_private.h", "semaphore-reuse declarations",
+      "extern void close_inproc_sync( HANDLE handle );\n",
+      "extern void close_inproc_sync( HANDLE handle );\n"
+      "extern NTSTATUS azur_sem_touch( HANDLE handle );  /* azur semaphore-reuse */\n"
+      "extern NTSTATUS azur_sem_close( HANDLE handle );\n")
+patch("dlls/ntdll/unix/server.c", "semaphore-reuse close",
+      """    if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+        return STATUS_SUCCESS;
+
+    /* hold fd_cache_mutex""",
+      """    if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+        return STATUS_SUCCESS;
+
+    if ((ret = azur_sem_close( handle )) != STATUS_NOT_IMPLEMENTED) return ret;  /* azur semaphore-reuse */
+
+    /* hold fd_cache_mutex""")
+patch("dlls/ntdll/unix/server.c", "semaphore-reuse duplicate",
+      """    if (dest) *dest = 0;
+
+    if ((options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())""",
+      """    if (dest) *dest = 0;
+    if (source_process == NtCurrentProcess() && (ret = azur_sem_touch( source ))) return ret;  /* azur semaphore-reuse */
+
+    if ((options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())""")
+patch("dlls/ntdll/unix/server.c", "semaphore-reuse compare",
+      """NTSTATUS WINAPI NtCompareObjects( HANDLE first, HANDLE second )
+{
+    unsigned int status;
+""",
+      """NTSTATUS WINAPI NtCompareObjects( HANDLE first, HANDLE second )
+{
+    unsigned int status;
+
+    if ((status = azur_sem_touch( first )) || (status = azur_sem_touch( second ))) return status;  /* azur semaphore-reuse */
+""")
+patch("dlls/ntdll/unix/file.c", "semaphore-reuse query object",
+      """    TRACE("(%p,0x%08x,%p,0x%08x,%p)\\n", handle, info_class, ptr, len, used_len);
+
+    if (used_len) *used_len = 0;
+""",
+      """    TRACE("(%p,0x%08x,%p,0x%08x,%p)\\n", handle, info_class, ptr, len, used_len);
+
+    if (used_len) *used_len = 0;
+    if ((status = azur_sem_touch( handle ))) return status;  /* azur semaphore-reuse */
+""")
+patch("dlls/ntdll/unix/file.c", "semaphore-reuse set object info",
+      """    TRACE("(%p,0x%08x,%p,0x%08x)\\n", handle, info_class, ptr, len);
+
+    switch (info_class)
+    {
+    case ObjectHandleFlagInformation:""",
+      """    TRACE("(%p,0x%08x,%p,0x%08x)\\n", handle, info_class, ptr, len);
+
+    if ((status = azur_sem_touch( handle ))) return status;  /* azur semaphore-reuse */
+    switch (info_class)
+    {
+    case ObjectHandleFlagInformation:""")
 
 print("all patches applied")

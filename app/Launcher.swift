@@ -152,6 +152,12 @@ final class LauncherModel: ObservableObject {
     // 새 버전
     @Published var newVersion: String?
     @Published var newVersionURL: URL?
+    /// 업데이트 버튼을 눌러 새 런처를 받고 검사하는 중
+    @Published var updating = false
+    /// 업데이트하지 못한 까닭. 있으면 "받으러 가기"로 바꿔 보여 줘요.
+    @Published var updateError: String?
+    /// 업데이트한 뒤 처음 켜졌을 때 창 위에 보여 주는 결과 (알림 창은 창이 뜨기 전이라 안 떠서 띠로 보여 줘요)
+    @Published var updateDone: String?
     // 알림 창
     @Published var notice: String?
 
@@ -170,6 +176,7 @@ final class LauncherModel: ObservableObject {
     }
 
     init() {
+        consumeUpdateResult()
         // 상태 확인은 한 줄로 차례대로 돌려요. 앞의 확인이 끝나기 전에 다음 확인이 겹쳐 쌓이지 않아요.
         pollTask = Task { [weak self] in
             await self?.refresh()
@@ -180,6 +187,7 @@ final class LauncherModel: ObservableObject {
                 await self.refreshRunning()
                 if tick % 3 == 0 { await self.refreshDownload() }   // 다운로드 상태는 15초에 한 번
                 if tick % 720 == 719 { await self.loadNews() }      // 소식은 한 시간에 한 번
+                if tick % 4320 == 4319 { await self.checkForUpdate() }   // 새 버전은 6시간에 한 번
                 tick += 1
             }
         }
@@ -399,6 +407,45 @@ final class LauncherModel: ObservableObject {
                 newVersionURL = URL(string: rel["html_url"] as? String ?? "")
             }
             return   // 가장 최근 앱 릴리스만 비교해요
+        }
+    }
+
+    /// 업데이트: 새 런처를 받아 검사하고(azurctl.sh self-update), 이 앱이 꺼지면 바꿔서 다시 열어요.
+    /// 바꾸는 일은 launchd 작업이 해요. 이 앱이 꺼질 때 같이 꺼지지 않아요.
+    func selfUpdate() {
+        guard let v = newVersion, !updating else { return }
+        if gameRunning {
+            notice = "게임을 끈 뒤에 업데이트해 주세요. 게임 중에는 런처를 바꾸지 않아요."
+            return
+        }
+        updating = true
+        updateError = nil
+        Task {
+            let pid = String(ProcessInfo.processInfo.processIdentifier)
+            let (rc, out) = await ctlRun("self-update", "--app", Bundle.main.bundlePath, "--version", v,
+                                         "--wait-pid", pid, timeout: 600)
+            if rc == 0, out.contains("self-update: ready") {
+                NSApp.terminate(nil)
+                return
+            }
+            updating = false
+            let why = out.split(whereSeparator: \.isNewline).last { $0.hasPrefix("오류: ") }
+            updateError = why.map { String($0.dropFirst(4)) } ?? "알 수 없는 문제가 생겼어요. 문제 보고를 눌러 주세요."
+        }
+    }
+
+    /// 업데이트한 뒤 처음 켜졌으면 결과(.update/result)를 읽어 알려 줘요. 이때는 "열면 바로 게임 시작"을 건너뛰어요.
+    private func consumeUpdateResult() {
+        let dir = appHome.appendingPathComponent(".update")
+        guard let text = try? String(contentsOf: dir.appendingPathComponent("result"), encoding: .utf8) else { return }
+        autoPlayed = true
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.hasPrefix("ok ") {
+            try? FileManager.default.removeItem(at: dir)
+            updateDone = "런처를 v\(appVersion)로 업데이트했어요."
+        } else {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("result"))
+            updateDone = "런처를 업데이트하지 못했어요: " + String(line.dropFirst(5))
         }
     }
 
@@ -824,9 +871,24 @@ struct ContentView: View {
     }
 
     @ViewBuilder var notices: some View {
+        if let done = m.updateDone {
+            pill(text: done, button: "닫기") { m.updateDone = nil }
+        }
         if let v = m.newVersion {
-            pill(text: "새 버전 v\(v)이 나왔어요 (지금 v\(m.appVersion))", button: "받으러 가기") {
-                if let u = m.newVersionURL { NSWorkspace.shared.open(u) }
+            if m.updating {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("v\(v)을 받는 중이에요. 다 받으면 런처가 다시 열려요").font(.callout)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(.white)
+            } else if let e = m.updateError {
+                pill(text: "업데이트하지 못했어요: \(e)", button: "받으러 가기") {
+                    if let u = m.newVersionURL { NSWorkspace.shared.open(u) }
+                }
+            } else {
+                pill(text: "새 버전 v\(v)이 나왔어요 (지금 v\(m.appVersion))", button: "업데이트") { m.selfUpdate() }
             }
         }
         if m.stale {

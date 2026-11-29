@@ -5,7 +5,7 @@
 # 필요한 것: Xcode 명령줄 도구 (xcode-select --install)
 set -euo pipefail
 
-VERSION="0.4.7"
+VERSION="${LAUNCHER_VERSION:-0.4.8}"   # 시험용으로 LAUNCHER_VERSION=0.4.6 처럼 바꿀 수 있어요
 DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$DIR/dist/Azur Promilia Launcher.app}"
 EXE="AzurPromiliaLauncher"
