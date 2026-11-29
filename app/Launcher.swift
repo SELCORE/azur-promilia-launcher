@@ -120,6 +120,9 @@ final class LauncherModel: ObservableObject {
 
     @Published var metalHud = false
     @Published var retina = false
+    /// 자동 HDR (런타임 p8의 DXMT). 밝은 부분을 SDR 흰색의 hdrPeak배까지 넓혀요.
+    @Published var hdr = false
+    @Published var hdrPeak = "4"
     @Published var leftCmdCtrl = false
     @Published var gameHangul = true
     @Published var gameMode = true
@@ -448,6 +451,8 @@ final class LauncherModel: ObservableObject {
         }
         metalHud = kv["metal_hud"] == "1"
         retina = kv["retina"] == "1"
+        hdr = kv["hdr"] == "1"
+        hdrPeak = kv["hdr_peak"] ?? "4"
         leftCmdCtrl = kv["left_cmd_ctrl"] == "1"
         gameHangul = kv["game_hangul"] != "0"
         gameMode = kv["game_mode"] != "0"
@@ -1097,10 +1102,12 @@ struct SettingsPanel: View {
                     }
 
                     section("화면과 성능") {
-                        resolutionRow
-                        line
-                        row("Retina 모드", "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요.",
+                        // 해상도 직접 정하기는 뺐어요: 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
+                        // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
+                        row("Retina 모드", "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
                             $m.retina, restart: true) { m.save("retina", $0) }
+                        line
+                        hdrRow
                         line
                         fpsRow
                         line
@@ -1307,12 +1314,45 @@ struct SettingsPanel: View {
                 .disabled(!m.customResolution)
                 .opacity(m.customResolution ? 1 : 0.45)
                 Spacer(minLength: 8)
-                PanelButton(title: "이 맥에 맞게 \(r.width)×\(r.height)", compact: true) {
+            }
+            HStack(spacing: 6) {
+                PanelButton(title: "가볍게 \(r.width)×\(r.height)", compact: true) {
                     edited.subtract(["width", "height"])
                     m.applyRecommendedResolution()
                 }
-                .help("이 맥 화면 크기로 해상도를 켜고 Retina를 꺼요")
+                .help("Retina를 끄고 맥 화면 크기(포인트)로 그려요. 가볍지만 덜 선명해요.")
                 .fixedSize()
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    /// 이 맥 화면이 HDR(EDR)을 낼 수 있는지 (XDR 디스플레이, HDR 외장 모니터)
+    var screenSupportsHDR: Bool {
+        (NSScreen.screens.map { $0.maximumPotentialExtendedDynamicRangeColorComponentValue }.max() ?? 1) > 1
+    }
+
+    var hdrRow: some View {
+        let ok = screenSupportsHDR
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                label("HDR (베타)",
+                      ok ? "게임에는 HDR 메뉴가 없어서, 화면을 내보낼 때 맥 HDR 화면에 맞게 밝은 부분(햇빛, 빛 효과)은 더 밝게, 색은 더 넓게 넓혀요. 맥 화면 밝기를 낮출수록 효과가 커져요. 베타라 장면에 따라 색이 원래와 다르게 보일 수 있어요."
+                         : "이 맥 화면은 HDR을 낼 수 없어요. XDR 디스플레이나 HDR 모니터에서 켤 수 있어요.",
+                      restart: true)
+                Spacer(minLength: 8)
+                toggle($m.hdr) { m.save("hdr", $0) }
+                    .disabled(!ok && !m.hdr)
+            }
+            if m.hdr {
+                Picker("", selection: Binding(get: { m.hdrPeak }, set: { m.hdrPeak = $0; m.save("hdr_peak", $0) })) {
+                    Text("은은하게").tag("2")
+                    Text("보통").tag("4")
+                    Text("강하게").tag("8")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)

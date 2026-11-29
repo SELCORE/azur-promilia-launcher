@@ -15,13 +15,14 @@
 #        runtime/build-runtime.sh dxmt && runtime/build-runtime.sh repack <runtime .tar.xz>
 #        runtime/build-runtime.sh fetch && runtime/build-runtime.sh configure \
 #          && runtime/build-runtime.sh repack-server <runtime .tar.xz>   (only wineserver changed)
+#        runtime/build-runtime.sh repack-files <runtime .tar.xz> <file>...  (only these files changed)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p7}"   # bump when runtime/patches changes
+PATCH_REV="${PATCH_REV:-p8}"   # bump when runtime/patches changes
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 SRC_URL="https://media.codeweavers.com/pub/crossover/source/crossover-sources-${CX_VER}.tar.gz"
@@ -285,6 +286,48 @@ cmd_repack_server() {
   cmd_package
 }
 
+# Re-package an existing runtime with only the named files replaced (no full Wine or DXMT install).
+# Used when a revision changes a few modules (p8: d3d11.dll for auto HDR, winecoreaudio.so).
+#   dxmt/<arch>/<file>  from $WORK/dxmt-install (run 'dxmt' first)
+#   dlls/<dir>/<file>   Wine module built from the patched source (run 'fetch' and 'configure' first)
+cmd_repack_files() {
+  local base="${1:?usage: repack-files <runtime .tar.xz> <file>...}" f src dst minos wine_mod=""; shift
+  [ $# -gt 0 ] || die "name the files to replace"
+  for f in "$@"; do
+    case "$f" in dlls/*) wine_mod=1 ;; dxmt/*) ;; *) die "unknown file $f (dxmt/<arch>/<file> or dlls/<dir>/<file>)" ;; esac
+  done
+  if [ -n "$wine_mod" ]; then
+    [ -f "$BLD/Makefile" ] || die "run fetch and configure first"
+    python3 -I "$HERE/patches/apply.py" "$SRC"
+  fi
+  say "Unpacking $base"
+  rm -rf "$WORK/dist"; mkdir -p "$WORK/dist"
+  tar -xJf "$base" -C "$WORK/dist"
+  [ -x "$DIST/bin/wine" ] || die "no wine/ in $base"
+  for f in "$@"; do
+    case "$f" in
+      dxmt/*)
+        src="$WORK/dxmt-install/${f#dxmt/}"; dst="$DIST/lib/wine/${f#dxmt/}" ;;
+      dlls/*)
+        (cd "$BLD" && make -j"$JOBS" "$f") > "$WORK/module-build.log" 2>&1 \
+          || { tail -30 "$WORK/module-build.log"; die "$f build failed"; }
+        src="$BLD/$f"
+        case "$f" in
+          *.so)
+            dst="$DIST/lib/wine/x86_64-unix/${f##*/}"
+            minos="$(otool -l "$src" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+            [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || die "$f targets macOS $minos, expected $MACOSX_DEPLOYMENT_TARGET" ;;
+          *) dst="$DIST/lib/wine/x86_64-windows/${f##*/}" ;;
+        esac ;;
+    esac
+    [ -f "$src" ] || die "missing $src"
+    [ -f "$dst" ] || die "${dst#$DIST/} is not in $base"
+    cp -f "$src" "$dst"
+    echo "replaced ${dst#$DIST/}"
+  done
+  cmd_package
+}
+
 cmd_package() {
   [ -x "$DIST/bin/wine" ] || die "run build first"
   local name="azur-runtime-cx${CX_VER}-dxmt${DXMT_VER#v}-${PATCH_REV}" out="$WORK/out"
@@ -297,8 +340,9 @@ Wine:  CodeWeavers CrossOver ${CX_VER} source (LGPL-2.1-or-later), with the smal
        ${SRC_URL}
 DXMT:  ${DXMT_VER} by Feifan He for CodeWeavers (LGPL-2.1-or-later)
        https://github.com/3Shain/dxmt/tree/${DXMT_VER}
-       64-bit DLLs and winemetal.so built from that source with the GPU hang fixes in
-       runtime/patches/dxmt-apply.py; 32-bit DLLs, nvapi64 and nvngx from the upstream release
+       64-bit DLLs and winemetal.so built from that source with the GPU hang fixes and
+       auto HDR in runtime/patches/dxmt-apply.py; 32-bit DLLs, nvapi64 and nvngx from the
+       upstream release
 Bundled libraries, built from their official source releases by the same script:
 $(printf '%s\n' "$LIB_SOURCES" | awk -F'|' 'NF>=2{print "  "$1": "$2}')
   (GMP, Nettle, GnuTLS: LGPL; FreeType: FreeType License)
@@ -313,6 +357,7 @@ case "${1:-all}" in
   deps) cmd_deps ;; fetch) cmd_fetch ;; configure) cmd_configure ;; build) cmd_build ;;
   bundle) cmd_bundle ;; package) cmd_package ;; dxmt) cmd_dxmt ;; repack) shift; cmd_repack "$@" ;;
   repack-server) shift; cmd_repack_server "$@" ;;
+  repack-files) shift; cmd_repack_files "$@" ;;
   all) cmd_deps; cmd_fetch; cmd_configure; cmd_build; cmd_dxmt; cmd_bundle; cmd_package ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

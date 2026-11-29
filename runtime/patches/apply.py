@@ -56,6 +56,18 @@ Running it again on an already patched tree is fine: patches that are already in
    waiting on a server that is gone: the game and Nexon Plug freeze with two threads spinning.
    It shows up a minute or so into Azur Promilia (after the anti-cheat's device probes). There is
    nothing to poll for such an fd, so ignore the call and say so once on stderr (p7).
+
+7. (removed) ds-vivid-lightbar: tried and rolled back, not part of the runtime.
+
+8. audio-follow-default (dlls/winecoreaudio.drv/coreaudio.c)
+   Wine plays each stream through a HAL output unit pinned to the Mac device that was the default
+   when the game opened it. Switching the Mac's output (AirPods, external speakers, a monitor)
+   leaves the game on the old device, and when that device goes away the game goes silent: Wine
+   never tells Windows programs that the default device changed, so they don't reopen. A playback
+   stream opened on the device that is the Mac's default output now uses Apple's DefaultOutput unit
+   instead, which follows the system default by itself (it also converts to the new device's
+   sample rate and channels). Streams on a device the program picked by name stay pinned, and
+   capture is unchanged. WINE_COREAUDIO_FOLLOW_DEFAULT=0 restores the old behaviour (p8).
 """
 import os
 import sys
@@ -555,5 +567,73 @@ patch("server/fd.c", "fd-poll-guard",
     }
 
     set_fd_epoll_events( fd, user, events );""")
+
+# ---------------------------------------------------------------- 8. audio-follow-default
+insert_before("dlls/winecoreaudio.drv/coreaudio.c", "audio-follow-default helper",
+              "static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)",
+              r"""/* azur audio-follow-default: playback on the Mac's default output follows the default when the user
+ * switches output devices (see runtime/patches/apply.py in azur-promilia-launcher). */
+static BOOL azur_follows_default_output(EDataFlow dataflow, AudioDeviceID adevid)
+{
+    const AudioObjectPropertyAddress addr =
+    {
+        .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    const char *env = getenv("WINE_COREAUDIO_FOLLOW_DEFAULT");
+    AudioDeviceID def = kAudioObjectUnknown;
+    UInt32 size = sizeof(def);
+
+    if (dataflow != eRender || (env && *env == '0')) return FALSE;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &def) != noErr) return FALSE;
+    return def != kAudioObjectUnknown && def == adevid;
+}
+
+""", "azur_follows_default_output(EDataFlow dataflow")
+
+patch("dlls/winecoreaudio.drv/coreaudio.c", "audio-follow-default unit",
+      """    AudioComponentDescription desc;
+    OSStatus sc;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_HALOutput;
+""",
+      """    AudioComponentDescription desc;
+    OSStatus sc;
+    BOOL follow_default = azur_follows_default_output(dataflow, adevid);  /* azur audio-follow-default */
+
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = follow_default ? kAudioUnitSubType_DefaultOutput : kAudioUnitSubType_HALOutput;
+""")
+
+patch("dlls/winecoreaudio.drv/coreaudio.c", "audio-follow-default device",
+      """    sc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global, 0, &adevid, sizeof(adevid));
+    if(sc != noErr){
+        WARN("Couldn't set audio unit device\\n");
+        AudioComponentInstanceDispose(unit);
+        return NULL;
+    }
+
+    return unit;
+}""",
+      """    if(follow_default){  /* azur audio-follow-default: the DefaultOutput unit picks the device itself */
+        TRACE("device %u is the default output, following the default\\n", (unsigned int)adevid);
+        return unit;
+    }
+
+    sc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global, 0, &adevid, sizeof(adevid));
+    if(sc != noErr){
+        WARN("Couldn't set audio unit device\\n");
+        AudioComponentInstanceDispose(unit);
+        return NULL;
+    }
+
+    return unit;
+}""")
 
 print("all patches applied")

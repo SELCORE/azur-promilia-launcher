@@ -8,6 +8,7 @@
 #   ./azurctl.sh settings         설정 보기 / set <이름> <값> 으로 바꾸기
 #     metal_hud(0/1) retina(0/1) left_cmd_ctrl(0/1) minimize_plug(0/1) after_game(restore/quit/none) avx2(0/1)
 #     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_resolution(0/1) width height custom_fps(0/1) fps
+#     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
 #           configure, link-game, import-crossover, game-direct, winecfg, shell,
@@ -27,10 +28,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
-RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p7"
-RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p7"
+RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p8"
+RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p8"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
-RUNTIME_SHA256="a04488988e619276a5396297fbd4beb80af52057567a898d0143d672d7461d6e"
+RUNTIME_SHA256="f276a6807032be588cc0ee63471d8f8b14af620ddf1b2e0fb1f28cb9f0f2fee2"
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
@@ -400,9 +401,9 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak"
 setting_default() {
-  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
+  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -414,13 +415,29 @@ cmd_set() { # key value
   local k="${1:?설정 이름}" v="${2:?값}"
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     width|height) [[ "$v" =~ ^[0-9]{3,5}$ ]] && [ "$v" -ge 640 ] || die "$k 는 640 이상의 숫자예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
     *) die "알 수 없는 설정: $k" ;;
   esac
   mkdir -p "$APP_HOME"; touch "$SETTINGS"
-  { grep -vE "^$k=" "$SETTINGS" || true; echo "$k=$v"; } > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+  # 설정 창은 값 여러 개를 한꺼번에 저장해요. 예전에는 모두 같은 임시 파일에 써서 줄이 섞이고
+  # (custom_recustom_resoretina=0 같은 줄) 값이 사라졌어요. 한 번에 하나씩, 각자 임시 파일로 써요.
+  local lock="$SETTINGS.lock" tries=0 tmp
+  until mkdir "$lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    # 꺼진 프로세스가 남긴 잠금(5초 넘게 그대로)은 치워요.
+    if [ "$tries" -gt 50 ] || [ $(( $(date +%s) - $(stat -f %m "$lock" 2>/dev/null || date +%s) )) -gt 5 ]; then
+      rmdir "$lock" 2>/dev/null || true; tries=0
+    fi
+    sleep 0.1
+  done
+  tmp="$(mktemp "$SETTINGS.XXXXXX")"
+  # 알려진 설정 줄만 남겨요 (예전에 섞여서 생긴 이상한 줄은 이때 사라져요).
+  { grep -E "^($(echo "$SETTING_KEYS" | tr ' ' '|'))=" "$SETTINGS" | grep -vE "^$k=" || true; echo "$k=$v"; } > "$tmp" \
+    && mv -f "$tmp" "$SETTINGS"
+  rm -f "$tmp"; rmdir "$lock" 2>/dev/null || true
   echo "$k=$v"
 }
 yn() { [ "$1" = 1 ] && echo y || echo n; }
@@ -510,11 +527,8 @@ apply_settings() { # 넥슨 플러그를 켜기 직전에 적용해요 (게임�
   vals+=("HKLM|$proto|@|sz|URL:ngm protocol")
   vals+=("HKLM|$proto|URL Protocol|sz|")
   vals+=("HKLM|$proto\shell\open\command|@|sz|\"$NGM_EXE\" \"%1\"")
-  if [ "$(setting custom_resolution)" = 1 ]; then
-    vals+=("HKCU|$k|Screenmanager Resolution Width_h182942802|dword|$(setting width)")
-    vals+=("HKCU|$k|Screenmanager Resolution Height_h2627697771|dword|$(setting height)")
-    vals+=("HKCU|$k|Screenmanager Resolution Use Native_h1405027254|dword|0")
-  fi
+  # custom_resolution(width, height)은 0.4.7부터 넣지 않아요. 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
+  # 다시 맞춰서 적용되지 않았어요. 예전 설정 파일을 읽을 수 있게 설정 이름만 남겨 둬요.
   if [ "$(setting custom_fps)" = 1 ]; then
     vals+=("HKCU|$k|Screenmanager RefreshRate Numerator_h3473131500|dword|$(setting fps)")
     vals+=("HKCU|$k|Screenmanager RefreshRate Denominator_h3597814599|dword|1")
@@ -712,11 +726,23 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # M5 Pro 필드에서 가만히 섰을 때 FPS 중간값이 64에서 67로 올랐어요. 인텔 맥에서는 아무 영향이 없어요.
   local avx=""
   [ "$(setting avx2)" = 1 ] && avx=1
+  # HDR (런타임 p8의 DXMT): 게임은 SDR로 그리고, DXMT가 맥의 HDR(EDR) 화면에 맞게 넓혀요.
+  # 단계(hdr_peak 2/4/8)마다 밝은 부분의 최대 배수, 색 넓히기, 밝은 화면에서 흰색을 낮추는 한도가 함께 바뀌어요.
+  local hdr="" hdr_peak="" hdr_sat="" hdr_pmin=""
+  if [ "$(setting hdr)" = 1 ]; then
+    hdr=1
+    case "$(setting hdr_peak)" in
+      2) hdr_peak=2; hdr_sat=1.05; hdr_pmin=0.9 ;;   # 은은하게
+      8) hdr_peak=6; hdr_sat=1.2;  hdr_pmin=0.75 ;;  # 강하게
+      *) hdr_peak=3; hdr_sat=1.1;  hdr_pmin=0.85 ;;  # 보통
+    esac
+  fi
   # 넥슨 플러그 -> NGM -> 게임 순서로 켜지면서 이 환경 변수가 게임까지 이어져요.
   # shellcheck disable=SC2086
   nohup env WINEPREFIX="$PREFIX" WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC=1 WINEESYNC=1 DXMT_LOG_PATH="$LOG_DIR" \
     DYLD_FALLBACK_LIBRARY_PATH="$WINE_DIR/lib:/usr/lib" MTL_HUD_ENABLED="$hud" DXMT_CONFIG="$dxmt_config" DXMT_LOG_LEVEL="${DXMT_LOG_LEVEL:-error}" \
     ${no_bundle:+AZUR_NO_APP_BUNDLE=1} ${avx:+ROSETTA_ADVERTISE_AVX=1} \
+    ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
 }
 
@@ -1013,7 +1039,7 @@ run_detached() { # <명령> [인자...]  끝날 때까지 기다렸다가 출력
 import os, plistlib, sys
 plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
-for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "AZUR_APP_VERSION"):
+for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION"):
     if os.environ.get(k):
         env[k] = os.environ[k]
 with open(plist, "wb") as f:
