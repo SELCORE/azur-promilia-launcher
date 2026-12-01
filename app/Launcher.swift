@@ -35,6 +35,78 @@ struct AzurLauncherApp: App {
 /// SwiftUI는 링크가 올 때마다 창을 새로 열어서, 링크 이벤트를 여기서 먼저 받아요.
 /// 링크에 로그인 토큰이 들어 있어서 화면이나 기록에 남기지 않아요.
 @MainActor
+/// 런처는 응용 프로그램 폴더(/Applications 또는 ~/Applications)에 있어야 해요.
+/// 다운로드 폴더나 DMG에서 바로 열면 macOS가 앱을 읽기 전용 임시 위치에서 돌려서(App Translocation)
+/// 업데이트 버튼이 앱을 바꾸지 못하고, 넥슨 로그인 링크도 다른 사본으로 갈 수 있어요.
+enum InstallLocation {
+    static var current: URL { Bundle.main.bundleURL.resolvingSymlinksInPath() }
+    static var isInApplications: Bool {
+        let parent = current.deletingLastPathComponent().path
+        return parent == "/Applications" || parent == NSHomeDirectory() + "/Applications"
+    }
+
+    /// 응용 프로그램 폴더 밖에서 켜졌으면 옮기고 다시 열어요. 옮기지 않으면 종료해요.
+    /// (직접 빌드해 시험할 때: defaults write local.azur-promilia-launcher allowAnyLocation -bool true)
+    static func requireApplicationsFolder() {
+        guard !isInApplications, !UserDefaults.standard.bool(forKey: "allowAnyLocation") else { return }
+        let alert = NSAlert()
+        alert.messageText = "런처를 응용 프로그램 폴더로 옮길게요"
+        alert.informativeText = """
+        런처는 응용 프로그램 폴더에서 열어야 업데이트 버튼과 넥슨 로그인이 제대로 동작해요.
+
+        지금 위치: \(current.deletingLastPathComponent().path)
+
+        옮기면 응용 프로그램 폴더에서 다시 열려요. 설정과 게임은 그대로예요.
+        """
+        alert.addButton(withTitle: "옮기고 다시 열기")
+        alert.addButton(withTitle: "종료")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return }
+        do {
+            try moveAndRelaunch()
+        } catch {
+            let fail = NSAlert()
+            fail.messageText = "응용 프로그램 폴더로 옮기지 못했어요"
+            fail.informativeText = "\(error.localizedDescription)\n\nFinder에서 런처를 응용 프로그램 폴더로 끌어다 놓은 뒤 거기서 열어 주세요."
+            fail.addButton(withTitle: "종료")
+            fail.runModal()
+            NSApp.terminate(nil)
+        }
+    }
+
+    private static func moveAndRelaunch() throws {
+        let fm = FileManager.default
+        // /Applications에 쓸 수 없는 계정(관리자가 아님)이면 ~/Applications로
+        var dir = URL(fileURLWithPath: "/Applications")
+        if !fm.isWritableFile(atPath: dir.path) {
+            dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let dest = dir.appendingPathComponent("Azur Promilia Launcher.app")
+        let src = current
+        if fm.fileExists(atPath: dest.path) {
+            // 이미 있는 런처(예전 버전)가 켜져 있으면 먼저 꺼 달라고 해요. 꺼져 있으면 휴지통으로.
+            if NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+                .contains(where: { $0.bundleURL?.resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }) {
+                throw NSError(domain: "azur", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    "응용 프로그램 폴더의 런처가 켜져 있어요. 그 런처를 종료한 뒤 다시 열어 주세요."])
+            }
+            try fm.trashItem(at: dest, resultingItemURL: nil)
+        }
+        try fm.copyItem(at: src, to: dest)
+        // 받은 위치의 원본은 휴지통으로 (DMG나 읽기 전용 임시 위치면 그대로 둬요)
+        if !src.path.hasPrefix("/Volumes/"), !src.path.contains("/AppTranslocation/"),
+           fm.isWritableFile(atPath: src.deletingLastPathComponent().path) {
+            try? fm.trashItem(at: src, resultingItemURL: nil)
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: dest, configuration: config) { _, _ in
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pending: [String] = []
     /// 창이 뜨면 모델에 연결돼요. 링크로 앱이 처음 켜졌을 때는 그때까지 링크를 들고 있어요.
@@ -51,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, andSelector: #selector(handleGetURL(_:withReply:)),
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
         registerScreenshotHotKey()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        InstallLocation.requireApplicationsFolder()
     }
 
     /// ⌘⇧9(스크린샷)와 ⌃⌥⌘G(게임 강제 종료)를 전역 단축키로 등록해요. 게임이 앞에 있어도 받아요.
@@ -313,7 +389,9 @@ final class LauncherModel: ObservableObject {
         await loadSettings()
         await refreshRunning()
         // 런처를 열면 바로 게임 시작 (설정), 앱을 연 처음 한 번만
-        if !autoPlayed, autoPlay, state == .ready, !running {
+        // 응용 프로그램 폴더 밖에서 켜졌으면(옮기기 안내 중) 바로 시작하지 않아요
+        let placed = InstallLocation.isInApplications || UserDefaults.standard.bool(forKey: "allowAnyLocation")
+        if !autoPlayed, autoPlay, placed, state == .ready, !running {
             autoPlayed = true
             play()
         }
@@ -519,8 +597,12 @@ final class LauncherModel: ObservableObject {
 
     /// 업데이트한 뒤 처음 켜졌으면 결과(.update/result)를 읽어 알려 줘요. 이때는 "열면 바로 게임 시작"을 건너뛰어요.
     private func consumeUpdateResult() {
-        let dir = appHome.appendingPathComponent(".update")
-        guard let text = try? String(contentsOf: dir.appendingPathComponent("result"), encoding: .utf8) else { return }
+        // 0.5.3.1부터는 내장 디스크 캐시에, 그 전 런처는 런처 데이터의 .update에 결과를 남겨요.
+        let fresh = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/local.azur-promilia-launcher/update")
+        let dirs = [fresh, appHome.appendingPathComponent(".update")]
+        guard let dir = dirs.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("result").path) }),
+              let text = try? String(contentsOf: dir.appendingPathComponent("result"), encoding: .utf8) else { return }
         autoPlayed = true
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.hasPrefix("ok ") {

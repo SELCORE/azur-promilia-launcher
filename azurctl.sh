@@ -1463,7 +1463,9 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
 # 결과는 .update/result에 남겨요. 새 런처가 켜질 때 읽어서 알려 주고, 그때는 "열면 바로 게임 시작"을 건너뛰어요.
 UPDATE_REPO="SELCORE/azur-promilia-launcher"
 UPDATE_ASSET="Azur-Promilia-Launcher.zip"
-UPDATE_DIR="$APP_HOME/.update"
+# 업데이트 작업 폴더는 늘 내장 디스크의 캐시에 둬요. 런처 데이터를 외장 드라이브로 옮겼으면 그쪽에서는
+# launchd가 마무리 작업을 못 읽거나, 앱을 다른 디스크로 옮기며(복사 후 지우기) macOS 앱 보호에 막혔어요.
+UPDATE_DIR="${AZUR_UPDATE_DIR:-$HOME/Library/Caches/local.azur-promilia-launcher/update}"
 LAUNCHER_ID="local.azur-promilia-launcher"
 
 version_newer() { # <a> <b>: a가 b보다 새 버전이면 참
@@ -1492,6 +1494,13 @@ cmd_self_update() {
   case "$app" in
     */AppTranslocation/*) die "런처가 받은 위치에서 바로 켜져 있어서 바꿀 수 없어요. 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요." ;;
   esac
+  # 런처는 응용 프로그램 폴더에서만 바꿔요 (다른 곳이면 macOS 앱 보호나 다른 디스크 때문에 실패할 수 있어요)
+  if [ "${AZUR_UPDATE_ANY_LOCATION:-0}" != 1 ]; then
+    case "$(dirname "$app")" in
+      /Applications|"$HOME/Applications") ;;
+      *) die "런처가 응용 프로그램 폴더 밖($(dirname "$app" | sed "s|^$HOME|~|"))에 있어서 업데이트할 수 없어요. 런처를 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요." ;;
+    esac
+  fi
   [ "$(plist_get "$app" CFBundleIdentifier)" = "$LAUNCHER_ID" ] || die "$app 은 이 런처가 아니에요."
   [ -w "$(dirname "$app")" ] && [ -w "$app" ] || die "런처가 있는 폴더에 쓸 수 없어요. 릴리스 페이지에서 직접 받아 주세요."
   pgrep -f 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null && die "게임을 끈 뒤에 업데이트해 주세요."
@@ -1541,23 +1550,31 @@ sys.exit(2)' "$want" "$UPDATE_ASSET")" ||
   # 마무리 스크립트: 런처가 꺼지길 기다렸다가(최대 60초) 바꾸고, 결과를 남기고, 다시 열어요.
   cat > "$UPDATE_DIR/finish.sh" <<'FINISH'
 #!/bin/bash
+# 앱이 있는 폴더 안에서 이름만 바꿔서 갈아 끼워요 (다른 디스크로 옮기면 복사 후 지우기라 macOS 앱 보호에 막혀요).
 dir="$1" app="$2" ver="$3" pid="$4" relaunch="$5" label="${6:-}"
-new="$dir/new/Azur Promilia Launcher.app" old="$dir/old.app"
+parent="$(dirname "$app")"
+new="$dir/new/Azur Promilia Launcher.app"
+stage_new="$parent/.Azur Promilia Launcher.update-new.app" stage_old="$parent/.Azur Promilia Launcher.update-old.app"
 result() { printf '%s\n' "$*" > "$dir/result"; echo "$*"; }
+why() { tr '\n' ' ' < "$dir/mv.err" | sed 's|/Users/[^/ ]*|~|g' | cut -c1-200; }
 if [ -n "$pid" ]; then
   for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
 fi
+rm -rf "$stage_new" "$stage_old" 2>/dev/null
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
   result "fail 런처가 꺼지지 않아서 업데이트를 그만뒀어요."; relaunch=0
-elif rm -rf "$old" && mv "$app" "$old"; then
-  if mv "$new" "$app"; then
-    rm -rf "$old" "$dir/new"; result "ok $ver"
-  else
-    mv "$old" "$app"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요."
-  fi
+elif ! mv "$new" "$stage_new" 2>"$dir/mv.err"; then
+  rm -rf "$stage_new"; result "fail 새 런처를 런처 폴더에 넣지 못했어요: $(why)"
+elif ! mv "$app" "$stage_old" 2>"$dir/mv.err"; then
+  rm -rf "$stage_new"; result "fail 지금 런처를 옮기지 못했어요: $(why)"
+elif mv "$stage_new" "$app" 2>"$dir/mv.err"; then
+  # 옛 런처는 지우고, 지우지 못하면 휴지통으로 (숨은 옛 앱이 남아 링크 열기를 가로채지 않게)
+  rm -rf "$stage_old" 2>/dev/null || mv "$stage_old" "$HOME/.Trash/Azur Promilia Launcher $ver 이전.app" 2>/dev/null
+  rm -rf "$dir/new"; result "ok $ver"
 else
-  result "fail 지금 런처를 옮기지 못했어요."
+  mv "$stage_old" "$app"; rm -rf "$stage_new"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요: $(why)"
 fi
+rm -f "$dir/mv.err"
 [ "$relaunch" = 1 ] && open -a "$app"
 rm -f "$dir/finish.plist"
 [ -n "$label" ] && launchctl bootout "gui/$(id -u)/$label" 2>/dev/null

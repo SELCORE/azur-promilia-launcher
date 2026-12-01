@@ -40,9 +40,11 @@ https://youtu.be/msRSRG-WunI
 
 ### 앱 받아서 쓰기 (쉬운 방법)
 
-1. [Releases](https://github.com/SELCORE/azur-promilia-launcher/releases)에서 `Azur-Promilia-Launcher.zip`을 받아 압축을 풀어요.
-2. `Azur Promilia Launcher.app`을 응용 프로그램 폴더로 옮겨요.
-3. 앱을 열어요. 처음에는 Apple 인증이 없는 앱이라 열리지 않아요.
+1. [Releases](https://github.com/SELCORE/azur-promilia-launcher/releases)에서 `Azur-Promilia-Launcher.dmg`를 받아 열어요.
+2. 창 안의 `Azur Promilia Launcher`를 옆의 **Applications(응용 프로그램)** 폴더로 끌어다 놓아요.
+   - 런처는 **꼭 응용 프로그램 폴더에서** 열어야 해요. 다운로드 폴더나 DMG에서 바로 열면 macOS가 앱을 읽기 전용 임시 위치에서 돌려서 업데이트 버튼이 실패하고, 넥슨 로그인 링크가 다른 사본으로 갈 수 있어요.
+   - 다른 곳에서 열면 런처가 "응용 프로그램 폴더로 옮길게요"를 띄우고, **옮기고 다시 열기**를 누르면 알아서 옮겨요. 관리자 계정이 아니면 `~/Applications`로 옮겨요.
+3. 응용 프로그램 폴더에서 앱을 열어요. 처음에는 Apple 인증이 없는 앱이라 열리지 않아요.
    - **시스템 설정 > 개인정보 보호 및 보안**에서 맨 아래 **그래도 열기**를 누르세요.
    - 한 번만 하면 돼요.
 
@@ -185,6 +187,11 @@ open "dist/Azur Promilia Launcher.app"
 - 터미널에서는 `./azurctl.sh self-update --app "/Applications/Azur Promilia Launcher.app"`로 바로 바꿀 수 있어요.
 
 ## 알려진 문제
+
+- **업데이트 버튼을 누르면 "지금 런처를 옮기지 못했어요" (0.5.3.1에서 고침)**
+  - 0.5.3까지는 업데이트할 때 지금 런처를 런처 데이터 폴더로 옮겨 두었다가 바꿨어요. 런처 데이터를 외장 드라이브로 옮겼으면 이게 다른 디스크로의 복사 후 지우기가 되어, macOS가 응용 프로그램 폴더의 앱을 지우는 걸 막아 실패할 수 있었어요.
+  - 0.5.3.1부터는 업데이트 작업을 내장 디스크의 캐시 폴더에서 하고, 런처가 있는 폴더 안에서 이름만 바꿔 갈아 끼워요. 실패하면 이유도 함께 보여 줘요.
+  - 이미 이 메시지가 뜬 0.5.2, 0.5.3은 업데이트 버튼으로는 계속 실패해요. [릴리스 페이지](https://github.com/SELCORE/azur-promilia-launcher/releases)에서 `Azur-Promilia-Launcher.dmg`를 받아 응용 프로그램 폴더에 덮어써 주세요. 설정과 게임은 그대로예요.
 
 - **게임 설치 뒤 넥슨 플러그가 안 켜짐: 넥슨 플러그 파일이 지워짐 (0.5.2에서 자동으로 되살려요)**
   - 넥슨 플러그로 게임을 설치하는 동안 넥슨 플러그 폴더의 파일 몇 개가 지워져 넥슨 플러그가 안 켜진다는 제보가 있어요.
