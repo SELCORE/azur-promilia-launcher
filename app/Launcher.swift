@@ -157,8 +157,10 @@ final class LauncherModel: ObservableObject {
     @Published var gameMode = true
     @Published var minimizePlug = true
     @Published var avx2 = true
-    /// 세마포어 재사용 (실험, 런타임 p9). 기본 꺼짐.
-    @Published var semReuse = false
+    /// 세마포어 재사용 (런타임 p9). 0.5.2부터 기본 켜짐, 켠 채 굳으면 자동으로 꺼져요.
+    @Published var semReuse = true
+    /// 켠 채 굳어서 런처가 자동으로 껐어요 (live의 semoff=yes)
+    @Published var semReuseAutoOff = false
     @Published var afterGame = "restore"
     @Published var batteryFps = true
     @Published var menuBar = true { didSet { if menuBar != oldValue { save("menu_bar", menuBar) } } }
@@ -169,6 +171,8 @@ final class LauncherModel: ObservableObject {
     @Published var gameHung = false
     /// 강제 종료 결과 띠
     @Published var forceQuitNote: String?
+    /// 넥슨 플러그 파일을 되살렸다는 띠 (azurctl.sh가 "되살렸어요"를 알리면)
+    @Published var plugFixNote: String?
     @Published var autoPlay = false
     /// 넥슨 플러그 게임 화면과 같은 그림 (background, game_logo, game_banner). 넥슨 공개 API에서 받아 이 맥에만 저장해요.
     @Published var art: [String: NSImage] = [:]
@@ -411,6 +415,7 @@ final class LauncherModel: ObservableObject {
         gameRunning = kv["game"] == "yes"
         gameHung = gameRunning && kv["hang"] == "yes"
         firstRun = kv["first"] == "yes"
+        semReuseAutoOff = kv["semoff"] == "yes"
         compilingShaders = gameRunning && kv["shaders"] == "yes"
         gameCPU = Int(kv["game_cpu"] ?? "0") ?? 0
         onBattery = kv["battery"] == "yes"
@@ -572,7 +577,7 @@ final class LauncherModel: ObservableObject {
         gameMode = kv["game_mode"] != "0"
         minimizePlug = kv["minimize_plug"] != "0"
         avx2 = kv["avx2"] != "0"
-        semReuse = kv["sem_reuse"] == "1"
+        semReuse = kv["sem_reuse"] != "0"
         afterGame = kv["after_game"] ?? "restore"
         batteryFps = kv["battery_fps"] != "0"
         menuBar = kv["menu_bar"] != "0"
@@ -684,6 +689,7 @@ final class LauncherModel: ObservableObject {
         Task {
             let (status, out) = await ctlRun("plug", timeout: 120)
             errorText = status == 0 ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
+            notePlugFix(out)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             acting = false
             await refreshRunning()
@@ -703,6 +709,12 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    func notePlugFix(_ out: String) {
+        if let line = out.split(whereSeparator: \.isNewline).first(where: { $0.contains("되살렸어요") }) {
+            plugFixNote = String(line)
+        }
+    }
+
     /// 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요 (azurctl.sh play).
     func play() {
         guard !acting else { return }
@@ -710,6 +722,7 @@ final class LauncherModel: ObservableObject {
         Task {
             let (status, out) = await ctlRun("play", timeout: 120)
             errorText = status == 0 ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
+            notePlugFix(out)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             acting = false
             await refreshRunning()
@@ -1015,6 +1028,9 @@ struct ContentView: View {
             pill(text: "게임이 멈춘 것 같아요. 진단을 기록 폴더에 남겼어요. 끄면 Wine도 같이 꺼져요 (⌃⌥⌘G).", button: "게임 끄기") {
                 m.forceQuitGame()
             }
+        }
+        if let note = m.plugFixNote {
+            pill(text: note, button: "닫기") { m.plugFixNote = nil }
         }
         if let note = m.forceQuitNote {
             pill(text: note, button: "기록 폴더") { m.openLogs(); m.forceQuitNote = nil }
@@ -1564,7 +1580,10 @@ struct SettingsPanel: View {
             row("AVX2 명령어 (Rosetta)", "게임 일부(Unity Burst)가 더 빠른 코드로 돌아요. 필드 64 → 67 FPS. 자주 튕기면 꺼 보세요.",
                 $m.avx2, restart: true) { m.save("avx2", $0) }
             line
-            row("세마포어 재사용", "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 날 게임이 멈춘 일이 있어 기본은 꺼 뒀어요.",
+            row("세마포어 재사용",
+                m.semReuseAutoOff
+                    ? "켠 채 게임이 굳어서 런처가 자동으로 껐어요. 기록 폴더의 hang 파일을 이슈에 붙여 주시면 원인을 찾을게요. 다시 켜도 돼요."
+                    : "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 채 게임이 굳으면 런처가 다음 실행부터 자동으로 꺼요.",
                 $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
         }
     }

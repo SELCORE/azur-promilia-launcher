@@ -273,6 +273,7 @@ cmd_install_plug() { # [--zip <65538.z00>]
   reg_add "$u" /v DisplayName /t REG_SZ /d 'NexonPlug'
   reg_add "$u" /v InstallLocation /t REG_SZ /d 'C:\Nexon\NexonPlug'
   reg_add "$u" /v Publisher /t REG_SZ /d 'NEXON Korea Corp.'
+  plug_snapshot
   echo "넥슨 플러그 설치 완료"
 }
 
@@ -419,7 +420,7 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 SETTINGS="$APP_HOME/settings.conf"
 SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse quit_key"
 setting_default() {
-  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
+  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -591,9 +592,51 @@ cmd_plug() {
   echo "넥슨 플러그를 켰어요."
 }
 
+# ---- 넥슨 플러그 파일 되살리기 ----
+# 게임을 처음 설치할 때 넥슨 플러그 폴더의 파일 몇 개가 지워져 넥슨 플러그가 안 켜진다는 제보가 있어요(2026-12-01).
+# 맥 백신이나 보안 프로그램이 Windows 보안 모듈(grap64.dll 등)을 위험한 파일로 보고 지웠을 수 있어요.
+# 설치할 때와 게임이 잘 켜질 때 넥슨 플러그 프로그램 파일의 사본을 떠 두고(APFS 복제라 공간을 거의 안 써요),
+# 넥슨 플러그를 켜기 전에 없어진 파일만 사본에서 되살려요. 로그인 정보가 든 LocalCache, save_file은 사본에 넣지 않아요.
+PLUG_DIR="$DRIVE_C/Nexon/NexonPlug"
+PLUG_SNAPSHOT="$APP_HOME/cache/nexonplug-files"
+plug_snapshot() {
+  [ -f "$PLUG_DIR/NexonPlug.exe" ] && [ -f "$PLUG_DIR/libcef.dll" ] || return 0
+  local tmp="$PLUG_SNAPSHOT.new"
+  rm -rf "$tmp"; mkdir -p "$(dirname "$tmp")"
+  cp -cR "$PLUG_DIR" "$tmp" 2>/dev/null || cp -R "$PLUG_DIR" "$tmp" 2>/dev/null || { rm -rf "$tmp"; return 0; }
+  rm -rf "$tmp/LocalCache" "$tmp/save_file"
+  find "$tmp" -name '*.log' -delete 2>/dev/null || true
+  rm -rf "$PLUG_SNAPSHOT"; mv "$tmp" "$PLUG_SNAPSHOT"
+}
+plug_restore_missing() {
+  local f n=0 list=""
+  if [ -d "$PLUG_SNAPSHOT" ]; then
+    while IFS= read -r f; do
+      [ -e "$PLUG_DIR/$f" ] && continue
+      mkdir -p "$PLUG_DIR/$(dirname "$f")"
+      cp -c "$PLUG_SNAPSHOT/$f" "$PLUG_DIR/$f" 2>/dev/null || cp "$PLUG_SNAPSHOT/$f" "$PLUG_DIR/$f" 2>/dev/null || continue
+      n=$((n + 1)); list="$list $f"
+    done < <(cd "$PLUG_SNAPSHOT" && find . -type f | sed 's|^\./||')
+  fi
+  # 사본이 없는데(0.5.1 이전에 설치) 넥슨 플러그 자체가 없어졌으면 넥슨에서 다시 받아 풀어요.
+  if [ ! -f "$PLUG_DIR/NexonPlug.exe" ]; then
+    local tmp; tmp="$(mktemp -d)"
+    fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그" && python3 -I "$SCRIPT_DIR/extract_zip.py" "$tmp/plug.zip" "$PLUG_DIR" &&
+      { n=$((n + 1)); list="$list (넥슨 플러그를 다시 받아 풀었어요)"; }
+    rm -rf "$tmp"
+  fi
+  if [ "$n" -gt 0 ]; then
+    mkdir -p "$LOG_DIR"
+    echo "$(date '+%F %T') 넥슨 플러그 파일 ${n}개가 없어져 있어서 되살렸어요:$list" >> "$LOG_DIR/plug-restored.log"
+    echo "넥슨 플러그 파일 ${n}개가 지워져 있어서 되살렸어요. 맥 백신이나 보안 프로그램이 지웠을 수 있어요 (logs/plug-restored.log)."
+  fi
+  return 0
+}
+
 plug_prepare() { # 넥슨 플러그를 켜기 전에 글꼴, Mono, 설정을 맞춰요
   need_prefix
   [ "$(cmd_running)" = no ] && disable_nexon_launcher_service_offline
+  plug_restore_missing
   [ -f "$DRIVE_C/Nexon/NexonPlug/NexonPlug.exe" ] || die "넥슨 플러그가 없어요. 먼저 ./azurctl.sh setup"
   mkdir -p "$LOG_DIR"
   fonts_current || cmd_install_fonts >/dev/null
@@ -674,6 +717,7 @@ PLUGMIN="$SCRIPT_DIR/plugmin.exe"
 GAME_WATCH_PID="$APP_HOME/.game-watcher.pid"
 STALL_LOG="$LOG_DIR/stalls.log"
 HANG_FLAG="$APP_HOME/.game-hung"   # "<게임 pid> <진단 파일>"
+SEM_AUTO_OFF="$APP_HOME/.sem-reuse-auto-off"   # 세마포어 재사용을 켠 채 굳어서 자동으로 끈 시각과 진단 파일
 # 게임 진단: 명령줄(로그인 토큰)은 읽지 않아요. sample의 경로에서 사용자 이름을, 스레드 이름의 주소 뒤 값을 가려요.
 hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   local g="$1" why="${2:-멈춤}" f ws
@@ -739,6 +783,9 @@ game_watch_loop() {
     fi
     if [ -n "$g" ]; then
       [ -f "$LOGIN_NEEDED" ] && { rm -f "$LOGIN_NEEDED"; touch "$PLAY_OK"; }
+      if [ "$g" != "$last" ] && { [ ! -d "$PLUG_SNAPSHOT" ] || [ $((now - $(stat -f %m "$PLUG_SNAPSHOT" 2>/dev/null || echo 0))) -gt 43200 ]; }; then
+        plug_snapshot &   # 게임이 켜졌으니 지금 넥슨 플러그 파일은 잘 돌아가는 상태예요
+      fi
       if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; focused=""; rm -f "$HANG_FLAG"; fi
       # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
       if [ -f "$PLUGMIN" ]; then
@@ -772,7 +819,15 @@ game_watch_loop() {
             diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%")"
             echo "$g $diag" > "$HANG_FLAG"
             echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
-            osascript -e 'display notification "⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요." with title "아주르 프로밀리아가 멈춘 것 같아요" sound name "Funk"' >/dev/null 2>&1
+            local off_note=""
+            # 세마포어 재사용(실험)을 켠 채 굳었으면 다음 실행부터 꺼요. 원인이 다른 데 있어도 안전한 쪽으로.
+            if [ "$(setting sem_reuse)" = 1 ]; then
+              cmd_set sem_reuse 0 >/dev/null 2>&1 && echo "$(date '+%F %T') ${diag##*/}" > "$SEM_AUTO_OFF"
+              echo "$(date '+%F %T') 세마포어 재사용을 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
+              echo "세마포어 재사용: 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
+              off_note=" 세마포어 재사용은 다음부터 꺼 둘게요."
+            fi
+            osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
           fi
         elif [ "$stalled" = 1 ]; then
           echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"; stalled=0; low=0
@@ -836,7 +891,8 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   local avx=""
   [ "$(setting avx2)" = 1 ] && avx=1
   # 세마포어 재사용 (런타임 p9의 Wine 9번 패치): 게임 메인 스레드가 쓰지 않고 닫는 세마포어를 Wine이 다시 써서
-  # 필드 FPS가 61에서 74로 올랐지만, 켠 날 게임이 장면 전환 뒤 멈춘 일이 한 번 있어서 기본은 꺼 둬요 (0.4.9).
+  # 필드 FPS가 61에서 74로 올라요. 2026-11-29에 켠 채 한 번 굳은 일이 있어서 0.4.9~0.5.1은 기본으로 껐는데,
+  # 0.5.2부터 다시 기본으로 켜고, 켠 채 게임이 굳으면 감시가 다음 실행부터 자동으로 꺼요(SEM_AUTO_OFF).
   # WINE_AZUR_SEMAPHORE_REUSE를 직접 주면 그 값이 이겨요.
   local semreuse=0
   [ "$(setting sem_reuse)" = 1 ] && semreuse=1
@@ -912,13 +968,14 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
     read -r req < "$LOGIN_NEEDED" 2>/dev/null || true
     [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
   fi
-  local hang=no first=no shaders=no
+  local hang=no first=no shaders=no semoff=no
+  [ -f "$SEM_AUTO_OFF" ] && [ "$(setting sem_reuse)" = 0 ] && semoff=yes
   [ -n "$g" ] && [ -f "$HANG_FLAG" ] && [ "$(cut -d' ' -f1 "$HANG_FLAG" 2>/dev/null)" = "$g" ] && hang=yes
   # first: 이 맥에서 게임이 아직 한 번도 안 켜졌어요 (넥슨 플러그, NGM, 게임 모두 처음이라 파일을 받느라 느려요)
   [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player-prev.log" ] || first=yes
   # shaders: 게임 중 Metal 셰이더 컴파일러가 바빠요 (처음 가는 곳에서 그래픽을 만드는 중이라 끊길 수 있어요)
   if [ -n "$g" ] && [ "$(ps -axo %cpu=,comm= | awk '/MTLCompilerService/ { s += $1 } END { printf "%d", s }')" -ge 40 ]; then shaders=yes; fi
-  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders"
+  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders semoff=$semoff"
 }
 
 cmd_running() { # 이 런처의 wineserver가 떠 있으면 yes, 서버 없이 Wine 프로세스만 남았으면 stale, 아니면 no
@@ -1030,7 +1087,7 @@ cmd_report() {
     echo "스왑: $(sysctl -n vm.swapusage 2>/dev/null)"
     echo '```'
     local f
-    for f in "$LOG_DIR/setup.log" "$LOG_DIR/nexonplug.log" "$LOG_DIR/nexonplug-prev.log" "$STALL_LOG" \
+    for f in "$LOG_DIR/setup.log" "$LOG_DIR/nexonplug.log" "$LOG_DIR/nexonplug-prev.log" "$STALL_LOG" "$LOG_DIR/plug-restored.log" \
              "$DRIVE_C/ProgramData/Nexon/NGM/NGM.log" \
              "$DRIVE_C/users/crossover/AppData/Roaming/Nexon/nxDownloader/config/service.log"; do
       [ -f "$f" ] || continue
