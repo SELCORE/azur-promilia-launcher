@@ -215,6 +215,16 @@ final class LauncherModel: ObservableObject {
     @Published var setupNote: String?
     /// 처음 준비가 끝나고 메인 화면으로 넘어왔을 때 한 번 보여 줄 안내
     @Published var welcomeNote: String?
+    /// 준비 화면에 보일 것: 처음 준비인지, 받아야 할 것 (azurctl.sh setup-plan)
+    @Published var setupFresh = true
+    @Published var setupNeed: [String] = ["runtime", "mono", "webview2", "plug", "ngm"]
+    func loadSetupPlan() async {
+        let (_, out) = await ctlRun("setup-plan", timeout: 60)
+        for line in out.split(whereSeparator: \.isNewline).map(String.init) {
+            if line.hasPrefix("fresh=") { setupFresh = line.hasSuffix("1") }
+            if line.hasPrefix("need=") { setupNeed = line.dropFirst(5).split(separator: " ").map(String.init) }
+        }
+    }
     @Published var setupStarted: Date?
     @Published var dlName = ""
     @Published var dlDone: Double = 0
@@ -273,6 +283,12 @@ final class LauncherModel: ObservableObject {
     // 새 버전
     @Published var newVersion: String?
     @Published var newVersionURL: URL?
+    /// 새 버전 릴리스의 제목, 바뀐 점(릴리스 노트의 "바뀐 점" 부분), 업데이트 zip 크기(바이트)
+    @Published var newVersionTitle = ""
+    @Published var newVersionNotes = ""
+    @Published var newVersionBytes: Double = 0
+    /// 업데이트 화면 (무엇이 바뀌는지, 무엇을 받는지 보여 주고 업데이트를 눌러야 시작)
+    @Published var showUpdate = false
     /// 업데이트 버튼을 눌러 새 런처를 받고 검사하는 중
     @Published var updating = false
     /// 업데이트하지 못한 까닭. 있으면 "받으러 가기"로 바꿔 보여 줘요.
@@ -388,6 +404,7 @@ final class LauncherModel: ObservableObject {
         default: state = .needsSetup
         }
         if state == .noDrive { await loadHomeInfo(); return }
+        if state == .needsSetup && !busy { await loadSetupPlan() }
         await loadSettings()
         await refreshRunning()
         // 런처를 열면 바로 게임 시작 (설정), 앱을 연 처음 한 번만
@@ -553,6 +570,15 @@ final class LauncherModel: ObservableObject {
             if isNewer(v, than: appVersion) {
                 newVersion = v
                 newVersionURL = URL(string: rel["html_url"] as? String ?? "")
+                newVersionTitle = rel["name"] as? String ?? "v\(v)"
+                newVersionNotes = Self.changesSection(rel["body"] as? String ?? "")
+                let assets = rel["assets"] as? [[String: Any]] ?? []
+                newVersionBytes = (assets.first { ($0["name"] as? String) == "Azur-Promilia-Launcher.zip" }?["size"] as? NSNumber)?.doubleValue ?? 0
+                // 런처를 열었을 때 새 버전이 있으면 업데이트 화면을 한 번 띄워요 (버전마다 한 번, 게임 중이 아닐 때)
+                if UserDefaults.standard.string(forKey: "updateScreenShown") != v, !gameRunning, state != .needsSetup {
+                    UserDefaults.standard.set(v, forKey: "updateScreenShown")
+                    showUpdate = true
+                }
             }
             return   // 가장 최근 앱 릴리스만 비교해요
         }
@@ -573,9 +599,27 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    /// 업데이트: 새 런처를 받아 검사하고(azurctl.sh self-update), 이 앱이 꺼지면 바꿔서 다시 열어요.
-    /// 바꾸는 일은 launchd 작업이 해요. 이 앱이 꺼질 때 같이 꺼지지 않아요.
+    /// 릴리스 노트에서 "## 바뀐 점" 부분만 (다음 "## " 제목 전까지). 없으면 앞부분.
+    static func changesSection(_ body: String) -> String {
+        let lines = body.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
+        var out: [String] = [], inside = false
+        for l in lines {
+            if l.hasPrefix("## ") { if inside { break }; inside = l.contains("바뀐 점"); continue }
+            if inside { out.append(l) }
+        }
+        if out.isEmpty { out = Array(lines.prefix(20)) }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 업데이트 버튼(소식 띠, 설정): 바로 받지 않고 업데이트 화면을 열어요.
     func selfUpdate() {
+        guard newVersion != nil else { return }
+        showUpdate = true
+    }
+
+    /// 업데이트 화면의 업데이트: 새 런처를 받아 검사하고(azurctl.sh self-update), 이 앱이 꺼지면 바꿔서 다시 열어요.
+    /// 바꾸는 일은 launchd 작업이 해요. 이 앱이 꺼질 때 같이 꺼지지 않아요.
+    func startSelfUpdate() {
         guard let v = newVersion, !updating else { return }
         if gameRunning {
             notice = "게임을 끈 뒤에 업데이트해 주세요. 게임 중에는 런처를 바꾸지 않아요."
@@ -583,15 +627,22 @@ final class LauncherModel: ObservableObject {
         }
         updating = true
         updateError = nil
+        resetProgress()
+        setupStarted = Date()
+        setupHeading = "업데이트"
+        setupTitle = "새 런처 찾기"
         Task {
             let pid = String(ProcessInfo.processInfo.processIdentifier)
-            let (rc, out) = await ctlRun("self-update", "--app", Bundle.main.bundlePath, "--version", v,
-                                         "--wait-pid", pid, timeout: 600)
+            let (rc, out) = await shell([ctl, "self-update", "--app", Bundle.main.bundlePath, "--version", v,
+                                         "--wait-pid", pid], timeout: 600, onLine: { line in
+                Task { @MainActor [weak self] in self?.handleProgressLine(line) }
+            })
             if rc == 0, out.contains("self-update: ready") {
                 NSApp.terminate(nil)
                 return
             }
             updating = false
+            resetProgress()
             let why = out.split(whereSeparator: \.isNewline).last { $0.hasPrefix("오류: ") }
             updateError = why.map { String($0.dropFirst(4)) } ?? "알 수 없는 문제가 생겼어요. 문제 보고를 눌러 주세요."
         }
@@ -1143,6 +1194,8 @@ struct ContentView: View {
         .background(alignment: .top) { heroArt.ignoresSafeArea() }
         .background(Color.black.ignoresSafeArea())
         .overlay { settingsOverlay }
+        .overlay { if m.showUpdate && m.newVersion != nil { updateScreen.transition(.opacity) } }
+        .animation(.easeInOut(duration: 0.25), value: m.showUpdate)
         .preferredColorScheme(.dark)
         .alert("알림", isPresented: Binding(get: { m.notice != nil }, set: { if !$0 { m.notice = nil } })) {
             Button("확인") { m.notice = nil }
@@ -1312,6 +1365,165 @@ struct ContentView: View {
         }
     }
 
+    // MARK: 업데이트 화면 (처음 준비 화면과 같은 모양)
+
+    var updateScreen: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 0) {
+                Text("AZUR PROMILIA LAUNCHER")
+                    .font(.system(size: 12, weight: .heavy)).tracking(1.6)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.top, 4)
+                Spacer(minLength: 0)
+                HStack(alignment: .top, spacing: 32) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(m.updating ? "업데이트하는 중이에요" : "새 버전이 나왔어요")
+                            .font(.system(size: 28, weight: .bold))
+                        Text("v\(m.appVersion)  →  v\(m.newVersion ?? "")")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("바뀐 점").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                            .padding(.top, 4)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                Text(Self.notesText(m.newVersionNotes))
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .id("notes-top")
+                            }
+                            .onAppear { proxy.scrollTo("notes-top", anchor: .top) }   // 바뀐 점은 처음부터 보이게
+                        }
+                        .frame(height: 230)
+                        if let u = m.newVersionURL {
+                            Button("릴리스 페이지에서 보기") { NSWorkspace.shared.open(u) }
+                                .buttonStyle(.link).font(.system(size: 12))
+                        }
+                    }
+                    .frame(width: 400, alignment: .leading)
+                    Group {
+                        if m.updating {
+                            updateProgressPanel(now: ctx.date)
+                        } else {
+                            updateIntroPanel
+                        }
+                    }
+                    .frame(width: 440)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 36)
+            .padding(.bottom, 28)
+            .frame(width: Self.width, height: Self.heroHeight + Self.barHeight, alignment: .topLeading)
+            .background { fullArtBackground }
+            .foregroundStyle(.white)
+        }
+    }
+
+    /// 릴리스 노트(마크다운 일부)를 읽기 쉬운 글로: "### 제목"은 굵게, "- "는 점, **굵게**와 `코드`는 그대로 강조
+    static func notesText(_ md: String) -> AttributedString {
+        var out = AttributedString()
+        for raw in md.components(separatedBy: "\n") {
+            var line = raw
+            var heading = false
+            if line.hasPrefix("### ") { line = String(line.dropFirst(4)); heading = true }
+            else if line.hasPrefix("- ") { line = "•  " + line.dropFirst(2) }
+            else if line.hasPrefix("  - ") { line = "     ◦  " + line.dropFirst(4) }
+            var part = (try? AttributedString(markdown: line)) ?? AttributedString(line)
+            if heading {
+                part.font = .system(size: 13.5, weight: .bold)
+                if !out.characters.isEmpty { out.append(AttributedString("\n")) }
+            }
+            out.append(part)
+            out.append(AttributedString("\n"))
+        }
+        return out
+    }
+
+    var updateIntroPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("받을 파일").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("런처 v\(m.newVersion ?? "")").font(.system(size: 13, weight: .medium))
+                    Text("이 런처의 GitHub 릴리스").font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                }
+                Spacer(minLength: 8)
+                Text(m.newVersionBytes > 0 ? Self.size(m.newVersionBytes) : "약 2MB")
+                    .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            }
+            Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+            Text("받은 파일이 GitHub에 올라간 것과 같은지(체크섬), 서명이 맞는지 확인한 뒤 바꿔요. 업데이트하면 런처가 잠깐 꺼졌다가 다시 열려요. 설정과 게임은 그대로예요.")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            if m.gameRunning {
+                Text("게임을 끈 뒤에 업데이트할 수 있어요.").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(hex: "#ffcc80"))
+            }
+            if let e = m.updateError {
+                Text("업데이트하지 못했어요: \(e)").font(.system(size: 12)).foregroundStyle(Color(hex: "#ff8a80"))
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 12) {
+                BigButton(title: m.updateError == nil ? "업데이트" : "다시 시도", enabled: !m.gameRunning) { m.startSelfUpdate() }
+                Button("나중에") { m.showUpdate = false }
+                    .buttonStyle(.plain).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 12)
+            }
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
+    }
+
+    func updateProgressPanel(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("업데이트").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                if let start = m.setupStarted {
+                    Text("\(Self.duration(now.timeIntervalSince(start)))째")
+                        .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            Text(m.setupTitle.isEmpty ? "준비하는 중…" : m.setupTitle)
+                .font(.system(size: 17, weight: .semibold)).lineLimit(2)
+            if !m.dlName.isEmpty, m.dlTotal > 0 {
+                ProgressView(value: min(m.dlDone, m.dlTotal), total: m.dlTotal).progressViewStyle(.linear).tint(.white)
+                Text(downloadLine).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            } else {
+                ProgressView().progressViewStyle(.linear).tint(.white)
+            }
+            Spacer(minLength: 8)
+            Text("다 되면 런처가 꺼졌다가 새 버전으로 다시 열려요. 그동안 런처를 끄지 마세요.")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
+    }
+
+    /// 처음 준비 화면과 업데이트 화면의 배경: 게임 그림을 창 전체에, 왼쪽 글자 뒤는 더 어둡게
+    var fullArtBackground: some View {
+        ZStack {
+            if let bg = m.art["background"] {
+                Image(nsImage: bg).resizable().aspectRatio(contentMode: .fill)
+                    .frame(width: Self.width, height: Self.heroHeight + Self.barHeight + 40).clipped()
+            } else {
+                LinearGradient(colors: [m.keyColor.opacity(0.9), .black], startPoint: .top, endPoint: .bottom)
+            }
+            LinearGradient(colors: [.black.opacity(0.35), .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.35), .clear],
+                           startPoint: .leading, endPoint: UnitPoint(x: 0.6, y: 0.5))
+        }
+        .ignoresSafeArea()
+    }
+
     // MARK: 처음 준비 화면 (런처를 처음 열었을 때 전체 창)
 
     static let setupStepNames = ["Wine + DXMT 런타임", "Wine 환경 준비", "WebView2 런타임", "넥슨 플러그 설치", "NGM 설치", "호환 설정"]
@@ -1341,31 +1553,19 @@ struct ContentView: View {
             .padding(.horizontal, 36)
             .padding(.bottom, 28)
             .frame(width: Self.width, height: Self.heroHeight + Self.barHeight, alignment: .topLeading)
-            .background {
-                // 배경 그림을 창 전체에 (메인 화면의 그림은 위쪽만 덮어요)
-                ZStack {
-                    if let bg = m.art["background"] {
-                        Image(nsImage: bg).resizable().aspectRatio(contentMode: .fill)
-                            .frame(width: Self.width, height: Self.heroHeight + Self.barHeight + 40).clipped()
-                    } else {
-                        LinearGradient(colors: [m.keyColor.opacity(0.9), .black], startPoint: .top, endPoint: .bottom)
-                    }
-                    LinearGradient(colors: [.black.opacity(0.35), .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
-                    // 왼쪽 단계 목록 뒤를 더 어둡게 (밝은 그림 위 글자가 잘 보이게)
-                    LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.35), .clear],
-                                   startPoint: .leading, endPoint: UnitPoint(x: 0.6, y: 0.5))
-                }
-                .ignoresSafeArea()
-            }
+            .background { fullArtBackground }
             .foregroundStyle(.white)
         }
     }
 
     var setupStepList: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(m.errorText != nil && !m.busy ? "준비하다가 멈췄어요" : (m.busy ? "처음 준비하는 중이에요" : "처음 준비가 필요해요"))
+            Text(m.errorText != nil && !m.busy ? "준비하다가 멈췄어요"
+                 : m.setupFresh ? (m.busy ? "처음 준비하는 중이에요" : "처음 준비가 필요해요")
+                 : (m.busy ? "업데이트하는 중이에요" : "실행 도구 업데이트가 필요해요"))
                 .font(.system(size: 28, weight: .bold))
-            Text("게임을 실행할 도구(Wine, 넥슨 플러그 등)를 받아 설치해요. 처음 한 번만 하고, 다 끝나면 런처 화면으로 넘어가요.")
+            Text(m.setupFresh ? "게임을 실행할 도구(Wine, 넥슨 플러그 등)를 받아 설치해요. 처음 한 번만 하고, 다 끝나면 런처 화면으로 넘어가요."
+                              : "새 런처에 맞는 실행 도구(Wine 런타임 등)가 필요해요. 바뀐 것만 받고, 다 끝나면 런처 화면으로 넘어가요.")
                 .font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
                 .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 10) {
@@ -1397,37 +1597,45 @@ struct ContentView: View {
     }
 
     /// 받을 파일 (이름, 받는 곳, 크기). azurctl.sh의 setup이 받는 것과 같아야 해요.
-    static let setupDownloads: [(String, String, String)] = [
-        ("Wine + DXMT 런타임", "이 런처의 GitHub 릴리스", "약 296MB"),
-        ("Wine Mono (.NET 실행용)", "WineHQ", "약 40MB"),
-        ("WebView2 런타임 (넥슨 플러그 화면)", "Microsoft", "약 200MB"),
-        ("넥슨 플러그", "넥슨 공식 서버", "약 182MB"),
-        ("NGM (게임 실행기)", "넥슨 공식 서버", "약 10MB"),
+    static let setupDownloads: [(id: String, name: String, from: String, mb: Int)] = [
+        ("runtime", "Wine + DXMT 런타임", "이 런처의 GitHub 릴리스", 296),
+        ("mono", "Wine Mono (.NET 실행용)", "WineHQ", 40),
+        ("webview2", "WebView2 런타임 (넥슨 플러그 화면)", "Microsoft", 200),
+        ("plug", "넥슨 플러그", "넥슨 공식 서버", 182),
+        ("ngm", "NGM (게임 실행기)", "넥슨 공식 서버", 10),
     ]
 
     /// 처음 준비 전: 무엇을 어디서 얼마나 받는지 알리고, 다운로드를 눌러야 시작해요.
     var setupIntroPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("받을 파일").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+            let items = Self.setupDownloads.filter { m.setupNeed.contains($0.id) }
             VStack(spacing: 7) {
-                ForEach(Self.setupDownloads, id: \.0) { item in
+                ForEach(items, id: \.id) { item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.0).font(.system(size: 13, weight: .medium))
-                            Text(item.1).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                            Text(item.name).font(.system(size: 13, weight: .medium))
+                            Text(item.from).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer(minLength: 8)
-                        Text(item.2).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+                        Text("약 \(item.mb)MB").font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
                     }
+                }
+                if items.isEmpty {
+                    Text("받을 파일이 없어요. 이미 있는 파일로 다시 설정만 해요.")
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
             HStack {
                 Text("합계").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text("약 730MB 받기 · 설치하면 약 5GB").font(.system(size: 12, weight: .semibold).monospacedDigit())
+                Text("약 \(items.reduce(0) { $0 + $1.mb })MB 받기" + (m.setupFresh ? " · 설치하면 약 5GB" : ""))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
             }
-            Text("게임 본편(약 82GB)은 준비가 끝난 뒤 넥슨 플러그에서 받아요. 이미 있는 파일은 다시 받지 않아요.")
+            Text(m.setupFresh ? "게임 본편(약 82GB)은 준비가 끝난 뒤 넥슨 플러그에서 받아요. 이미 있는 파일은 다시 받지 않아요."
+                              : "받은 게임, 로그인, 설정은 그대로예요.")
                 .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)

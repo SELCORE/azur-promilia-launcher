@@ -1507,6 +1507,20 @@ cmd_detect_sources() {
   echo "$out"
 }
 
+ngm_present() { local f; for f in NGM.exe NGM64.exe SIG.exe; do [ -s "$DRIVE_C/ProgramData/Nexon/NGM/$f" ] || return 1; done; }
+cmd_setup_plan() { # 앱의 준비 화면이 쓰는 목록: 처음인지(fresh=1|0)와 받아야 할 것 (runtime mono webview2 plug ngm)
+  local need=""
+  [ -d "$DRIVE_C/windows" ] && echo "fresh=0" || echo "fresh=1"
+  if ! runtime_current; then
+    local c="$APP_HOME/cache/$RUNTIME_NAME.tar.xz"
+    { [ -f "$c" ] && [ "$(sha_of "$c")" = "$RUNTIME_SHA256" ]; } || need+="runtime "
+  fi
+  { [ -d "$DRIVE_C/windows" ] && mono_current; } || need+="mono "
+  { [ -d "$DRIVE_C/windows" ] && [ -n "$(webview2_version 2>/dev/null)" ]; } || [ -n "$(cmd_detect_sources | grep -o -- --webview2-from)" ] || need+="webview2 "
+  [ -f "$PLUG_DIR/NexonPlug.exe" ] || need+="plug "
+  ngm_present || need+="ngm "
+  echo "need=${need% }"
+}
 cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossover BOTTLE]
   local runtime_from="" wv2_from="" import_bottle=""
   while [ $# -gt 0 ]; do
@@ -1529,8 +1543,9 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
     say "3/6 WebView2 런타임 (넥슨 플러그 화면용)"
     if [ -n "$wv2_from" ]; then cmd_install_webview2 --from "$wv2_from"; else cmd_install_webview2; fi
   fi
-  say "4/6 넥슨 플러그 설치"; cmd_install_plug
-  say "5/6 NGM 설치"; cmd_install_ngm
+  # 이미 있으면 다시 받지 않아요 (런타임만 바뀐 업데이트 등). 지워진 파일은 넥슨 플러그를 켤 때 되살려요.
+  if [ -f "$PLUG_DIR/NexonPlug.exe" ]; then say "4/6 넥슨 플러그 (이미 있어요)"; else say "4/6 넥슨 플러그 설치"; cmd_install_plug; fi
+  if ngm_present; then say "5/6 NGM (이미 있어요)"; else say "5/6 NGM 설치"; cmd_install_ngm; fi
   say "6/6 호환 설정"; cmd_configure; cmd_install_fonts
   restore_kept_game
   if [ -n "$import_bottle" ] && [ ! -e "$DRIVE_C/Nexon/AzurPromilia" ]; then
@@ -1621,7 +1636,7 @@ sys.exit(2)' "$want" "$UPDATE_ASSET")" ||
 
   say "v$ver 받기 (지금 v$cur)"
   rm -rf "$UPDATE_DIR"; mkdir -p "$UPDATE_DIR"
-  curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -A "$UA" -o "$UPDATE_DIR/$UPDATE_ASSET" "$url" ||
+  fetch "$url" "$UPDATE_DIR/$UPDATE_ASSET" "새 런처 v$ver" ||
     die "새 런처를 받지 못했어요. 네트워크를 확인하고 다시 해 보세요."
   got="$(shasum -a 256 "$UPDATE_DIR/$UPDATE_ASSET" | awk '{print $1}')"
   [ "$got" = "$sha" ] || die "받은 파일이 GitHub에 올라간 파일과 달라요 (sha256). 다시 해 보세요."
@@ -1753,7 +1768,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home|setup-plan)
     "cmd_${sub//-/_}" "$@" ;;
   *) sed -n '2,22p' "$0"; exit 1 ;;
 esac
