@@ -1008,6 +1008,10 @@ game_watch_loop() {
       read -r req limit hide < "$PLAY_REQUEST" 2>/dev/null
       [[ "$req" =~ ^[0-9]+$ ]] || req=0; [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
       if [ -n "$g" ]; then rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"; touch "$PLAY_OK"
+      elif [ $((now - req)) -gt "$limit" ] && downloading_now; then
+        # 게임을 받는 중이에요: 로그인 문제가 아니에요. 받는 상황을 볼 수 있게 넥슨 플러그를 다시 띄우고 기다림을 그만둬요.
+        rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"
+        [ "$hide" = 1 ] && plugmin_run /restore
       elif [ $((now - req)) -gt "$limit" ] && ! { [ $((now - req)) -le $((limit + 90)) ] && pgrep -f "$NGM_PATTERN" >/dev/null; }; then
         # 시간이 지났고 NGM도 게임을 켜고 있지 않아요: 로그인이나 점검 안내를 볼 수 있게 넥슨 플러그를 다시 띄우고,
         # 런처와 맥 알림으로 직접 로그인해 달라고 알려요. 다음에는 넥슨 플러그를 숨기지 않아요.
@@ -1201,9 +1205,10 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
     [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
     [[ "$lim" =~ ^[0-9]+$ ]] || lim=150
     if pgrep -f "$NGM_PATTERN" >/dev/null && [ "$age" -le $((lim + 90)) ]; then stage=ngm
+    elif downloading_now; then stage=none   # 게임을 받는 중 (런처는 다운로드 띠를 보여줘요)
     elif [ "$age" -gt "$lim" ]; then stage=needlogin
     else stage=login; fi
-  elif [ -f "$LOGIN_NEEDED" ] && [ "$plug" = yes ]; then
+  elif [ -f "$LOGIN_NEEDED" ] && [ "$plug" = yes ] && ! downloading_now; then
     stage=needlogin
     read -r req < "$LOGIN_NEEDED" 2>/dev/null || true
     [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
@@ -1263,14 +1268,22 @@ cmd_shell()   { need_prefix; echo "WINEPREFIX=$PREFIX  wine=$WINE_DIR/bin/wine";
 # 게임 다운로드는 NGM이 해요. Wine에서는 가끔 중간에 멈추고 NGM이 꺼져서, 넥슨 플러그에서
 # 이어받기를 다시 눌러야 해요. 런처 창이 이걸 알아채서 안내할 수 있게 상태를 한 줄로 알려줘요.
 #   state=none|downloading|stalled|stopped|installed  game_gb=..  pieces=..
+# 넥슨이 게임을 받는 중인지 (download-status가 크기가 늘 때마다 고쳐 쓰는 기록이 2분 반 안이고 NGM이 떠 있어요).
+# 받는 동안에는 게임이 안 켜지는 게 정상이라 "로그인이 필요해요"로 보지 않아요.
+downloading_now() {
+  local stamp="$APP_HOME/.download-progress"
+  [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -f %m "$stamp") )) -le 150 ] && pgrep -f 'NGM64\.exe' >/dev/null
+}
 cmd_download_status() {
   local game="$DRIVE_C/Nexon/AzurPromilia" pend="$DRIVE_C/Nexon/Download/2887/install"
   local gb pieces state ngm=no stamp="$APP_HOME/.download-progress"
   # 게임 중에는 폴더 크기를 재지 않아요 (85GB를 훑는 일이라 게임에 방해돼요).
   if pgrep -f 'AzurPromilia\.exe' >/dev/null 2>&1; then echo "state=playing game_gb=0.0 pieces=none"; return 0; fi
   pgrep -f 'NGM64\.exe' >/dev/null && ngm=yes
-  gb="$(du -sk "$game" 2>/dev/null | awk '{printf "%.1f", $1/1048576}')"; gb="${gb:-0.0}"
-  pieces="$(ls "$pend" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+  # 처음 설치할 때는 게임 폴더나 Download 폴더가 아직 없어요. 그때 실패로 끝나지 않게 || true (0.5.3.1까지는
+  # 여기서 조용히 끝나서 런처가 "게임을 받는 중"을 못 띄웠어요).
+  gb="$(du -sk "$game" 2>/dev/null | awk '{printf "%.1f", $1/1048576}')" || true; gb="${gb:-0.0}"
+  pieces="$(ls "$pend" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')" || true
   if [ "$ngm" = yes ]; then
     # 2분 넘게 크기가 그대로면 멈춘 것으로 봐요
     local now size last_size last_time
