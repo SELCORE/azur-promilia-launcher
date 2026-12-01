@@ -8,6 +8,7 @@ CrossOver 없이 무료 Wine과 DXMT로 넥슨 플러그와 아주르 프로밀�
 
 https://youtu.be/msRSRG-WunI
 
+문의 디코 irxxoa
 ## 지금 상태 (2026-11-29 기준)
 
 | 항목 | 결과 |
