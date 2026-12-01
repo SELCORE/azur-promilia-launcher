@@ -15,6 +15,7 @@ struct AzurLauncherApp: App {
                 .onAppear {
                     appDelegate.deliver = { [weak model] url in model?.openPlugURL(url) }
                     appDelegate.onScreenshotKey = { [weak model] in model?.takeScreenshot(fromHotKey: true) }
+                    appDelegate.onForceQuitKey = { [weak model] in model?.forceQuitGame(fromHotKey: true) }
                 }
         }
         .windowResizability(.contentSize)
@@ -40,7 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var deliver: ((String) -> Void)? { didSet { flush() } }
     /// ⌘⇧9 (게임 스크린샷)이 눌리면 불려요.
     var onScreenshotKey: (() -> Void)?
+    /// ⌃⌥⌘G (게임 강제 종료)가 눌리면 불려요.
+    var onForceQuitKey: (() -> Void)?
     private var hotKeyRef: EventHotKeyRef?
+    private var quitKeyRef: EventHotKeyRef?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSAppleEventManager.shared().setEventHandler(
@@ -49,17 +53,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerScreenshotHotKey()
     }
 
-    /// ⌘⇧9를 전역 단축키로 등록해요. 게임이 앞에 있어도 받아요. (Carbon 단축키라 손쉬운 사용 권한이 필요 없어요.)
+    /// ⌘⇧9(스크린샷)와 ⌃⌥⌘G(게임 강제 종료)를 전역 단축키로 등록해요. 게임이 앞에 있어도 받아요.
+    /// (Carbon 단축키라 손쉬운 사용 권한이 필요 없어요. ⌥⇧⌘Q는 macOS의 "바로 로그아웃"이라 피했어요.)
     private func registerScreenshotHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
-            guard let userData else { return noErr }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+            guard let userData, let event else { return noErr }
             let me = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
-            Task { @MainActor in me.onScreenshotKey?() }
+            var hk = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            let which = hk.id
+            Task { @MainActor in
+                if which == 2 { me.onForceQuitKey?() } else { me.onScreenshotKey?() }
+            }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         let id = EventHotKeyID(signature: OSType(0x415A_5552), id: 1)   // 'AZUR'
         RegisterEventHotKey(UInt32(kVK_ANSI_9), UInt32(cmdKey | shiftKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
+        let quitID = EventHotKeyID(signature: OSType(0x415A_5552), id: 2)
+        RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey | cmdKey), quitID, GetApplicationEventTarget(), 0, &quitKeyRef)
     }
 
     @objc func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
@@ -106,7 +119,8 @@ final class LauncherModel: ObservableObject {
     @Published var plugRunning = false
     @Published var gameRunning = false
     @Published var gameCPU = 0
-    /// 게임시작을 누른 뒤 게임이 켜지기 전: "login"(넥슨 플러그 로그인 중), "ngm"(NGM이 게임을 켜는 중), 아니면 "none"
+    /// 게임시작을 누른 뒤 게임이 켜지기 전: "login"(넥슨 플러그 로그인 중), "ngm"(NGM이 게임을 켜는 중),
+    /// "needlogin"(기다려도 로그인이 안 끝남: 넥슨 플러그에서 직접 로그인해야 해요), 아니면 "none"
     @Published var stage = "none"
     @Published var playAge = 0
     @Published var onBattery = false
@@ -116,6 +130,21 @@ final class LauncherModel: ObservableObject {
     @Published var acting = false
     @Published var busy = false
     @Published var progress = ""
+    // 처음 준비와 런타임 받기의 진행 (azurctl.sh의 "==> n/6 …", "받는 중: 이름", "@progress 받은 전체 이름", "@note 안내")
+    @Published var setupStep = 0
+    @Published var setupSteps = 6
+    @Published var setupTitle = ""
+    @Published var setupNote: String?
+    @Published var setupStarted: Date?
+    @Published var dlName = ""
+    @Published var dlDone: Double = 0
+    @Published var dlTotal: Double = 0
+    @Published var dlRate: Double = 0          // 바이트/초 (부드럽게 평균)
+    private var dlLast: (Date, Double)?
+    /// 이 맥에서 게임이 아직 한 번도 안 켜졌어요 (live의 first=yes): 첫 실행은 파일을 받느라 느려요
+    @Published var firstRun = false
+    /// 게임 중 Metal 셰이더 컴파일러가 바빠요 (live의 shaders=yes)
+    @Published var compilingShaders = false
     @Published var errorText: String?
 
     @Published var metalHud = false
@@ -134,6 +163,12 @@ final class LauncherModel: ObservableObject {
     @Published var batteryFps = true
     @Published var menuBar = true { didSet { if menuBar != oldValue { save("menu_bar", menuBar) } } }
     @Published var screenshotKey = true
+    /// ⌃⌥⌘G로 게임 강제 종료 (기본 켜짐)
+    @Published var quitKey = true
+    /// 게임이 굳었다고 감시가 알려 줌 (live의 hang=yes)
+    @Published var gameHung = false
+    /// 강제 종료 결과 띠
+    @Published var forceQuitNote: String?
     @Published var autoPlay = false
     /// 넥슨 플러그 게임 화면과 같은 그림 (background, game_logo, game_banner). 넥슨 공개 API에서 받아 이 맥에만 저장해요.
     @Published var art: [String: NSImage] = [:]
@@ -160,6 +195,8 @@ final class LauncherModel: ObservableObject {
     @Published var updateError: String?
     /// 업데이트한 뒤 처음 켜졌을 때 창 위에 보여 주는 결과 (알림 창은 창이 뜨기 전이라 안 떠서 띠로 보여 줘요)
     @Published var updateDone: String?
+    /// 설정의 "지금 확인" 결과 한 줄 (확인 중이면 "확인하는 중…")
+    @Published var updateCheckNote: String?
     // 알림 창
     @Published var notice: String?
 
@@ -372,6 +409,9 @@ final class LauncherModel: ObservableObject {
         running = s == "yes"
         plugRunning = kv["plug"] == "yes"
         gameRunning = kv["game"] == "yes"
+        gameHung = gameRunning && kv["hang"] == "yes"
+        firstRun = kv["first"] == "yes"
+        compilingShaders = gameRunning && kv["shaders"] == "yes"
         gameCPU = Int(kv["game_cpu"] ?? "0") ?? 0
         onBattery = kv["battery"] == "yes"
         stage = kv["stage"] ?? "none"
@@ -393,6 +433,16 @@ final class LauncherModel: ObservableObject {
     }
 
     /// GitHub 릴리스에서 이 앱보다 새 버전(v로 시작하는 태그)이 있는지 봐요.
+    /// 설정의 "지금 확인": 바로 확인하고 결과를 한 줄로 남겨요.
+    func checkNow() {
+        updateCheckNote = "확인하는 중…"
+        Task {
+            await checkForUpdate()
+            if let v = newVersion { updateCheckNote = "새 버전 v\(v)이 있어요." }
+            else if updateCheckNote == "확인하는 중…" { updateCheckNote = "최신 버전이에요." }
+        }
+    }
+
     func checkForUpdate() async {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=15") else { return }
         var req = URLRequest(url: url)
@@ -409,6 +459,21 @@ final class LauncherModel: ObservableObject {
                 newVersionURL = URL(string: rel["html_url"] as? String ?? "")
             }
             return   // 가장 최근 앱 릴리스만 비교해요
+        }
+    }
+
+    /// 게임 강제 종료 (⌃⌥⌘G, "게임 끄기"): 진단을 남기고 게임과 Wine을 꺼요. 맥을 다시 켜지 않아도 돼요.
+    func forceQuitGame(fromHotKey: Bool = false) {
+        if fromHotKey && !quitKey { return }
+        guard gameRunning || running else { return }
+        forceQuitNote = "게임을 끄는 중이에요…"
+        NSApp.activate(ignoringOtherApps: true)
+        Task {
+            let (_, out) = await ctlRun("force-quit", timeout: 60)
+            let line = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+            forceQuitNote = line.isEmpty ? "게임을 껐어요." : line + " (기록 폴더)"
+            gameHung = false
+            await refreshRunning()
         }
     }
 
@@ -512,6 +577,7 @@ final class LauncherModel: ObservableObject {
         batteryFps = kv["battery_fps"] != "0"
         menuBar = kv["menu_bar"] != "0"
         screenshotKey = kv["screenshot_key"] != "0"
+        quitKey = kv["quit_key"] != "0"
         autoPlay = kv["auto_play"] == "1"
         customResolution = kv["custom_resolution"] == "1"
         customFps = kv["custom_fps"] == "1"
@@ -548,22 +614,61 @@ final class LauncherModel: ObservableObject {
 
     func save(_ key: String, _ on: Bool) { save(key, on ? "1" : "0") }
 
+    func resetProgress() {
+        setupStep = 0; setupTitle = ""; setupNote = nil; setupStarted = nil
+        dlName = ""; dlDone = 0; dlTotal = 0; dlRate = 0; dlLast = nil
+    }
+
+    /// azurctl.sh가 내보내는 진행 한 줄을 화면 상태로 바꿔요.
+    func handleProgressLine(_ raw: String) {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("@progress ") {
+            let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
+            guard parts.count >= 3, let done = Double(parts[1]), let total = Double(parts[2]) else { return }
+            let name = parts.count > 3 ? parts[3] : dlName
+            let now = Date()
+            if name != dlName { dlName = name; dlRate = 0; dlLast = nil }
+            if let (t, d) = dlLast, now.timeIntervalSince(t) >= 0.4, done >= d {
+                let r = (done - d) / now.timeIntervalSince(t)
+                dlRate = dlRate == 0 ? r : dlRate * 0.7 + r * 0.3
+            }
+            if dlLast == nil || now.timeIntervalSince(dlLast!.0) >= 0.4 { dlLast = (now, done) }
+            dlDone = done; dlTotal = total
+            setupNote = nil
+        } else if line.hasPrefix("@note ") {
+            setupNote = String(line.dropFirst(6)); dlName = ""
+        } else if line.hasPrefix("받는 중: ") {
+            dlName = String(line.dropFirst(6)); dlDone = 0; dlTotal = 0; dlRate = 0; dlLast = nil
+        } else if line.hasPrefix("==> ") {
+            let text = String(line.dropFirst(4))
+            // "3/6 WebView2 …" 이면 단계, 아니면 지금 하는 일
+            if let slash = text.firstIndex(of: "/"), let n = Int(text[..<slash]),
+               let space = text.firstIndex(of: " "), let total = Int(text[text.index(after: slash)..<space]) {
+                setupStep = n; setupSteps = total; setupTitle = String(text[text.index(after: space)...])
+                dlName = ""; setupNote = nil
+            } else {
+                setupTitle = text
+            }
+            progress = text
+        }
+    }
+
     func setup() {
         busy = true
         errorText = nil
         progress = "준비를 시작해요…"
+        resetProgress()
+        setupStarted = Date()
+        setupTitle = "준비를 시작해요…"
         Task {
             let (status, out) = await shell(
                 ["-c", "\"$0\" setup $(\"$0\" detect-sources)", ctl],
                 timeout: nil,
                 onLine: { line in
-                    Task { @MainActor [weak self] in
-                        if line.hasPrefix("==>") || line.hasPrefix("받는 중") || line.contains("완료") {
-                            self?.progress = line.replacingOccurrences(of: "==> ", with: "")
-                        }
-                    }
+                    Task { @MainActor [weak self] in self?.handleProgressLine(line) }
                 })
             busy = false
+            resetProgress()
             if status != 0 {
                 let lastLines = out.split(whereSeparator: \.isNewline).suffix(3).joined(separator: "\n")
                 errorText = "준비하다가 문제가 생겼어요.\n\(lastLines)"
@@ -580,6 +685,19 @@ final class LauncherModel: ObservableObject {
             let (status, out) = await ctlRun("plug", timeout: 120)
             errorText = status == 0 ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+            acting = false
+            await refreshRunning()
+        }
+    }
+
+    /// 로그인이 안 끝났을 때: 넥슨 플러그를 다시 띄우고 앞으로 꺼내요. 꺼져 있으면 다시 켜요.
+    func showPlugForLogin() {
+        guard !acting else { return }
+        if !plugRunning { launchPlug(); Task { await bringPlugForward() }; return }
+        acting = true
+        Task {
+            _ = await ctlRun("show-plug", timeout: 30)
+            await bringPlugForward()
             acting = false
             await refreshRunning()
         }
@@ -603,6 +721,7 @@ final class LauncherModel: ObservableObject {
         if gameRunning { s = "게임 실행 중 · CPU \(gameCPU)%" }
         else if stage == "ngm" { s = "게임 켜는 중 · \(playAge)초" }
         else if stage == "login" { s = "넥슨 플러그 로그인 중 · \(playAge)초" }
+        else if stage == "needlogin" { s = "로그인이 필요해요" }
         else if plugRunning { s = "넥슨 플러그 켜짐" }
         else if stale { s = "Wine 프로세스가 남아 있어요" }
         else { s = "꺼져 있음" }
@@ -624,7 +743,13 @@ final class LauncherModel: ObservableObject {
                 notice = lines.dropLast().joined(separator: "\n") + "\n넥슨 플러그와 게임을 종료한 뒤 다시 눌러 주세요. 그때 고쳐요."
             } else {
                 progress = "런타임 파일을 고치는 중… (받아 둔 파일이 없으면 약 296MB를 받아요)"
-                let (status, fixOut) = await ctlRun("repair-runtime", timeout: nil)
+                resetProgress()
+                setupStarted = Date()
+                setupTitle = "런타임 파일 고치기"
+                let (status, fixOut) = await shell([ctl, "repair-runtime"], timeout: nil, onLine: { line in
+                    Task { @MainActor [weak self] in self?.handleProgressLine(line) }
+                })
+                resetProgress()
                 notice = fixOut.trimmingCharacters(in: .whitespacesAndNewlines)
                 if status != 0 { errorText = notice; notice = nil }
             }
@@ -874,6 +999,26 @@ struct ContentView: View {
     }
 
     @ViewBuilder var notices: some View {
+        if m.firstRun && (m.stage == "login" || m.stage == "ngm") {
+            pill(text: "처음 켜는 거라 오래 걸려요. 넥슨 플러그가 화면을 처음 그리고, NGM이 자기 파일을 받고, 게임이 첫 준비를 하느라 몇 분 걸릴 수 있어요. 창을 닫지 말고 기다려 주세요.")
+        }
+        if m.compilingShaders && m.firstRun {
+            pill(text: "게임이 그래픽(셰이더)을 처음 만드는 중이에요. 처음 가는 곳에서는 잠깐씩 끊길 수 있어요. 한 번 만들면 다음부터는 매끄러워요.")
+        }
+        if m.stage == "needlogin" && !m.gameRunning {
+            pill(text: m.plugRunning
+                    ? "로그인이 끝나지 않았어요. 넥슨 플러그 창에서 직접 로그인해 주세요. 로그인하면 게임이 바로 켜져요. 넥슨 플러그에 오류가 떠 있으면 설정 → 일반 → 문제 보고를 눌러 주세요."
+                    : "넥슨 플러그가 꺼져서 로그인이 끝나지 않았어요. 다시 켜서 로그인해 주세요.",
+                 button: m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그 켜기") { m.showPlugForLogin() }
+        }
+        if m.gameHung {
+            pill(text: "게임이 멈춘 것 같아요. 진단을 기록 폴더에 남겼어요. 끄면 Wine도 같이 꺼져요 (⌃⌥⌘G).", button: "게임 끄기") {
+                m.forceQuitGame()
+            }
+        }
+        if let note = m.forceQuitNote {
+            pill(text: note, button: "기록 폴더") { m.openLogs(); m.forceQuitNote = nil }
+        }
         if let done = m.updateDone {
             pill(text: done, button: "닫기") { m.updateDone = nil }
         }
@@ -904,7 +1049,9 @@ struct ContentView: View {
                               button: m.running ? nil : "넥슨 플러그 열기") { m.launchPlug() }
         default: EmptyView()
         }
-        if m.busy && !m.progress.isEmpty {
+        if m.busy && m.setupStarted != nil {
+            setupCard
+        } else if m.busy && !m.progress.isEmpty {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(m.progress).font(.callout).lineLimit(2)
@@ -915,6 +1062,63 @@ struct ContentView: View {
         if let e = m.errorText {
             pill(text: e, button: "닫기") { m.errorText = nil }
         }
+    }
+
+    /// 처음 준비 / 런타임 받기 진행: 단계, 지금 하는 일, 받는 파일의 막대·크기·속도·남은 시간
+    var setupCard: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text(m.setupStep > 0 ? "처음 준비 · \(m.setupStep)/\(m.setupSteps)단계" : "준비 중")
+                        .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                    Spacer()
+                    if let start = m.setupStarted {
+                        Text("\(Self.duration(ctx.date.timeIntervalSince(start)))째")
+                            .font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+                Text(m.setupTitle).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                if !m.dlName.isEmpty {
+                    if m.dlTotal > 0 {
+                        ProgressView(value: min(m.dlDone, m.dlTotal), total: m.dlTotal).progressViewStyle(.linear).tint(.white)
+                    } else {
+                        ProgressView().progressViewStyle(.linear).tint(.white)
+                    }
+                    Text(downloadLine).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+                } else if let note = m.setupNote {
+                    ProgressView().progressViewStyle(.linear).tint(.white)
+                    Text(note).font(.system(size: 12)).foregroundStyle(.white.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("처음 한 번만 해요. 인터넷 속도에 따라 5~10분쯤 걸려요. 끝날 때까지 런처를 끄지 마세요.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .frame(maxWidth: 640, alignment: .leading)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+            .foregroundStyle(.white)
+        }
+    }
+
+    var downloadLine: String {
+        var s = "\(m.dlName) 받는 중 · \(Self.size(m.dlDone))"
+        if m.dlTotal > 0 { s += " / \(Self.size(m.dlTotal)) (\(Int(m.dlDone / m.dlTotal * 100))%)" }
+        if m.dlRate > 1 {
+            s += " · \(Self.size(m.dlRate))/s"
+            if m.dlTotal > m.dlDone { s += " · 약 \(Self.duration((m.dlTotal - m.dlDone) / m.dlRate)) 남음" }
+        }
+        return s
+    }
+
+    static func size(_ b: Double) -> String {
+        b >= 1_000_000_000 ? String(format: "%.1fGB", b / 1_000_000_000)
+            : b >= 1_000_000 ? String(format: "%.0fMB", b / 1_000_000)
+            : String(format: "%.0fKB", b / 1_000)
+    }
+
+    static func duration(_ t: Double) -> String {
+        let s = max(0, Int(t.rounded()))
+        return s >= 60 ? "\(s / 60)분 \(s % 60)초" : "\(s)초"
     }
 
     func pill(text: String, button: String? = nil, action: (() -> Void)? = nil) -> some View {
@@ -1055,6 +1259,8 @@ struct ContentView: View {
         case .ready:
             if m.gameRunning {
                 BigButton(title: "게임 실행 중", enabled: false) {}
+            } else if m.stage == "needlogin" {
+                BigButton(title: m.acting ? "여는 중…" : "넥슨 플러그에서 로그인", enabled: !m.acting) { m.showPlugForLogin() }
             } else if m.stage != "none" && !m.acting {
                 BigButton(title: m.stage == "ngm" ? "게임 켜는 중…" : "로그인 중…", enabled: false) {}
             } else {
@@ -1148,83 +1354,23 @@ struct SettingsPanel: View {
     static let sub = Color(hex: "#6b7280")
     static let width: CGFloat = 430
 
+    enum Tab: String, CaseIterable {
+        case general = "일반", game = "게임", engine = "엔진", license = "라이선스"
+    }
+    /// 마지막으로 본 탭 (다음에 설정을 열 때 그 탭으로)
+    @AppStorage("settingsTab") private var tab: Tab = .general
+
     var body: some View {
         VStack(spacing: 0) {
             header
+            tabBar
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    section("게임 실행") {
-                        row("런처를 열면 바로 게임 시작", "넥슨 플러그는 숨긴 채로 로그인하고 게임을 켜요.",
-                            $m.autoPlay) { m.save("auto_play", $0) }
-                        line
-                        row("게임 중 넥슨 플러그 최소화", "넥슨 플러그는 뒤에 있어도 화면을 그려서 CPU를 50~60% 써요. 최소화하면 멈춰요.",
-                            $m.minimizePlug) { m.save("minimize_plug", $0) }
-                        line
-                        afterGameRow
-                        line
-                        row("macOS 게임 모드", "전체 화면일 때 CPU·GPU를 게임에 먼저 줘요.",
-                            $m.gameMode, restart: true) { m.save("game_mode", $0) }
-                    }
-
-                    section("화면과 성능") {
-                        // 해상도 직접 정하기는 뺐어요: 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
-                        // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
-                        row("Retina 모드", "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
-                            $m.retina, restart: true) { m.save("retina", $0) }
-                        line
-                        hdrRow
-                        line
-                        fpsRow
-                        line
-                        row("배터리일 때 60 FPS", "충전기를 빼고 켜면 발열과 배터리 소모를 줄여요.",
-                            $m.batteryFps, restart: true) { m.save("battery_fps", $0) }
-                        line
-                        row("AVX2 명령어 (Rosetta)", "게임 일부(Unity Burst)가 더 빠른 코드로 돌아요. 필드 64 → 67 FPS. 자주 튕기면 꺼 보세요.",
-                            $m.avx2, restart: true) { m.save("avx2", $0) }
-                        line
-                        row("세마포어 재사용 (실험)", "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 날 게임이 멈춘 일이 있어 기본은 꺼 뒀어요.",
-                            $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
-                        line
-                        row("Metal HUD", "게임 화면 위에 FPS와 GPU 정보를 보여 줘요.",
-                            $m.metalHud, restart: true) { m.save("metal_hud", $0) }
-                    }
-
-                    section("입력") {
-                        row("게임 안 한글 입력", "한국어 입력 소스로 채팅에 한글을 넣어요. 조합 중인 글자는 다음 글자를 칠 때 나타나요.",
-                            $m.gameHangul, restart: true) { m.save("game_hangul", $0) }
-                        line
-                        row("왼쪽 ⌘를 Ctrl로", "왼쪽 Command 키를 Ctrl 키처럼 써요.",
-                            $m.leftCmdCtrl, restart: true) { m.save("left_cmd_ctrl", $0) }
-                    }
-
-                    section("편의") {
-                        row("메뉴 막대 아이콘", "상태를 보고, 게임 바로 시작·종료·스크린샷을 해요.", $m.menuBar) { _ in }
-                        line
-                        row("스크린샷 단축키 ⌘⇧9", "게임 화면만 사진 › Azur Promilia 폴더에 저장해요. 처음 한 번 화면 기록 권한을 물어요.",
-                            $m.screenshotKey) { m.save("screenshot_key", $0) }
-                    }
-
-                    section("관리") {
-                        HStack(spacing: 8) {
-                            PanelButton(title: "문제 보고") { m.report() }
-                            PanelButton(title: "기록 폴더") { m.openLogs() }
-                            PanelButton(title: "런타임 검사") { m.checkRuntime() }
-                                .disabled(m.busy || m.state != .ready)
-                        }
-                        .padding(12)
-                        line
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("런처 지우기").font(.system(size: 13, weight: .medium))
-                                Text("Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.")
-                                    .font(.system(size: 11)).foregroundStyle(Self.sub)
-                            }
-                            Spacer(minLength: 8)
-                            PanelButton(title: "지우기…", destructive: true) { confirmUninstall = true }
-                                .disabled(m.busy || m.state == .checking)
-                                .fixedSize()
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 10)
+                    switch tab {
+                    case .general: generalTab
+                    case .game: gameTab
+                    case .engine: engineTab
+                    case .license: licenseTab
                     }
 
                     if let e = m.errorText {
@@ -1266,6 +1412,245 @@ struct SettingsPanel: View {
         }
     }
 
+    // MARK: 탭
+
+    /// macOS 분할 컨트롤 모양: 옅은 바탕 위에 고른 탭만 흰 바탕. ⌘1~⌘4로도 바꿔요.
+    var tabBar: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(Tab.allCases.enumerated()), id: \.element) { i, t in
+                let on = tab == t
+                Button { withAnimation(.easeOut(duration: 0.15)) { tab = t } } label: {
+                    Text(t.rawValue).font(.system(size: 12, weight: on ? .semibold : .medium))
+                    .foregroundStyle(on ? Self.accent : Self.sub)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
+                    .background {
+                        if on {
+                            RoundedRectangle(cornerRadius: 6).fill(.white)
+                                .shadow(color: .black.opacity(0.12), radius: 1.5, y: 0.5)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+                .help("\(t.rawValue) (⌘\(i + 1))")
+            }
+        }
+        .padding(2)
+        .background(Color(hex: "#eceff3"), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 18)
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder var generalTab: some View {
+        section("런처") {
+            row("런처를 열면 바로 게임 시작", "넥슨 플러그는 숨긴 채로 로그인하고 게임을 켜요.",
+                $m.autoPlay) { m.save("auto_play", $0) }
+            line
+            row("메뉴 막대 아이콘", "상태를 보고, 게임 바로 시작·종료·스크린샷을 해요.", $m.menuBar) { _ in }
+            line
+            row("스크린샷 단축키 ⌘⇧9", "게임 화면만 사진 › Azur Promilia 폴더에 저장해요. 처음 한 번 화면 기록 권한을 물어요.",
+                $m.screenshotKey) { m.save("screenshot_key", $0) }
+        }
+
+        section("버전") {
+            HStack {
+                label("런처 v\(m.appVersion)",
+                      m.updateCheckNote ?? (m.newVersion.map { "새 버전 v\($0)이 나왔어요." } ?? "켤 때와 켜 둔 동안 6시간마다 새 버전을 확인해요."),
+                      restart: false)
+                Spacer(minLength: 8)
+                if m.newVersion != nil {
+                    PanelButton(title: m.updating ? "받는 중…" : "업데이트", compact: true) { m.selfUpdate() }
+                        .disabled(m.updating)
+                        .fixedSize()
+                } else {
+                    PanelButton(title: "지금 확인", compact: true) { m.checkNow() }
+                        .disabled(m.updateCheckNote == "확인하는 중…")
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+        }
+
+        section("관리") {
+            HStack(spacing: 8) {
+                PanelButton(title: "문제 보고") { m.report() }
+                PanelButton(title: "기록 폴더") { m.openLogs() }
+            }
+            .padding(12)
+            line
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("런처 지우기").font(.system(size: 13, weight: .medium))
+                    Text("Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.")
+                        .font(.system(size: 11)).foregroundStyle(Self.sub)
+                }
+                Spacer(minLength: 8)
+                PanelButton(title: "지우기…", destructive: true) { confirmUninstall = true }
+                    .disabled(m.busy || m.state == .checking)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+        }
+    }
+
+    @ViewBuilder var gameTab: some View {
+        section("실행") {
+            row("게임 중 넥슨 플러그 최소화", "넥슨 플러그는 뒤에 있어도 화면을 그려서 CPU를 50~60% 써요. 최소화하면 멈춰요.",
+                $m.minimizePlug) { m.save("minimize_plug", $0) }
+            line
+            afterGameRow
+            line
+            row("macOS 게임 모드", "전체 화면일 때 CPU·GPU를 게임에 먼저 줘요.",
+                $m.gameMode, restart: true) { m.save("game_mode", $0) }
+            line
+            row("게임 강제 종료 ⌃⌥⌘G", "게임이 굳으면 이 키로 게임과 Wine만 꺼요. 맥을 다시 켤 필요 없어요. 끄기 전에 진단을 기록 폴더에 남겨요.",
+                $m.quitKey) { m.save("quit_key", $0) }
+        }
+
+        section("화면") {
+            // 해상도 직접 정하기는 뺐어요: 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
+            // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
+            row("Retina 모드", "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
+                $m.retina, restart: true) { m.save("retina", $0) }
+            line
+            hdrRow
+            line
+            fpsRow
+            line
+            row("배터리일 때 60 FPS", "충전기를 빼고 켜면 발열과 배터리 소모를 줄여요.",
+                $m.batteryFps, restart: true) { m.save("battery_fps", $0) }
+            line
+            row("Metal HUD", "게임 화면 위에 FPS와 GPU 정보를 보여 줘요.",
+                $m.metalHud, restart: true) { m.save("metal_hud", $0) }
+        }
+
+        section("입력") {
+            row("게임 안 한글 입력", "한국어 입력 소스로 채팅에 한글을 넣어요. 조합 중인 글자는 다음 글자를 칠 때 나타나요.",
+                $m.gameHangul, restart: true) { m.save("game_hangul", $0) }
+            line
+            row("왼쪽 ⌘를 Ctrl로", "왼쪽 Command 키를 Ctrl 키처럼 써요.",
+                $m.leftCmdCtrl, restart: true) { m.save("left_cmd_ctrl", $0) }
+        }
+    }
+
+    /// 설치된 런타임 이름 (wine/.azur-runtime). 없으면 nil
+    var runtimeName: String? {
+        let f = m.appHome.appendingPathComponent("wine/.azur-runtime")
+        return (try? String(contentsOf: f, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @ViewBuilder var engineTab: some View {
+        section("런타임") {
+            VStack(alignment: .leading, spacing: 6) {
+                infoLine("런타임", runtimeName.map { $0.replacingOccurrences(of: "azur-runtime-", with: "") } ?? "아직 없어요 (준비 시작을 눌러 주세요)")
+                infoLine("Wine", "11.0 · CrossOver 26.3 소스로 빌드")
+                infoLine("그래픽", "DXMT v0.80 · DirectX 11 → Metal")
+                infoLine("CPU", "Rosetta 2 · 인텔용 게임 코드를 번역해요")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            line
+            HStack(spacing: 8) {
+                PanelButton(title: "런타임 검사") { m.checkRuntime() }
+                    .disabled(m.busy || m.state != .ready)
+                PanelButton(title: "기록 폴더") { m.openLogs() }
+            }
+            .padding(12)
+        }
+
+        section("성능 (실험)") {
+            row("AVX2 명령어 (Rosetta)", "게임 일부(Unity Burst)가 더 빠른 코드로 돌아요. 필드 64 → 67 FPS. 자주 튕기면 꺼 보세요.",
+                $m.avx2, restart: true) { m.save("avx2", $0) }
+            line
+            row("세마포어 재사용", "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 날 게임이 멈춘 일이 있어 기본은 꺼 뒀어요.",
+                $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
+        }
+    }
+
+    func infoLine(_ key: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(key).font(.system(size: 12)).foregroundStyle(Self.sub).frame(width: 52, alignment: .leading)
+            Text(value).font(.system(size: 12, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder var licenseTab: some View {
+        section("이 런처") {
+            licenseRow("아주르 프로밀리아 런처", "MIT · © 2026 azur-promilia-launcher contributors",
+                       "https://github.com/SELCORE/azur-promilia-launcher/blob/main/LICENSE")
+        }
+
+        section("런타임에 들어 있는 것") {
+            licenseRow("Wine (CrossOver 26.3 소스)", "LGPL 2.1+ · CodeWeavers와 Wine 기여자. 이 저장소의 패치를 넣어 빌드",
+                       "https://media.codeweavers.com/pub/crossover/source/")
+            line
+            licenseRow("DXMT v0.80", "LGPL 2.1+ · Feifan He (3Shain). GPU 멈춤 수정과 HDR 패치를 넣어 빌드",
+                       "https://github.com/3Shain/dxmt/tree/v0.80")
+            line
+            licenseRow("GMP 6.3, Nettle 3.10, GnuTLS 3.8", "LGPL · 공식 소스 릴리스에서 빌드", "https://www.gnutls.org")
+            line
+            licenseRow("FreeType 2.13", "FTL · 글꼴 그리기", "https://freetype.org")
+            line
+            HStack(spacing: 8) {
+                PanelButton(title: "SOURCES.txt 열기") {
+                    NSWorkspace.shared.open(m.appHome.appendingPathComponent("wine/SOURCES.txt"))
+                }
+                .disabled(runtimeName == nil)
+                PanelButton(title: "패치 보기") {
+                    if let u = URL(string: "https://github.com/SELCORE/azur-promilia-launcher/tree/main/runtime/patches") { NSWorkspace.shared.open(u) }
+                }
+            }
+            .padding(12)
+        }
+
+        section("준비할 때 받는 것 (런처에 들어 있지 않아요)") {
+            licenseRow("Wine Mono 10.4.1", "MIT 등 · Wine 프로젝트 공식 릴리스에서 받아요",
+                       "https://github.com/wine-mono/wine-mono")
+            line
+            licenseRow("Microsoft Edge WebView2", "Microsoft · 넥슨 플러그 화면용. Microsoft 공식 설치 프로그램으로 설치해요",
+                       "https://developer.microsoft.com/microsoft-edge/webview2/")
+            line
+            licenseRow("넥슨 플러그, 아주르 프로밀리아", "넥슨·Manjuu · 각 권리자의 저작물이자 상표. 넥슨 공식 서버에서 받아요", nil)
+            line
+            licenseRow("게임 안 한글 글꼴", "Apple · 맥의 AppleGothic을 이 맥의 Wine 글꼴 폴더에만 복사해 써요", nil)
+        }
+    }
+
+    func licenseRow(_ name: String, _ detail: String, _ url: String?) -> some View {
+        // detail: "라이선스 · 설명" 이면 라이선스를 이름 옆 꼬리표로 보여 줘요
+        let parts = detail.components(separatedBy: " · ")
+        let tag = parts.count > 1 ? parts[0] : nil
+        let rest = parts.count > 1 ? parts.dropFirst().joined(separator: " · ") : detail
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(name).font(.system(size: 13, weight: .medium))
+                    if let tag {
+                        Text(tag)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Self.accent)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Self.accent.opacity(0.1), in: Capsule())
+                            .fixedSize()
+                    }
+                }
+                Text(rest).font(.system(size: 11)).foregroundStyle(Self.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let url, let u = URL(string: url) {
+                PanelButton(title: "출처", compact: true) { NSWorkspace.shared.open(u) }
+                    .fixedSize()
+                    .help("출처 열기")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
     /// 흰 단색 바탕
     var background: some View { Color.white }
 
@@ -1273,7 +1658,7 @@ struct SettingsPanel: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("설정").font(.system(size: 19, weight: .bold))
-                Text("\u{201C}다시 켜야 적용\u{201D} 표시가 있는 설정은 넥슨 플러그를 다시 켜면 바뀌어요")
+                Text("\u{201C}다시 켜야 적용\u{201D}은 넥슨 플러그를 다시 켜면 바뀌어요")
                     .font(.system(size: 11))
                     .foregroundStyle(Self.sub)
             }

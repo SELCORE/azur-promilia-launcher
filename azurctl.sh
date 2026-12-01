@@ -8,7 +8,7 @@
 #   ./azurctl.sh settings         설정 보기 / set <이름> <값> 으로 바꾸기
 #     metal_hud(0/1) retina(0/1) left_cmd_ctrl(0/1) minimize_plug(0/1) after_game(restore/quit/none) avx2(0/1)
 #     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_resolution(0/1) width height custom_fps(0/1) fps
-#     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험)
+#     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
 #           configure, link-game, import-crossover, game-direct, winecfg, shell,
@@ -17,6 +17,7 @@
 #           play (넥슨 플러그를 켜고 로그인되면 바로 게임 실행), live (지금 상태 한 줄),
 #           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기)
 #           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
+#           force-quit (진단을 남기고 게임과 Wine을 끄기. 런처의 ⌃⌥⌘G가 불러요)
 # 내려받는 곳: 이 저장소의 GitHub 릴리스(직접 빌드한 Wine + DXMT 런타임), Microsoft(WebView2), 넥슨 공식 서버.
 set -euo pipefail
 
@@ -56,13 +57,25 @@ need_wine()   { [ -x "$WINE_DIR/bin/wine" ] || die "Wine이 없어요. 먼저 ./
 need_prefix() { need_wine; [ -d "$DRIVE_C" ] || die "Wine 환경이 없어요. 먼저 ./azurctl.sh init-prefix"; }
 running_in_prefix() { w tasklist 2>/dev/null | grep -qiE "^($1)\.exe"; }
 
-fetch() { # url dest  (터미널이면 진행 막대, 앱에서 돌 때는 조용히)
-  echo "받는 중: $1"
+fetch() { # url dest [이름]  터미널이면 curl 진행 막대, 앱에서 돌 때는 0.5초마다 진행 한 줄:
+  #   "@progress <받은 바이트> <전체 바이트(모르면 0)> <이름>"  런처가 막대, 속도, 남은 시간으로 보여 줘요.
+  local url="$1" dest="$2" name="${3:-파일}" total pid size rc
+  echo "받는 중: $name"
   if [ -t 2 ]; then
-    curl -fL -# --retry 3 -A "$UA" -o "$2" "$1"
-  else
-    curl -fsSL --retry 3 -A "$UA" -o "$2" "$1"
+    curl -fL -# --retry 3 -A "$UA" -o "$dest" "$url"; return
   fi
+  # 전체 크기: 리디렉션 끝의 Content-Length (서버가 안 알려 주면 0)
+  total="$(curl -fsSLI --max-time 15 -A "$UA" "$url" 2>/dev/null |
+           awk 'tolower($1) == "content-length:" { v = $2 } END { gsub(/\r/, "", v); print v + 0 }')" || total=0
+  curl -fsSL --retry 3 -A "$UA" -o "$dest" "$url" & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    size="$(stat -f %z "$dest" 2>/dev/null || echo 0)"
+    echo "@progress $size ${total:-0} $name"
+    sleep 0.5
+  done
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" = 0 ] && echo "@progress $(stat -f %z "$dest" 2>/dev/null || echo 0) ${total:-0} $name"
+  return "$rc"
 }
 
 sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
@@ -73,7 +86,7 @@ cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설
   if [ "${1:-}" = "--from" ]; then
     cp "$2" "$tmp/runtime.tar.xz"
   else
-    fetch "$RUNTIME_URL" "$tmp/runtime.tar.xz"
+    fetch "$RUNTIME_URL" "$tmp/runtime.tar.xz" "Wine + DXMT 런타임"
     [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || { rm -rf "$tmp"; die "런타임 파일 체크섬이 맞지 않아요."; }
   fi
   mkdir -p "$tmp/x" && tar -xJf "$tmp/runtime.tar.xz" -C "$tmp/x"
@@ -143,7 +156,7 @@ cmd_repair_runtime() { # 받아 둔(없으면 새로 받은) 런타임 압축에
   if [ ! -f "$tgz" ] || [ "$(sha_of "$tgz")" != "$RUNTIME_SHA256" ]; then
     mkdir -p "$APP_HOME/cache"; rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
     echo "런타임을 받아요 (약 296MB)…"
-    fetch "$RUNTIME_URL" "$tgz.part"
+    fetch "$RUNTIME_URL" "$tgz.part" "Wine + DXMT 런타임"
     [ "$(sha_of "$tgz.part")" = "$RUNTIME_SHA256" ] || { rm -f "$tgz.part"; die "런타임 파일 체크섬이 맞지 않아요."; }
     mv "$tgz.part" "$tgz"
   fi
@@ -181,6 +194,7 @@ cmd_init_prefix() {
   mkdir -p "$LOG_DIR"
   if [ ! -d "$DRIVE_C" ]; then
     say "Wine 환경 만들기 (1~2분)"
+    echo "@note Windows 환경을 처음 만드는 중이에요. 보통 1~2분 걸리고, 그동안은 진행 막대가 움직이지 않아요."
     WINEDLLOVERRIDES="mscoree,mshtml=" w wineboot -i >"$LOG_DIR/wineboot.log" 2>&1 || true
     wserver -w
   fi
@@ -225,8 +239,9 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
   elif [ -z "$(webview2_version)" ]; then
     # 최신 WebView2는 Wine에서 잘 돌지 않아요. 설치하는 동안만 Windows 7로 인식시키면
     # Microsoft가 Windows 7용 마지막 버전(109)을 줘요. CrossOver 보틀에도 이 버전이 깔려 있어요.
-    fetch "$WV2_BOOTSTRAP_URL" "$DRIVE_C/windows/temp/MicrosoftEdgeWebview2Setup.exe"
+    fetch "$WV2_BOOTSTRAP_URL" "$DRIVE_C/windows/temp/MicrosoftEdgeWebview2Setup.exe" "WebView2 설치 프로그램"
     reg_add 'HKCU\Software\Wine' /v Version /t REG_SZ /d win7
+    echo "@note WebView2를 설치하는 중이에요. Microsoft 서버에서 약 150MB를 받아서 보통 2~5분 걸려요."
     echo "WebView2 설치 중 (Microsoft 서버에서 약 150MB를 받아요)"
     w 'C:\windows\temp\MicrosoftEdgeWebview2Setup.exe' /silent /install >"$LOG_DIR/webview2-install.log" 2>&1 || true
     local i=0
@@ -248,7 +263,7 @@ cmd_install_plug() { # [--zip <65538.z00>]
   need_prefix
   running_in_prefix 'NexonPlug|NGM64|NGM' && die "넥슨 플러그나 NGM이 실행 중이에요. ./azurctl.sh stop 후 다시 해 주세요."
   local tmp; tmp="$(mktemp -d)"
-  if [ "${1:-}" = "--zip" ]; then cp "$2" "$tmp/plug.zip"; else fetch "$PLUG_URL" "$tmp/plug.zip"; fi
+  if [ "${1:-}" = "--zip" ]; then cp "$2" "$tmp/plug.zip"; else fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그"; fi
   mkdir -p "$DRIVE_C/Nexon/NexonPlug"
   python3 -I "$SCRIPT_DIR/extract_zip.py" "$tmp/plug.zip" "$DRIVE_C/Nexon/NexonPlug"
   rm -rf "$tmp"
@@ -266,7 +281,7 @@ cmd_install_ngm() { # [--src <folder with NGM.exe NGM64.exe SIG.exe>]
   local dir="$DRIVE_C/ProgramData/Nexon/NGM" f
   mkdir -p "$dir"
   for f in NGM.exe NGM64.exe SIG.exe; do
-    if [ "${1:-}" = "--src" ]; then cp "$2/$f" "$dir/$f"; else fetch "$NGM_URL/$f" "$dir/$f"; fi
+    if [ "${1:-}" = "--src" ]; then cp "$2/$f" "$dir/$f"; else fetch "$NGM_URL/$f" "$dir/$f" "NGM ($f)"; fi
   done
   for f in NGM.exe NGM64.exe; do
     reg_add 'HKLM\Software\Microsoft\Internet Explorer\MAIN\FeatureControl\FEATURE_BROWSER_EMULATION' /v "$f" /t REG_DWORD /d 11001
@@ -299,7 +314,7 @@ cmd_install_mono() {
   need_prefix
   if [ ! -d "$(mono_dir)/lib" ]; then
     local tmp; tmp="$(mktemp -d)"
-    fetch "$MONO_URL" "$tmp/mono.tar.xz"
+    fetch "$MONO_URL" "$tmp/mono.tar.xz" "Wine Mono"
     [ "$(sha_of "$tmp/mono.tar.xz")" = "$MONO_SHA256" ] || { rm -rf "$tmp"; die "Wine Mono 파일 체크섬이 맞지 않아요."; }
     mkdir -p "$WINE_DIR/share/wine/mono"
     tar -xJf "$tmp/mono.tar.xz" -C "$WINE_DIR/share/wine/mono"; rm -rf "$tmp"
@@ -402,9 +417,9 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse quit_key"
 setting_default() {
-  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
+  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -416,7 +431,7 @@ cmd_set() { # key value
   local k="${1:?설정 이름}" v="${2:?값}"
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr|sem_reuse) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr|sem_reuse|quit_key) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     width|height) [[ "$v" =~ ^[0-9]{3,5}$ ]] && [ "$v" -ge 640 ] || die "$k 는 640 이상의 숫자예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
@@ -605,6 +620,12 @@ plug_launch() { # <기록 파일> [넥슨 플러그에 넘길 인자...]
 # 받으면 로그인 뒤 그 게임을 실행하고, 이미 켜져 있으면 두 번째 실행에서 받은 인자로 실행해요.
 NGM_GAMECODE=2887   # 아주르 프로밀리아
 PLAY_REQUEST="$APP_HOME/.play-requested"   # "<시작 시각> <기다릴 초> <플러그 숨기기 0/1>"
+# 로그인 대기가 끝났는데 게임이 안 켜졌어요 (처음이거나 로그인이 풀렸거나 넥슨 플러그에 오류가 떴어요).
+# 런처가 "넥슨 플러그에서 직접 로그인해 주세요" 띠를 띄워요 (live의 stage=needlogin). 게임이 켜지면 지워요.
+LOGIN_NEEDED="$APP_HOME/.login-needed"
+# 숨긴 채 자동 로그인으로 게임까지 켜진 적이 있어요. 없으면 (처음이면) 넥슨 플러그를 숨기지 않아요:
+# 숨기면 직접 로그인해야 하는 사람이 로그인 창을 볼 수 없어요.
+PLAY_OK="$APP_HOME/.play-ok"
 NGM_PATTERN='\\NGM\\NGM(64)?\.exe'           # 게임을 켜는 NGM (명령줄은 읽지 않고 있는지만 봐요)
 cmd_play() {
   need_prefix
@@ -612,8 +633,12 @@ cmd_play() {
   # (로그인이 필요하거나 점검 중) 넥슨 플러그를 다시 띄워요. 처음 켤 때는 Wine과 넥슨 플러그가 뜨고 로그인하는 데
   # 1분 넘게 걸려서 150초, 넥슨 플러그가 이미 켜져 있으면 60초를 기다려요. NGM이 게임을 켜는 중이면 더 기다려요.
   local hide=0 limit=150 warm=0
-  [ "$(setting minimize_plug)" = 1 ] && hide=1
+  # 숨겨도 되는 때: 숨긴 채 게임까지 켜진 적이 있거나(PLAY_OK), 이 맥에서 게임이 켜진 적이 있을 때(게임 기록이 있어요)
+  if [ "$(setting minimize_plug)" = 1 ] && { [ -f "$PLAY_OK" ] || [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log" ]; }; then hide=1; fi
+  rm -f "$LOGIN_NEEDED"
   [ "$(cmd_running)" = yes ] && running_in_prefix 'NexonPlug' && warm=1 && limit=60
+  # 이 맥에서 게임이 처음 켜지는 거면 넥슨 플러그 첫 화면, NGM 파일 받기, 게임 첫 준비까지 몇 분 걸려요
+  [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log" ] || limit=300
   echo "$(date +%s) $limit $hide" > "$PLAY_REQUEST"
   if [ "$warm" = 1 ]; then
     plug_launch /dev/null "-gamecode:$NGM_GAMECODE" -launchgame
@@ -631,10 +656,33 @@ cmd_play() {
 #   NGM이 게임이 켜진 뒤에도 "게임 실행에 실패했습니다"를 알려 넥슨 플러그가 다시 뜨곤 해서 10, 30, 60초에 최소화해요.
 # - 게임이 멈추면: 게임 기록(Player.log)이 15초 넘게 그대로면 그때의 CPU 상태를 logs/stalls.log에 남겨요.
 #   CPU가 바쁘면 셰이더 컴파일 같은 일, 거의 0이면 무언가를 기다리는 거예요. 문제 보고에 들어가요.
+#   기록이 그대로인 채 게임 CPU가 15% 아래로 12초 넘게 있으면 굳은 거예요(2026-11-29 20:15에 본 모양). 그때
+#   logs/hang-<시각>.txt에 스레드 상태와 Wine 콜 스택(sample)을 남기고, 맥 알림으로 ⌃⌥⌘G(게임 강제 종료)를 알려요.
+#   런처 창에도 "게임 끄기" 띠가 떠요 (live의 hang=yes).
+# - 패드: 게임이 맥에서 앞 창인데 Wine 안에서는 바탕 화면이 앞 창이면, 클릭하기 전까지 듀얼센스가 게임에 안 가요.
+#   게임이 켜진 뒤 20, 40, 70초에 그런 상태면 plugmin.exe /focusgame으로 게임 창을 Wine의 앞 창으로 만들어요.
 # - 게임이 꺼지면 (after_game): restore면 넥슨 플러그를 다시 띄우고, quit면 Wine을 모두 꺼요(배터리 아끼기).
 PLUGMIN="$SCRIPT_DIR/plugmin.exe"
 GAME_WATCH_PID="$APP_HOME/.game-watcher.pid"
 STALL_LOG="$LOG_DIR/stalls.log"
+HANG_FLAG="$APP_HOME/.game-hung"   # "<게임 pid> <진단 파일>"
+# 게임 진단: 명령줄(로그인 토큰)은 읽지 않아요. sample의 경로에서 사용자 이름을, 스레드 이름의 주소 뒤 값을 가려요.
+hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
+  local g="$1" why="${2:-멈춤}" f ws
+  f="$LOG_DIR/hang-$(date +%Y%m%d-%H%M%S).txt"
+  ws="$(ps -axo pid=,comm= | awk '/Azur Promilia Launcher\/wine\/.*bin\/wineserver$/ {print $1; exit}')"
+  {
+    echo "### 게임 진단 ($why) $(date '+%F %T')"
+    echo "런처 ${AZUR_APP_VERSION:-?}, 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
+    echo "설정: sem_reuse=$(setting sem_reuse) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina)"
+    echo; echo "## 지금 상태"; stall_snapshot "$g"
+    echo; echo "## 스레드 (CPU, 상태, 시간)"; ps -M -p "$g" 2>/dev/null | cut -c1-57
+    echo; echo "## 게임 콜 스택 (sample 2초)"
+    sample "$g" 2 2>/dev/null | awk '/^Binary Images:/ {exit} {print}'
+    if [ -n "$ws" ]; then echo; echo "## wineserver 콜 스택 (sample 1초)"; sample "$ws" 1 2>/dev/null | awk '/^Binary Images:/ {exit} {print}'; fi
+  } 2>/dev/null | sed -E "s#$HOME#~#g; s#/Users/[^/ ]+#/Users/*#g; s#([?&][A-Za-z_]+=)[^ &)]+#\1…#g" > "$f"
+  echo "$f"
+}
 start_game_watcher() {
   local old; old="$(cat "$GAME_WATCH_PID" 2>/dev/null)" || true
   [ -n "$old" ] && kill -0 "$old" 2>/dev/null && return 0
@@ -649,9 +697,17 @@ stall_snapshot() { # <게임 pid>  명령줄(로그인 토큰)은 읽지 않고 
   ws="$(ps -axo %cpu=,comm= | awk '/WindowServer$/ {printf "%.0f", $1}')"
   echo "$(date '+%T')   게임 CPU ${cpu:-?}%, 바쁜 스레드 ${thr}, Metal 셰이더 컴파일러 ${mtl}%, WindowServer ${ws}%"
 }
+# plugmin.exe를 Wine으로 실행하되 15초 안에 안 끝나면 그만둬요. Wine이 바쁘거나 멈춰 있어도 감시가 같이 멈추지 않게.
+plugmin_run() { # [인자...]
+  [ -f "$PLUGMIN" ] || return 1
+  w "$PLUGMIN" "$@" >/dev/null 2>&1 &
+  local p=$! i
+  for i in $(seq 1 30); do kill -0 "$p" 2>/dev/null || { wait "$p"; return $?; }; sleep 0.5; done
+  kill "$p" 2>/dev/null; return 124
+}
 game_watch_loop() {
   set +e +o pipefail
-  local g last="" started=0 done_at="" stalled=0 now age t req limit hide
+  local g last="" started=0 done_at="" stalled=0 now age t req limit hide low=0 hung=0 cpu diag front focused=""
   local pl="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
   mkdir -p "$LOG_DIR"
   sleep 4   # 넥슨 플러그 프로세스가 뜰 때까지
@@ -663,19 +719,33 @@ game_watch_loop() {
       req=0 limit=60 hide=1
       read -r req limit hide < "$PLAY_REQUEST" 2>/dev/null
       [[ "$req" =~ ^[0-9]+$ ]] || req=0; [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
-      if [ -n "$g" ]; then rm -f "$PLAY_REQUEST"
+      if [ -n "$g" ]; then rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"; touch "$PLAY_OK"
       elif [ $((now - req)) -gt "$limit" ] && ! { [ $((now - req)) -le $((limit + 90)) ] && pgrep -f "$NGM_PATTERN" >/dev/null; }; then
-        # 시간이 지났고 NGM도 게임을 켜고 있지 않아요: 로그인이나 점검 안내를 볼 수 있게 넥슨 플러그를 다시 띄워요.
-        rm -f "$PLAY_REQUEST"; [ "$hide" = 1 ] && [ -f "$PLUGMIN" ] && w "$PLUGMIN" /restore >/dev/null 2>&1
-      elif [ "$hide" = 1 ] && [ -f "$PLUGMIN" ]; then w "$PLUGMIN" >/dev/null 2>&1
+        # 시간이 지났고 NGM도 게임을 켜고 있지 않아요: 로그인이나 점검 안내를 볼 수 있게 넥슨 플러그를 다시 띄우고,
+        # 런처와 맥 알림으로 직접 로그인해 달라고 알려요. 다음에는 넥슨 플러그를 숨기지 않아요.
+        rm -f "$PLAY_REQUEST" "$PLAY_OK"; echo "$now" > "$LOGIN_NEEDED"
+        [ "$hide" = 1 ] && plugmin_run /restore
+        osascript -e 'display notification "넥슨 플러그 창에서 직접 로그인해 주세요. 로그인하면 게임이 켜져요." with title "아주르 프로밀리아: 로그인이 필요해요"' >/dev/null 2>&1
+      elif [ "$hide" = 1 ] && [ -f "$PLUGMIN" ]; then plugmin_run
       fi
     fi
     if [ -n "$g" ]; then
-      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; fi
+      [ -f "$LOGIN_NEEDED" ] && { rm -f "$LOGIN_NEEDED"; touch "$PLAY_OK"; }
+      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; focused=""; rm -f "$HANG_FLAG"; fi
+      # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
+      if [ -f "$PLUGMIN" ]; then
+        for t in 20 40 70; do
+          if [ $((now - started)) -ge $t ] && [[ "$focused" != *" $t"* ]]; then
+            focused="$focused $t"
+            front="$(lsappinfo info -only pid "$(lsappinfo front 2>/dev/null)" 2>/dev/null | sed -E 's/.*=//')"
+            [ "$front" = "$g" ] && plugmin_run /focusgame
+          fi
+        done
+      fi
       if [ "$(setting minimize_plug)" = 1 ] && [ -f "$PLUGMIN" ]; then
         for t in 10 30 60; do
           if [ $((now - started)) -ge $t ] && [[ "$done_at" != *" $t"* ]]; then
-            w "$PLUGMIN" >/dev/null 2>&1; done_at="$done_at $t"
+            plugmin_run; done_at="$done_at $t"
           fi
         done
       fi
@@ -685,15 +755,26 @@ game_watch_loop() {
           [ "$stalled" = 0 ] && echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로예요" >> "$STALL_LOG"
           stalled=1
           stall_snapshot "$g" >> "$STALL_LOG"
+          # 굳음: 기록도 그대로고 CPU도 거의 안 써요 (3초마다 보니 4번 = 12초)
+          cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ' | cut -d. -f1)"
+          if [ "${cpu:-100}" -lt 15 ]; then low=$((low + 1)); else low=0; fi
+          if [ "$low" -ge 4 ] && [ "$hung" = 0 ]; then
+            hung=1
+            diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%")"
+            echo "$g $diag" > "$HANG_FLAG"
+            echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
+            osascript -e 'display notification "⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요." with title "아주르 프로밀리아가 멈춘 것 같아요" sound name "Funk"' >/dev/null 2>&1
+          fi
         elif [ "$stalled" = 1 ]; then
-          echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"; stalled=0
+          echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"; stalled=0; low=0
+          [ "$hung" = 1 ] && { hung=0; rm -f "$HANG_FLAG"; }
         fi
       fi
     elif [ -n "$last" ]; then
       [ "$stalled" = 1 ] && echo "$(date '+%F %T') 게임이 멈춘 채 꺼졌어요" >> "$STALL_LOG"
-      last=""; stalled=0
+      last=""; stalled=0; low=0; hung=0; rm -f "$HANG_FLAG"
       case "$(setting after_game)" in
-        restore) [ -f "$PLUGMIN" ] && w "$PLUGMIN" /restore >/dev/null 2>&1 ;;
+        restore) [ -f "$PLUGMIN" ] && plugmin_run /restore ;;
         quit) rm -f "$GAME_WATCH_PID"; cmd_stop >/dev/null 2>&1; exit 0 ;;
       esac
     fi
@@ -703,7 +784,25 @@ game_watch_loop() {
     fi
     sleep 3
   done
-  rm -f "$GAME_WATCH_PID"
+  rm -f "$GAME_WATCH_PID" "$LOGIN_NEEDED"   # 넥슨 플러그가 꺼졌어요
+}
+# 런처의 "넥슨 플러그 보기": 최소화된 넥슨 플러그를 다시 띄워요 (앞으로 꺼내는 건 앱이 해요).
+cmd_show_plug() { need_prefix; rm -f "$PLAY_REQUEST"; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
+# 로그인 안내 띠를 닫아요.
+cmd_login_dismiss() { rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"; echo "닫았어요."; }
+
+# 게임 강제 종료 (런처의 ⌃⌥⌘G, "게임 끄기"): 멈춘 게임 때문에 맥을 다시 켜지 않게. 아직 진단이 없으면 먼저 남겨요.
+cmd_force_quit() {
+  local g diag=""
+  g="$(pgrep -f 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)" || true
+  if [ -n "$g" ]; then
+    if [ -f "$HANG_FLAG" ]; then diag="$(cut -d' ' -f2- "$HANG_FLAG")"
+    else diag="$(hang_diagnose "$g" "강제 종료 직전")"; fi
+    echo "$(date '+%F %T') 강제 종료. 진단: ${diag##*/}" >> "$STALL_LOG"
+  fi
+  rm -f "$HANG_FLAG"
+  cmd_stop >/dev/null 2>&1
+  if [ -n "$g" ]; then echo "게임을 껐어요. 진단: ${diag##*/}"; else echo "켜진 게임이 없어서 Wine만 정리했어요."; fi
 }
 cmd_minimize_plug() { need_prefix; [ -f "$PLUGMIN" ] || die "plugmin.exe가 없어요 (mingw-w64로 빌드한 앱에 들어 있어요)."; w "$PLUGMIN" >/dev/null 2>&1 && echo "넥슨 플러그를 최소화했어요." || echo "최소화할 넥슨 플러그 창이 없어요."; }
 
@@ -790,12 +889,27 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
   g="$(pgrep -f 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)" || true
   if [ -n "$g" ]; then game=yes; gcpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ' | cut -d. -f1)"
   elif [ -f "$PLAY_REQUEST" ]; then
-    # 게임시작을 누른 뒤 게임이 켜지기 전: 넥슨 플러그가 로그인하는 중(login)이거나 NGM이 게임을 켜는 중(ngm)
-    read -r req _ < "$PLAY_REQUEST" 2>/dev/null || true
+    # 게임시작을 누른 뒤 게임이 켜지기 전: 넥슨 플러그가 로그인하는 중(login)이거나 NGM이 게임을 켜는 중(ngm).
+    # 기다릴 시간이 지났는데 NGM도 안 떠 있으면 needlogin이에요 (감시가 멈췄어도 여기서 알아요).
+    local lim=150
+    read -r req lim _ < "$PLAY_REQUEST" 2>/dev/null || true
     [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
-    if pgrep -f "$NGM_PATTERN" >/dev/null; then stage=ngm; else stage=login; fi
+    [[ "$lim" =~ ^[0-9]+$ ]] || lim=150
+    if pgrep -f "$NGM_PATTERN" >/dev/null && [ "$age" -le $((lim + 90)) ]; then stage=ngm
+    elif [ "$age" -gt "$lim" ]; then stage=needlogin
+    else stage=login; fi
+  elif [ -f "$LOGIN_NEEDED" ] && [ "$plug" = yes ]; then
+    stage=needlogin
+    read -r req < "$LOGIN_NEEDED" 2>/dev/null || true
+    [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
   fi
-  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age"
+  local hang=no first=no shaders=no
+  [ -n "$g" ] && [ -f "$HANG_FLAG" ] && [ "$(cut -d' ' -f1 "$HANG_FLAG" 2>/dev/null)" = "$g" ] && hang=yes
+  # first: 이 맥에서 게임이 아직 한 번도 안 켜졌어요 (넥슨 플러그, NGM, 게임 모두 처음이라 파일을 받느라 느려요)
+  [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player-prev.log" ] || first=yes
+  # shaders: 게임 중 Metal 셰이더 컴파일러가 바빠요 (처음 가는 곳에서 그래픽을 만드는 중이라 끊길 수 있어요)
+  if [ -n "$g" ] && [ "$(ps -axo %cpu=,comm= | awk '/MTLCompilerService/ { s += $1 } END { printf "%d", s }')" -ge 40 ]; then shaders=yes; fi
+  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders"
 }
 
 cmd_running() { # 이 런처의 wineserver가 떠 있으면 yes, 서버 없이 Wine 프로세스만 남았으면 stale, 아니면 no
@@ -1010,13 +1124,13 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
   done
   command -v python3 >/dev/null || die "python3가 필요해요. 터미널에서 xcode-select --install"
   if ! runtime_current; then
-    say "1/6 Wine + DXMT 런타임 설치 ($RUNTIME_NAME)"
+    say "1/6 Wine + DXMT 런타임 (약 296MB)"
     [ -d "$PREFIX" ] && wserver -k 2>/dev/null || true   # 예전 Wine이 돌고 있으면 먼저 종료
     if [ -n "$runtime_from" ]; then cmd_install_runtime --from "$runtime_from"; else cmd_install_runtime; fi
   fi
   say "2/6 Wine 환경 준비"; cmd_init_prefix; mono_current || cmd_install_mono
   if [ -z "$(webview2_version)" ]; then
-    say "3/6 WebView2 런타임 (NGM에 필요)"
+    say "3/6 WebView2 런타임 (넥슨 플러그 화면용)"
     if [ -n "$wv2_from" ]; then cmd_install_webview2 --from "$wv2_from"; else cmd_install_webview2; fi
   fi
   say "4/6 넥슨 플러그 설치"; cmd_install_plug
@@ -1216,7 +1330,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss)
     "cmd_${sub//-/_}" "$@" ;;
-  *) sed -n '2,19p' "$0"; exit 1 ;;
+  *) sed -n '2,20p' "$0"; exit 1 ;;
 esac
