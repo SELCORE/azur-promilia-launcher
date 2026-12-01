@@ -18,6 +18,8 @@
 #           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기)
 #           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
 #           force-quit (진단을 남기고 게임과 Wine을 끄기. 런처의 ⌃⌥⌘G가 불러요)
+#           check-files (런타임, 넥슨 플러그, 게임 파일 검사), recommend [--apply] (이 맥에 맞는 권장 설정),
+#           wine-terminal (Wine 환경이 잡힌 터미널 열기), home-info, move-home <폴더>|--internal (설치 위치 옮기기)
 # 내려받는 곳: 이 저장소의 GitHub 릴리스(직접 빌드한 Wine + DXMT 런타임), Microsoft(WebView2), 넥슨 공식 서버.
 set -euo pipefail
 
@@ -633,6 +635,240 @@ plug_restore_missing() {
   return 0
 }
 
+# ---- 설치 위치 ----
+# 런처 데이터(Wine, 넥슨 플러그, 게임 약 85GB)를 다른 디스크로 옮기고, 원래 자리에는 그쪽을 가리키는 링크를 둬요.
+# 모든 명령과 앱이 원래 경로를 그대로 쓰니 따로 바꿀 곳이 없어요. 외장 드라이브가 빠져 있으면 링크가 끊겨요(home_missing).
+home_real() { if [ -L "$APP_HOME" ]; then (cd -P "$APP_HOME" 2>/dev/null && pwd) || readlink "$APP_HOME"; else echo "$APP_HOME"; fi; }
+home_missing() { [ -L "$APP_HOME" ] && [ ! -d "$APP_HOME" ]; }
+fs_type() { # <경로>  그 경로가 있는 디스크의 파일 시스템 (apfs, hfs, exfat, msdos, ntfs, smbfs …)
+  local mnt; mnt="$(df -P "$1" 2>/dev/null | awk 'NR==2 {for (i=6; i<=NF; i++) printf "%s%s", (i>6?" ":""), $i}')"
+  mount | awk -v m="$mnt" '{ i = index($0, " on " m " ("); if (i) { s = substr($0, i + length(" on " m " (")); split(s, a, ","); print a[1]; exit } }'
+}
+same_disk() { [ "$(df -P "$1" | awk 'NR==2 {print $1}')" = "$(df -P "$2" | awk 'NR==2 {print $1}')" ]; }
+tree_stat() { # <폴더>  "파일수 바이트" (링크는 링크 자체로 세요)
+  # 옮기는 동안 런처가 고칠 수 있는 기록(logs), 캐시(cache), 맨 위 상태 파일(.으로 시작)은 비교에서 빼요.
+  python3 -I - "$1" <<'PY'
+import os, sys
+n = b = 0
+top = sys.argv[1]
+for root, dirs, files in os.walk(top):
+    if root == top:
+        dirs[:] = [d for d in dirs if d not in ("logs", "cache") and not d.startswith(".")]
+        files = [f for f in files if not f.startswith(".")]
+    for f in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
+        st = os.lstat(os.path.join(root, f)); n += 1; b += st.st_size
+print(n, b)
+PY
+}
+cmd_home_info() { # 앱이 쓰는 한 줄: real=<실제 위치> linked=0|1 missing=0|1 kb=<크기>
+  local real kb=0
+  real="$(home_real)"
+  if home_missing; then echo "real=$(readlink "$APP_HOME") linked=1 missing=1 kb=0"; return 0; fi
+  [ -d "$real" ] && kb="$(du -sk "$real" 2>/dev/null | awk '{print $1}')"
+  echo "real=$real linked=$([ -L "$APP_HOME" ] && echo 1 || echo 0) missing=0 kb=${kb:-0}"
+}
+cmd_move_home() { # <새 위치의 폴더> | --internal   런처 데이터를 옮겨요
+  home_missing && die "지금 설치 위치($(readlink "$APP_HOME"))가 연결되어 있지 않아요. 그 드라이브를 먼저 연결해 주세요."
+  [ "$(cmd_running)" = no ] || die "넥슨 플러그나 게임이 켜져 있어요. 모두 종료한 뒤 옮겨 주세요."
+  local real target tmp need free fst
+  real="$(home_real)"
+  [ -d "$real" ] || die "옮길 런처 데이터가 없어요. 런처를 먼저 준비해 주세요."
+  case "$real" in */"Azur Promilia Launcher") ;; *) die "런처 데이터 위치가 예상과 달라요: $real" ;; esac
+  if [ "${1:-}" = --internal ]; then
+    [ -L "$APP_HOME" ] || die "이미 내장 디스크(원래 자리)에 있어요."
+    target="$APP_HOME"; tmp="$APP_HOME.moving"
+  else
+    local dest="${1:?옮길 폴더}"
+    [ -d "$dest" ] || die "폴더가 없어요: $dest"
+    dest="$(cd -P "$dest" && pwd)"
+    case "$dest/" in "$real"/*) die "런처 데이터 폴더 안으로는 옮길 수 없어요." ;; esac
+    target="$dest/Azur Promilia Launcher"; tmp="$target.moving"
+    [ "$target" = "$real" ] && die "이미 그 위치에 있어요."
+    if [ "$target" = "$APP_HOME" ]; then cmd_move_home --internal; return; fi
+    fst="$(fs_type "$dest")"
+    case "$fst" in
+      apfs|hfs) ;;
+      exfat|msdos|ntfs|ufsd_NTFS|tuxera_ntfs) die "이 드라이브는 ${fst} 형식이라 막아 뒀어요. 파일 권한을 저장하지 못하고, 모든 폴더에 ._ 파일이 생기고, 드라이브가 빠지면 파일이 깨지기 쉬워요. Wine이 이 형식에서 제대로 도는지도 확인하지 않았어요. 디스크 유틸리티에서 APFS로 포맷한 드라이브를 골라 주세요." ;;
+      *) die "이 위치(${fst:-알 수 없는 형식})에는 둘 수 없어요. APFS나 Mac OS 확장 형식의 디스크를 골라 주세요." ;;
+    esac
+  fi
+  [ -e "$target" ] && [ "$target" != "$APP_HOME" ] && die "이미 그 자리에 'Azur Promilia Launcher' 폴더가 있어요: $target"
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")"
+  say "설치 위치 옮기기"
+  if same_disk "$real" "$(dirname "$tmp")"; then
+    mv "$real" "$tmp"   # 같은 디스크라 바로 끝나요
+  else
+    need="$(du -sk "$real" | awk '{print $1}')"
+    free="$(df -Pk "$(dirname "$tmp")" | awk 'NR==2 {print $4}')"
+    [ "$free" -gt $((need + 2 * 1024 * 1024)) ] ||
+      die "공간이 모자라요. 필요: 약 $((need / 1024 / 1024 + 2))GB, 남은 공간: $((free / 1024 / 1024))GB"
+    echo "@note 원래 자리의 파일은 다 옮긴 걸 확인한 뒤에 지워요. 드라이브를 빼지 마세요."
+    local pid got
+    ditto "$real" "$tmp" & pid=$!
+    caffeinate -i -w "$pid" 2>/dev/null &   # 옮기는 동안 맥이 잠들지 않게
+    while kill -0 "$pid" 2>/dev/null; do
+      got="$(du -sk "$tmp" 2>/dev/null | awk '{print $1}')" || true
+      echo "@progress $(( ${got:-0} * 1024 )) $(( need * 1024 )) 런처 데이터"
+      sleep 3
+    done
+    wait "$pid" || { rm -rf "$tmp"; die "옮기다가 실패했어요. 원래 자리의 파일은 그대로예요."; }
+    echo "@progress $(( need * 1024 )) $(( need * 1024 )) 런처 데이터"
+    echo "@note 옮긴 파일을 확인하는 중…"
+    local a b
+    a="$(tree_stat "$real")"; b="$(tree_stat "$tmp")"
+    [ "$a" = "$b" ] || { rm -rf "$tmp"; die "옮긴 파일이 원래와 달라요 (원래 $a, 옮긴 곳 $b). 원래 자리의 파일은 그대로예요."; }
+  fi
+  # 링크(또는 원래 폴더)를 새 위치로 바꿔요
+  if [ -L "$APP_HOME" ]; then rm "$APP_HOME"; fi
+  if [ "$target" = "$APP_HOME" ]; then
+    mv "$tmp" "$APP_HOME"
+  else
+    mv "$tmp" "$target"
+    [ -d "$APP_HOME" ] && mv "$APP_HOME" "$APP_HOME.old"   # 같은 디스크에서 mv 했으면 이미 없어요
+    ln -s "$target" "$APP_HOME"
+  fi
+  # 다 옮기고 확인한 뒤에 원래 자리를 지워요
+  [ -d "$APP_HOME.old" ] && rm -rf "$APP_HOME.old"
+  if [ -d "$real" ] && [ "$real" != "$APP_HOME" ] && [ "$real" != "$target" ]; then rm -rf "$real"; fi
+  echo "옮겼어요: $(home_real)"
+}
+
+# ---- 게임 파일 검사 ----
+# 넥슨은 파일 목록(obd-manifest-2887)을 자기 형식으로 압축해 둬서 읽을 수 없어요. 그래서 게임이 잘 켜졌을 때
+# 파일 이름과 크기를 기준으로 적어 두고, 검사할 때 그 기준과 비교해요. 게임이 스스로 받는 리소스(.res)와
+# 기록(PersistentDataPath)은 바뀌는 게 정상이라 빼요. 넥슨 패치로 목록 파일이 바뀌면 다음에 게임이 켜질 때 기준을 새로 만들어요.
+GAME_DIR="$DRIVE_C/Nexon/AzurPromilia"
+GAME_BASE="$APP_HOME/cache/game-files.tsv"
+game_stamp() { stat -f '%z %m' "$GAME_DIR/obd-manifest-2887" 2>/dev/null || echo none; }
+game_list() { # 크기<TAB>경로
+  (cd "$GAME_DIR" && find . -type f -not -path './PersistentDataPath/*' -not -path './AzurPromilia_Data/.res/*' \
+     -not -name '*.log' -exec stat -f '%z%t%N' {} + | sed 's|	\./|	|' | LC_ALL=C sort -t'	' -k2)
+}
+game_baseline() {
+  [ -f "$GAME_DIR/AzurPromilia.exe" ] || return 0
+  mkdir -p "$APP_HOME/cache"
+  { echo "# $(game_stamp)"; game_list; } > "$GAME_BASE.new" && mv "$GAME_BASE.new" "$GAME_BASE"
+}
+cmd_check_files() { # 런타임, 넥슨 플러그, 게임 파일을 검사해요. 마지막 줄: result=ok|bad <개수>|none
+  need_prefix
+  local bad=0 out n
+  echo "## 런타임"
+  out="$(cmd_verify_runtime 2>&1)" || true
+  echo "$out" | sed '$d'
+  case "$(echo "$out" | tail -1)" in result=bad*) bad=$((bad + 1)) ;; esac
+
+  echo; echo "## 넥슨 플러그"
+  out="$(plug_restore_missing 2>&1)"
+  if [ -n "$out" ]; then echo "$out"
+  elif [ -f "$PLUG_DIR/NexonPlug.exe" ]; then
+    if [ -d "$PLUG_SNAPSHOT" ]; then echo "넥슨 플러그 파일이 모두 있어요."
+    else echo "넥슨 플러그가 있어요. 빠진 파일은 게임이 한 번 켜진 뒤부터 알아낼 수 있어요."; fi
+  else echo "넥슨 플러그를 되살리지 못했어요. 인터넷 연결을 확인해 주세요."; bad=$((bad + 1)); fi
+
+  echo; echo "## 게임"
+  if [ ! -f "$GAME_DIR/AzurPromilia.exe" ]; then
+    echo "게임이 아직 설치되지 않았어요. 넥슨 플러그에서 설치해 주세요."
+    echo "result=$([ "$bad" = 0 ] && echo none || echo "bad $bad")"; return 0
+  fi
+  local f missing=""
+  for f in AzurPromilia.exe GameAssembly.dll UnityPlayer.dll baselib.dll AzurPromilia_Data/globalgamemanagers AzurPromilia_Data/il2cpp_data; do
+    [ -s "$GAME_DIR/$f" ] || [ -d "$GAME_DIR/$f" ] || missing="$missing $f"
+  done
+  if [ -f "$GAME_BASE" ] && [ "$(head -1 "$GAME_BASE")" = "# $(game_stamp)" ]; then
+    out="$(python3 -I - "$GAME_BASE" <(game_list) <<'PY'
+import sys
+def load(p):
+    d = {}
+    for line in open(p, encoding="utf-8", errors="replace"):
+        if line.startswith("#") or "\t" not in line: continue
+        size, path = line.rstrip("\n").split("\t", 1); d[path] = size
+    return d
+want, have = load(sys.argv[1]), load(sys.argv[2])
+gone = [p for p in want if p not in have]
+diff = [p for p in want if p in have and have[p] != want[p]]
+for p in gone[:8]: print("  없음: " + p)
+for p in diff[:8]: print("  크기 다름: " + p)
+print(len(gone) + len(diff), len(want))
+PY
+)"
+    n="$(echo "$out" | tail -1 | cut -d' ' -f1)"
+    echo "$out" | sed '$d'
+    if [ "$n" = 0 ] && [ -z "$missing" ]; then
+      echo "게임 파일 $(echo "$out" | tail -1 | cut -d' ' -f2)개가 마지막으로 잘 켜졌을 때와 같아요."
+    else
+      echo "게임 파일 ${n}개가 마지막으로 잘 켜졌을 때와 달라요.$missing"
+      echo "넥슨 플러그에서 게임을 지우고 다시 설치하면 고쳐져요. 맥 백신이 게임 파일을 지웠을 수도 있어요."
+      bad=$((bad + 1))
+    fi
+  else
+    if [ -n "$missing" ]; then
+      echo "꼭 필요한 게임 파일이 없어요:$missing"
+      echo "넥슨 플러그에서 게임을 지우고 다시 설치하면 고쳐져요."
+      bad=$((bad + 1))
+    else
+      echo "꼭 필요한 게임 파일은 모두 있어요."
+      echo "게임이 한 번 잘 켜지면 파일 목록을 기준으로 적어 두고, 그다음부터는 모든 파일을 비교해요."
+    fi
+  fi
+  echo "result=$([ "$bad" = 0 ] && echo ok || echo "bad $bad")"
+}
+
+# ---- 권장 설정 ----
+#   recommend          이 맥에 맞는 권장 값을 보여줘요 (키=값<TAB>이유)
+#   recommend --apply  그 값으로 바꿔요
+mac_model_name() { system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Name/{print $2; exit}'; }
+mac_chip_name()  { system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Chip/{print $2; exit}'; }
+cmd_recommend() {
+  local model chip air=0 base=0 recs=()
+  model="$(mac_model_name)"; chip="$(mac_chip_name)"
+  case "$model" in *Air*) air=1 ;; esac
+  case "$chip" in *Pro*|*Max*|*Ultra*) ;; *) base=1 ;; esac
+  echo "mac=${model:-알 수 없음} · ${chip:-알 수 없음}"
+  # 게임이 굳어서 자동으로 꺼진 필드 FPS 향상은 다시 켜지 않아요
+  [ -f "$SEM_AUTO_OFF" ] || recs+=("sem_reuse=1	필드 FPS 향상 켜기 (게임이 굳으면 알아서 꺼져요)")
+  [ "$(uname -m)" = arm64 ] && recs+=("avx2=1	AVX2 켜기")
+  recs+=("game_mode=1	macOS 게임 모드 켜기" "minimize_plug=1	게임 중 넥슨 플러그 최소화" "battery_fps=1	배터리일 때 60 FPS 제한")
+  if [ "$air" = 1 ]; then
+    recs+=("custom_fps=1	FPS를 45로 제한 (팬이 없어 오래 하면 뜨거워지고 느려져요)" "fps=45	" "retina=0	레티나 끄기 (가볍게 그려요)" "hdr=0	HDR 끄기")
+  elif [ "$base" = 1 ]; then
+    recs+=("retina=0	레티나 끄기 (기본 칩에는 무거워요)")
+  fi
+  local r k v
+  for r in "${recs[@]}"; do
+    k="${r%%=*}"; v="${r#*=}"; v="${v%%	*}"
+    if [ "${1:-}" = --apply ]; then [ "$(setting "$k")" = "$v" ] || cmd_set "$k" "$v" >/dev/null
+    else echo "$r$([ "$(setting "$k")" = "$v" ] && echo '	(이미 같아요)')"; fi
+  done
+  [ "${1:-}" = --apply ] && echo "권장 설정으로 바꿨어요. 다음에 게임을 켤 때 적용돼요."
+  return 0
+}
+
+# ---- Wine 명령줄 ----
+# 이 런처의 Wine 환경이 잡힌 터미널을 열어요. wine cmd, wine regedit, wine winecfg 를 바로 쓸 수 있어요.
+cmd_wine_terminal() {
+  need_prefix
+  local f="$APP_HOME/wine-terminal.command"
+  {
+    echo '#!/bin/bash'
+    printf 'export WINEPREFIX=%q\n' "$PREFIX"
+    printf 'export PATH=%q:"$PATH"\n' "$WINE_DIR/bin"
+    printf 'export DYLD_FALLBACK_LIBRARY_PATH=%q\n' "$WINE_DIR/lib:/usr/lib"
+    echo 'export WINEMSYNC=1 WINEESYNC=1 WINEDEBUG=-all'
+    printf 'cd %q || exit 1\n' "$DRIVE_C"
+    echo 'clear'
+    echo 'echo "아주르 프로밀리아 런처의 Wine 환경이에요 (C: 드라이브에 있어요)."'
+    echo 'echo "  wine cmd        Windows 명령 프롬프트"'
+    echo 'echo "  wine regedit    레지스트리 편집기"'
+    echo 'echo "  wine winecfg    Wine 설정"'
+    echo 'echo "넥슨 플러그나 게임이 켜져 있으면 같은 Wine을 써요. 잘 모르는 값은 바꾸지 마세요."'
+    echo 'echo'
+    echo 'exec "${SHELL:-/bin/zsh}" -i'
+  } > "$f"
+  chmod +x "$f"
+  open -a Terminal "$f"
+}
+
 plug_prepare() { # 넥슨 플러그를 켜기 전에 글꼴, Mono, 설정을 맞춰요
   need_prefix
   [ "$(cmd_running)" = no ] && disable_nexon_launcher_service_offline
@@ -785,6 +1021,10 @@ game_watch_loop() {
       [ -f "$LOGIN_NEEDED" ] && { rm -f "$LOGIN_NEEDED"; touch "$PLAY_OK"; }
       if [ "$g" != "$last" ] && { [ ! -d "$PLUG_SNAPSHOT" ] || [ $((now - $(stat -f %m "$PLUG_SNAPSHOT" 2>/dev/null || echo 0))) -gt 43200 ]; }; then
         plug_snapshot &   # 게임이 켜졌으니 지금 넥슨 플러그 파일은 잘 돌아가는 상태예요
+      fi
+      # 게임 파일 기준: 없거나 넥슨 패치로 목록 파일이 바뀌었으면 새로 적어요
+      if [ "$g" != "$last" ] && { [ ! -f "$GAME_BASE" ] || [ "$(head -1 "$GAME_BASE")" != "# $(game_stamp)" ]; }; then
+        game_baseline &
       fi
       if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; focused=""; rm -f "$HANG_FLAG"; fi
       # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
@@ -1125,7 +1365,10 @@ cmd_uninstall() {
     [ "$mode" = --keep-game ] && [ "$item" = "$KEEP_DIR" ] && continue
     rm -rf "$item"
   done
-  [ "$mode" = --all ] && rm -rf "$APP_HOME"
+  if [ "$mode" = --all ]; then
+    [ -L "$APP_HOME" ] && rmdir "$(home_real)" 2>/dev/null   # 다른 디스크로 옮겨 둔 빈 폴더
+    rm -rf "$APP_HOME"
+  fi
   echo "지웠어요.$([ "$mode" = --keep-game ] && [ -d "$KEEP_DIR/AzurPromilia" ] && echo " 게임은 남겨 뒀어요. 다시 준비하면 그대로 써요.")"
 }
 
@@ -1384,6 +1627,15 @@ PLIST
 }
 
 sub="${1:-status}"; shift || true
+# 설치 위치를 외장 드라이브로 옮겼는데 그 드라이브가 빠져 있어요
+if home_missing; then
+  case "$sub" in
+    status-code) echo nodrive; exit 0 ;;
+    home-info) ;;
+    live) echo "plug=no game=no stage=none"; exit 0 ;;
+    *) die "설치 위치($(readlink "$APP_HOME"))가 연결되어 있지 않아요. 그 드라이브를 연결해 주세요." ;;
+  esac
+fi
 if [ -n "${AZUR_RC_FILE:-}" ]; then
   # launchd 작업 안: 끝날 때 종료 코드를 남겨요 (run_detached가 기다려요).
   trap 'echo $? > "$AZUR_RC_FILE"' EXIT
@@ -1396,7 +1648,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home)
     "cmd_${sub//-/_}" "$@" ;;
-  *) sed -n '2,20p' "$0"; exit 1 ;;
+  *) sed -n '2,22p' "$0"; exit 1 ;;
 esac

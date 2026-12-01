@@ -112,7 +112,7 @@ struct NewsItem: Identifiable {
 
 @MainActor
 final class LauncherModel: ObservableObject {
-    enum State { case checking, needsSetup, ready }
+    enum State { case checking, needsSetup, ready, noDrive }
 
     @Published var state: State = .checking
     @Published var running = false
@@ -134,6 +134,8 @@ final class LauncherModel: ObservableObject {
     @Published var setupStep = 0
     @Published var setupSteps = 6
     @Published var setupTitle = ""
+    /// 진행 카드 제목 (처음 준비가 아닐 때: 런타임 고치기, 설치 위치 옮기기 …)
+    @Published var setupHeading: String?
     @Published var setupNote: String?
     @Published var setupStarted: Date?
     @Published var dlName = ""
@@ -227,6 +229,10 @@ final class LauncherModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self else { return }
+                // 설치 위치 드라이브가 빠져 있으면 다시 꽂혔는지만 봐요
+                if self.state == .noDrive { await self.refresh(); tick += 1; continue }
+                // 설치 위치를 옮기는 동안에는 상태 확인을 쉬어요 (옮기는 폴더에 파일을 쓰지 않게)
+                if self.busy && self.setupHeading == "설치 위치 옮기기" { continue }
                 await self.refreshRunning()
                 if tick % 3 == 0 { await self.refreshDownload() }   // 다운로드 상태는 15초에 한 번
                 if tick % 720 == 719 { await self.loadNews() }      // 소식은 한 시간에 한 번
@@ -298,7 +304,12 @@ final class LauncherModel: ObservableObject {
 
     func refresh() async {
         let (_, code) = await ctlRun("status-code")
-        state = code.trimmingCharacters(in: .whitespacesAndNewlines) == "ready" ? .ready : .needsSetup
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "ready": state = .ready
+        case "nodrive": state = .noDrive
+        default: state = .needsSetup
+        }
+        if state == .noDrive { await loadHomeInfo(); return }
         await loadSettings()
         await refreshRunning()
         // 런처를 열면 바로 게임 시작 (설정), 앱을 연 처음 한 번만
@@ -620,7 +631,7 @@ final class LauncherModel: ObservableObject {
     func save(_ key: String, _ on: Bool) { save(key, on ? "1" : "0") }
 
     func resetProgress() {
-        setupStep = 0; setupTitle = ""; setupNote = nil; setupStarted = nil
+        setupStep = 0; setupTitle = ""; setupNote = nil; setupStarted = nil; setupHeading = nil
         dlName = ""; dlDone = 0; dlTotal = 0; dlRate = 0; dlLast = nil
     }
 
@@ -891,6 +902,128 @@ final class LauncherModel: ObservableObject {
         try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         NSWorkspace.shared.open(logs)
     }
+
+    // MARK: 설치 위치
+
+    @Published var homeReal = ""
+    @Published var homeLinked = false
+    @Published var homeKB = 0
+    /// 화면에 보일 짧은 경로 (~ 줄이기)
+    var homeShort: String {
+        let h = NSHomeDirectory()
+        return homeReal.hasPrefix(h) ? "~" + homeReal.dropFirst(h.count) : homeReal
+    }
+    func loadHomeInfo() async {
+        let (_, out) = await ctlRun("home-info", timeout: 120)
+        guard let line = out.split(whereSeparator: \.isNewline).last.map(String.init) else { return }
+        // real=<경로, 공백 있음> linked=0|1 missing=0|1 kb=N
+        guard let r = line.range(of: "real="), let l = line.range(of: " linked=") else { return }
+        homeReal = String(line[r.upperBound..<l.lowerBound])
+        homeLinked = line.contains(" linked=1")
+        if let k = line.range(of: " kb=") { homeKB = Int(line[k.upperBound...]) ?? 0 }
+    }
+
+    /// 런처 데이터를 다른 폴더로 (to == nil 이면 원래 자리, 내장 디스크로) 옮겨요.
+    func moveHome(to dest: URL?) {
+        guard !busy else { return }
+        if running { notice = "넥슨 플러그나 게임이 켜져 있어요. 모두 종료한 뒤 옮겨 주세요."; return }
+        busy = true
+        errorText = nil
+        resetProgress()
+        setupStarted = Date()
+        setupHeading = "설치 위치 옮기기"
+        setupTitle = "옮길 준비를 하는 중…"
+        progress = "설치 위치를 옮기는 중…"
+        Task {
+            let (status, out) = await shell([ctl, "move-home", dest?.path ?? "--internal"], timeout: nil, onLine: { line in
+                Task { @MainActor [weak self] in self?.handleProgressLine(line) }
+            })
+            busy = false
+            progress = ""
+            resetProgress()
+            let last = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+            if status == 0 {
+                await loadHomeInfo()
+                notice = "설치 위치를 옮겼어요: \(homeShort)" + (homeLinked ? "\n게임할 때는 이 드라이브가 연결되어 있어야 해요." : "")
+            } else {
+                errorText = last.hasPrefix("오류: ") ? String(last.dropFirst(4)) : "설치 위치를 옮기지 못했어요.\n\(last)"
+            }
+            await refresh()
+        }
+    }
+
+    // MARK: 빠른 작업
+
+    /// 런타임, 넥슨 플러그, 게임 파일 검사 (지워진 넥슨 플러그 파일은 그 자리에서 되살려요)
+    func checkFiles() {
+        guard !busy else { return }
+        busy = true
+        progress = "파일을 검사하는 중…"
+        Task {
+            let (status, out) = await ctlRun("check-files", timeout: 300)
+            busy = false
+            progress = ""
+            var lines = out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let result = lines.last(where: { $0.hasPrefix("result=") }) ?? ""
+            lines.removeAll { $0.hasPrefix("result=") }
+            let text = lines.map { $0.hasPrefix("## ") ? "[" + $0.dropFirst(3) + "]" : $0 }
+                .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if status != 0 { errorText = text; return }
+            notice = (result == "result=ok" ? "문제가 없어요.\n\n" : result.hasPrefix("result=bad") ? "고칠 것이 있어요.\n\n" : "") + text
+            if result.hasPrefix("result=bad"), text.contains("런타임 파일") { notice! += "\n\n런타임은 엔진 탭의 런타임 검사에서 고칠 수 있어요." }
+        }
+    }
+
+    /// 권장 설정: 먼저 바뀔 값만 보여 주고, 확인하면 바꿔요.
+    @Published var recommendText: String?
+    func previewRecommend() {
+        Task {
+            let (status, out) = await ctlRun("recommend", timeout: 30)
+            guard status == 0 else { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines); return }
+            var mac = "", changes: [String] = []
+            for line in out.split(whereSeparator: \.isNewline).map(String.init) {
+                if line.hasPrefix("mac=") { mac = String(line.dropFirst(4)); continue }
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                guard parts.count >= 2, parts.count < 3 || parts[2].isEmpty else { continue }   // 이미 같은 값은 빼요
+                if !parts[1].isEmpty { changes.append("· " + parts[1]) }
+            }
+            if changes.isEmpty {
+                notice = "이미 이 맥(\(mac))의 권장 설정이에요."
+            } else {
+                recommendText = "\(mac)에 맞춰 이렇게 바꿔요. 다음에 게임을 켤 때 적용돼요.\n\n" + changes.joined(separator: "\n")
+            }
+        }
+    }
+    func applyRecommend() {
+        Task {
+            let (status, out) = await ctlRun("recommend", "--apply", timeout: 30)
+            await loadSettings()
+            if status == 0 { notice = "권장 설정으로 바꿨어요. 다음에 게임을 켤 때 적용돼요." }
+            else { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+    }
+
+    /// 이 런처의 Wine 환경이 잡힌 터미널 (wine cmd, wine regedit, wine winecfg)
+    func openWineTerminal() {
+        Task {
+            let (status, out) = await ctlRun("wine-terminal", timeout: 30)
+            if status != 0 { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+    }
+
+    func openGameFolder() {
+        let game = appHome.appendingPathComponent("prefix/drive_c/Nexon/AzurPromilia")
+        if FileManager.default.fileExists(atPath: game.appendingPathComponent("AzurPromilia.exe").path) {
+            NSWorkspace.shared.open(game)
+        } else {
+            notice = "게임이 아직 설치되지 않았어요. 넥슨 플러그에서 설치하면 여기에 생겨요."
+        }
+    }
+
+    func openDataFolder() {
+        try? FileManager.default.createDirectory(at: appHome, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(appHome)
+    }
 }
 
 // MARK: - 화면
@@ -1085,7 +1218,7 @@ struct ContentView: View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Text(m.setupStep > 0 ? "처음 준비 · \(m.setupStep)/\(m.setupSteps)단계" : "준비 중")
+                    Text(m.setupStep > 0 ? "처음 준비 · \(m.setupStep)/\(m.setupSteps)단계" : (m.setupHeading ?? "준비 중"))
                         .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.7))
                     Spacer()
                     if let start = m.setupStarted {
@@ -1263,6 +1396,7 @@ struct ContentView: View {
         case .checking: return "확인하는 중…"
         case .needsSetup: return "처음 실행이라 준비가 필요해요 (Wine 런타임, WebView2, 넥슨 플러그, NGM)"
         case .ready: return "판타지 월드 RPG · 런처 v\(m.appVersion)"
+        case .noDrive: return "설치 위치 드라이브가 연결되어 있지 않아요 · \(m.homeShort)"
         }
     }
 
@@ -1272,6 +1406,8 @@ struct ContentView: View {
             BigButton(title: "확인 중…", enabled: false) {}
         case .needsSetup:
             BigButton(title: m.busy ? "준비하는 중…" : "준비 시작", enabled: !m.busy) { m.setup() }
+        case .noDrive:
+            BigButton(title: "드라이브를 연결해 주세요", enabled: false) {}
         case .ready:
             if m.gameRunning {
                 BigButton(title: "게임 실행 중", enabled: false) {}
@@ -1362,6 +1498,9 @@ struct SettingsPanel: View {
     @EnvironmentObject var m: LauncherModel
     let close: () -> Void
     @State private var confirmUninstall = false
+    /// 설치 위치: 고른 새 폴더 (nil이 아니면 확인 창을 띄워요), 내장 디스크로 되돌리기 확인
+    @State private var moveDest: URL?
+    @State private var confirmMoveBack = false
     /// 직접 고친 숫자 칸 (패널을 닫을 때 Enter를 안 눌렀어도 저장해요)
     @State private var edited: Set<String> = []
 
@@ -1419,6 +1558,24 @@ struct SettingsPanel: View {
             Rectangle().fill(.black.opacity(0.08)).frame(width: 1).ignoresSafeArea()
         }
         .onDisappear { commitNumbers() }
+        .alert("설치 위치를 옮길까요?", isPresented: Binding(get: { moveDest != nil }, set: { if !$0 { moveDest = nil } })) {
+            Button("옮기기") { if let d = moveDest { m.moveHome(to: d) }; moveDest = nil }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("\(moveDest?.path ?? "") 안에 'Azur Promilia Launcher' 폴더를 만들어 옮겨요. 약 \(String(format: "%.0f", Double(m.homeKB) / 1_048_576))GB라 다른 디스크면 시간이 걸려요. 다 옮긴 걸 확인한 뒤에 원래 자리의 파일을 지워요.\n\n옮기는 동안 드라이브를 빼거나 맥을 끄지 마세요. 옮긴 뒤에는 그 드라이브가 연결되어 있어야 게임을 켤 수 있어요.")
+        }
+        .confirmationDialog("내장 디스크로 되돌릴까요?", isPresented: $confirmMoveBack) {
+            Button("되돌리기") { m.moveHome(to: nil) }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("런처 데이터를 원래 자리(~/Library/Application Support)로 옮기고, 다른 디스크의 폴더는 지워요. 내장 디스크에 약 \(String(format: "%.0f", Double(m.homeKB) / 1_048_576))GB가 비어 있어야 해요.")
+        }
+        .alert("권장 설정으로 바꿀까요?", isPresented: Binding(get: { m.recommendText != nil }, set: { if !$0 { m.recommendText = nil } })) {
+            Button("바꾸기") { m.applyRecommend() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text(m.recommendText ?? "")
+        }
         .confirmationDialog("런처를 지울까요?", isPresented: $confirmUninstall) {
             Button("게임은 남기고 지우기") { m.uninstall(keepGame: true) }
             Button("게임까지 모두 지우기", role: .destructive) { m.uninstall(keepGame: false) }
@@ -1490,26 +1647,98 @@ struct SettingsPanel: View {
             .padding(.horizontal, 14).padding(.vertical, 10)
         }
 
-        section("관리") {
-            HStack(spacing: 8) {
-                PanelButton(title: "문제 보고") { m.report() }
-                PanelButton(title: "기록 폴더") { m.openLogs() }
-            }
-            .padding(12)
-            line
-            HStack {
+        section("설치 위치") {
+            HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("런처 지우기").font(.system(size: 13, weight: .medium))
-                    Text("Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.")
+                    Text(m.homeLinked ? "다른 디스크" : "내장 디스크 (기본)").font(.system(size: 13, weight: .medium))
+                    Text(m.homeShort.isEmpty ? "확인하는 중…" : m.homeShort)
                         .font(.system(size: 11)).foregroundStyle(Self.sub)
+                        .lineLimit(2).truncationMode(.middle)
+                        .textSelection(.enabled)
+                    if m.homeKB > 0 {
+                        Text("Wine, 넥슨 플러그, 게임 · \(String(format: "%.1f", Double(m.homeKB) / 1_048_576))GB")
+                            .font(.system(size: 11)).foregroundStyle(Self.sub)
+                    }
                 }
                 Spacer(minLength: 8)
-                PanelButton(title: "지우기…", destructive: true) { confirmUninstall = true }
-                    .disabled(m.busy || m.state == .checking)
-                    .fixedSize()
+                VStack(alignment: .trailing, spacing: 6) {
+                    PanelButton(title: "옮기기…", compact: true) { pickMoveFolder() }
+                        .fixedSize()
+                    if m.homeLinked {
+                        PanelButton(title: "내장 디스크로", compact: true) { confirmMoveBack = true }
+                            .fixedSize()
+                    }
+                }
+                .disabled(m.busy || m.running || m.state == .checking)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            line
+            VStack(alignment: .leading, spacing: 4) {
+                Text("옮기기 전에").font(.system(size: 11, weight: .semibold)).foregroundStyle(Self.ink.opacity(0.75))
+                ForEach([
+                    "APFS나 Mac OS 확장 형식의 디스크만 돼요. exFAT·NTFS는 막아 뒀어요 (디스크 유틸리티에서 형식을 볼 수 있어요).",
+                    "외장 SSD를 권장해요. USB 하드디스크는 로딩과 맵 이동이 많이 느려져요.",
+                    "옮기는 데 디스크 속도에 따라 수십 분 걸려요. 그동안 드라이브를 빼거나 맥을 끄지 마세요.",
+                    "옮긴 뒤에는 그 드라이브를 연결해야 게임을 켤 수 있어요. 게임하는 동안 드라이브를 빼면 게임이 멈추고 파일이 깨질 수 있어요.",
+                    "넥슨 플러그와 게임을 끈 상태에서만 옮겨요.",
+                ], id: \.self) { t in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("·")
+                        Text(t).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.system(size: 11)).foregroundStyle(Self.sub)
+                }
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
         }
+        .task { await m.loadHomeInfo() }
+
+        section("빠른 작업") {
+            actionRow("게임 파일 검사", "런타임, 넥슨 플러그, 게임 파일이 빠지거나 바뀌지 않았는지 봐요.") { m.checkFiles() }
+                .disabled(m.busy)
+            actionRow("권장 설정 적용", "이 맥에 맞는 값으로 바꿔요. 바꾸기 전에 무엇이 바뀌는지 보여줘요.") { m.previewRecommend() }
+            groupLine
+            actionRow("Wine 명령줄 도구 열기", "터미널에서 wine cmd, wine regedit, wine winecfg를 써요.") { m.openWineTerminal() }
+                .disabled(m.state != .ready)
+            actionRow("게임 설치 폴더 열기") { m.openGameFolder() }
+            actionRow("런처 데이터 폴더 열기") { m.openDataFolder() }
+            actionRow("기록 폴더 열기") { m.openLogs() }
+            groupLine
+            actionRow(m.newVersion.map { "v\($0)으로 업데이트" } ?? "업데이트 확인",
+                      m.updateCheckNote) {
+                if m.newVersion != nil { m.selfUpdate() } else { m.checkNow() }
+            }
+            .disabled(m.updating || m.updateCheckNote == "확인하는 중…")
+            actionRow("문제 보고", "상태와 기록(개인정보는 가려요)을 복사하고 보고 양식을 열어요.") { m.report() }
+            groupLine
+            actionRow("런처 지우기…", "Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.", destructive: true) {
+                confirmUninstall = true
+            }
+            .disabled(m.busy || m.state == .checking)
+        }
+    }
+
+    /// 옮길 폴더 고르기 (외장 SSD 등)
+    func pickMoveFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "여기로 옮기기"
+        panel.message = "런처 데이터(Wine, 넥슨 플러그, 게임)를 옮길 폴더를 골라 주세요. APFS나 Mac OS 확장 형식의 디스크여야 해요."
+        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
+        if panel.runModal() == .OK, let url = panel.url { moveDest = url }
+    }
+
+    /// 빠른 작업 한 줄: 줄 전체가 버튼이에요.
+    func actionRow(_ title: String, _ detail: String? = nil, destructive: Bool = false,
+                   action: @escaping () -> Void) -> some View {
+        ActionRow(title: title, detail: detail, destructive: destructive, action: action)
+    }
+
+    var groupLine: some View {
+        Rectangle().fill(.black.opacity(0.07)).frame(height: 1).padding(.horizontal, 14).padding(.vertical, 4)
     }
 
     @ViewBuilder var gameTab: some View {
@@ -1875,6 +2104,41 @@ struct SettingsPanel: View {
 }
 
 /// 설정 패널의 작은 버튼 (흰 바탕용)
+/// 빠른 작업 줄: 마우스를 올리면 옅게 칠해지고, 지우기 같은 위험한 작업은 빨간 글씨예요.
+struct ActionRow: View {
+    let title: String
+    let detail: String?
+    var destructive = false
+    let action: () -> Void
+    @State private var hover = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(destructive ? Color(hex: "#c4362b") : SettingsPanel.accent)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsPanel.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(hover && enabled ? Color.black.opacity(0.05) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.45)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hover = $0 }
+        .padding(.horizontal, 4).padding(.vertical, 1)
+    }
+}
+
 struct PanelButton: View {
     let title: String
     var destructive = false
