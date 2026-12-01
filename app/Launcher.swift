@@ -213,6 +213,8 @@ final class LauncherModel: ObservableObject {
     /// 진행 카드 제목 (처음 준비가 아닐 때: 런타임 고치기, 설치 위치 옮기기 …)
     @Published var setupHeading: String?
     @Published var setupNote: String?
+    /// 처음 준비가 끝나고 메인 화면으로 넘어왔을 때 한 번 보여 줄 안내
+    @Published var welcomeNote: String?
     @Published var setupStarted: Date?
     @Published var dlName = ""
     @Published var dlDone: Double = 0
@@ -760,7 +762,8 @@ final class LauncherModel: ObservableObject {
         setupTitle = "준비를 시작해요…"
         Task {
             let (status, out) = await shell(
-                ["-c", "\"$0\" setup $(\"$0\" detect-sources)", ctl],
+                // detect-sources는 공백을 \로 감싼 경로(printf %q)를 내놔요. eval로 읽어야 "Application Support" 같은 경로가 안 쪼개져요.
+                ["-c", "eval \"set -- $(\"$0\" detect-sources)\"; \"$0\" setup \"$@\"", ctl],
                 timeout: nil,
                 onLine: { line in
                     Task { @MainActor [weak self] in self?.handleProgressLine(line) }
@@ -773,6 +776,9 @@ final class LauncherModel: ObservableObject {
             }
             try? out.write(to: appHome.appendingPathComponent("logs/setup.log"), atomically: true, encoding: .utf8)
             await refresh()
+            if status == 0 && state == .ready {
+                welcomeNote = "준비가 끝났어요. 게임시작을 누르면 넥슨 플러그가 열려요. 로그인하고, 처음이면 넥슨 플러그에서 게임(약 82GB)을 설치해 주세요."
+            }
         }
     }
 
@@ -1120,10 +1126,18 @@ struct ContentView: View {
     static let barHeight: CGFloat = 150
 
     var body: some View {
-        VStack(spacing: 0) {
-            hero
-            bottomBar
+        Group {
+            // 처음 실행: 준비(다운로드)만 보이는 화면. 다 끝나면(state가 ready가 되면) 메인 화면으로 넘어가요.
+            if m.state == .needsSetup {
+                setupScreen
+            } else {
+                VStack(spacing: 0) {
+                    hero
+                    bottomBar
+                }
+            }
         }
+        .animation(.easeInOut(duration: 0.35), value: m.state == .needsSetup)
         .frame(width: Self.width, height: Self.heroHeight + Self.barHeight)
         // 배경 그림만 창 제목 줄 뒤까지 그려요 (창 버튼이 그림 위에 떠요).
         .background(alignment: .top) { heroArt.ignoresSafeArea() }
@@ -1227,6 +1241,9 @@ struct ContentView: View {
     }
 
     @ViewBuilder var notices: some View {
+        if let note = m.welcomeNote {
+            pill(text: note, button: "닫기") { m.welcomeNote = nil }
+        }
         if m.firstRun && (m.stage == "login" || m.stage == "ngm") {
             pill(text: "처음 켜는 거라 오래 걸려요. 넥슨 플러그가 화면을 처음 그리고, NGM이 자기 파일을 받고, 게임이 첫 준비를 하느라 몇 분 걸릴 수 있어요. 창을 닫지 말고 기다려 주세요.")
         }
@@ -1293,6 +1310,183 @@ struct ContentView: View {
         if let e = m.errorText {
             pill(text: e, button: "닫기") { m.errorText = nil }
         }
+    }
+
+    // MARK: 처음 준비 화면 (런처를 처음 열었을 때 전체 창)
+
+    static let setupStepNames = ["Wine + DXMT 런타임", "Wine 환경 준비", "WebView2 런타임", "넥슨 플러그 설치", "NGM 설치", "호환 설정"]
+
+    var setupScreen: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 0) {
+                Text("AZUR PROMILIA LAUNCHER")
+                    .font(.system(size: 12, weight: .heavy)).tracking(1.6)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.top, 4)
+                Spacer(minLength: 0)
+                HStack(alignment: .top, spacing: 32) {
+                    setupStepList
+                        .frame(width: 380, alignment: .leading)
+                    Group {
+                        if !m.busy && m.setupStarted == nil && m.errorText == nil {
+                            setupIntroPanel
+                        } else {
+                            setupProgressPanel(now: ctx.date)
+                        }
+                    }
+                    .frame(width: 456)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 36)
+            .padding(.bottom, 28)
+            .frame(width: Self.width, height: Self.heroHeight + Self.barHeight, alignment: .topLeading)
+            .background {
+                // 배경 그림을 창 전체에 (메인 화면의 그림은 위쪽만 덮어요)
+                ZStack {
+                    if let bg = m.art["background"] {
+                        Image(nsImage: bg).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: Self.width, height: Self.heroHeight + Self.barHeight + 40).clipped()
+                    } else {
+                        LinearGradient(colors: [m.keyColor.opacity(0.9), .black], startPoint: .top, endPoint: .bottom)
+                    }
+                    LinearGradient(colors: [.black.opacity(0.35), .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+                    // 왼쪽 단계 목록 뒤를 더 어둡게 (밝은 그림 위 글자가 잘 보이게)
+                    LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.35), .clear],
+                                   startPoint: .leading, endPoint: UnitPoint(x: 0.6, y: 0.5))
+                }
+                .ignoresSafeArea()
+            }
+            .foregroundStyle(.white)
+        }
+    }
+
+    var setupStepList: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(m.errorText != nil && !m.busy ? "준비하다가 멈췄어요" : (m.busy ? "처음 준비하는 중이에요" : "처음 준비가 필요해요"))
+                .font(.system(size: 28, weight: .bold))
+            Text("게임을 실행할 도구(Wine, 넥슨 플러그 등)를 받아 설치해요. 처음 한 번만 하고, 다 끝나면 런처 화면으로 넘어가요.")
+                .font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(Self.setupStepNames.enumerated()), id: \.offset) { i, name in
+                    let n = i + 1
+                    let done = m.setupStep > n || (m.setupStep == n && !m.busy && m.errorText == nil)
+                    let current = m.busy && m.setupStep == n
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(done ? Color.white : Color.clear)
+                                .overlay(Circle().strokeBorder(.white.opacity(done || current ? 0.9 : 0.35), lineWidth: 1.5))
+                                .frame(width: 22, height: 22)
+                            if current {
+                                ProgressView().controlSize(.mini).tint(.white)
+                            } else {
+                                Text("\(n)").font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(done ? Color.black : .white.opacity(0.6))
+                            }
+                        }
+                        Text(name)
+                            .font(.system(size: 14, weight: current ? .semibold : .regular))
+                            .foregroundStyle(.white.opacity(done || current ? 1 : 0.55))
+                    }
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    /// 받을 파일 (이름, 받는 곳, 크기). azurctl.sh의 setup이 받는 것과 같아야 해요.
+    static let setupDownloads: [(String, String, String)] = [
+        ("Wine + DXMT 런타임", "이 런처의 GitHub 릴리스", "약 296MB"),
+        ("Wine Mono (.NET 실행용)", "WineHQ", "약 40MB"),
+        ("WebView2 런타임 (넥슨 플러그 화면)", "Microsoft", "약 200MB"),
+        ("넥슨 플러그", "넥슨 공식 서버", "약 182MB"),
+        ("NGM (게임 실행기)", "넥슨 공식 서버", "약 10MB"),
+    ]
+
+    /// 처음 준비 전: 무엇을 어디서 얼마나 받는지 알리고, 다운로드를 눌러야 시작해요.
+    var setupIntroPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("받을 파일").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+            VStack(spacing: 7) {
+                ForEach(Self.setupDownloads, id: \.0) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.0).font(.system(size: 13, weight: .medium))
+                            Text(item.1).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                        }
+                        Spacer(minLength: 8)
+                        Text(item.2).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+                    }
+                }
+            }
+            Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+            HStack {
+                Text("합계").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("약 730MB 받기 · 설치하면 약 5GB").font(.system(size: 12, weight: .semibold).monospacedDigit())
+            }
+            Text("게임 본편(약 82GB)은 준비가 끝난 뒤 넥슨 플러그에서 받아요. 이미 있는 파일은 다시 받지 않아요.")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            BigButton(title: "다운로드", enabled: !m.busy) { m.setup() }
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
+    }
+
+    func setupProgressPanel(now: Date) -> some View {
+        let s = m.setupStep, total = max(m.setupSteps, 1)
+        let frac = m.dlTotal > 0 ? min(m.dlDone / m.dlTotal, 1) : 0
+        let overall = s > 0 ? (Double(s - 1) + frac) / Double(total) : 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(s > 0 ? "\(s)/\(total)단계" : "준비 중")
+                    .font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                if let start = m.setupStarted {
+                    Text("\(Self.duration(now.timeIntervalSince(start)))째")
+                        .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            ProgressView(value: overall).progressViewStyle(.linear).tint(.white)
+            Text(m.setupTitle.isEmpty ? "준비를 시작해요…" : m.setupTitle)
+                .font(.system(size: 17, weight: .semibold)).lineLimit(2)
+                .padding(.top, 6)
+            if !m.dlName.isEmpty {
+                if m.dlTotal > 0 {
+                    ProgressView(value: min(m.dlDone, m.dlTotal), total: m.dlTotal).progressViewStyle(.linear).tint(.white)
+                } else {
+                    ProgressView().progressViewStyle(.linear).tint(.white)
+                }
+                Text(downloadLine).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            } else if let note = m.setupNote {
+                Text(note).font(.system(size: 12)).foregroundStyle(.white.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let e = m.errorText, !m.busy {
+                Text(e).font(.system(size: 12)).foregroundStyle(Color(hex: "#ff8a80"))
+                    .lineLimit(5).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Button("다시 시도") { m.errorText = nil; m.setup() }
+                    Button("문제 보고") { m.report() }
+                    Button("기록 폴더") { m.openLogs() }
+                }
+                .controlSize(.large)
+            } else {
+                Text("인터넷 속도에 따라 5~10분쯤 걸려요. 끝날 때까지 런처를 끄지 마세요.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
     }
 
     /// 처음 준비 / 런타임 받기 진행: 단계, 지금 하는 일, 받는 파일의 막대·크기·속도·남은 시간

@@ -59,6 +59,63 @@ need_wine()   { [ -x "$WINE_DIR/bin/wine" ] || die "Wine이 없어요. 먼저 ./
 need_prefix() { need_wine; [ -d "$DRIVE_C" ] || die "Wine 환경이 없어요. 먼저 ./azurctl.sh init-prefix"; }
 running_in_prefix() { w tasklist 2>/dev/null | grep -qiE "^($1)\.exe"; }
 
+fetch_parallel() { # url dest 이름 전체바이트  조각을 동시에 받아 이어 붙여요. 하나라도 실패하면 1
+  local url="$1" dest="$2" name="$3" total="$4" n=4 i a b chunk pids=() size f ok=1
+  chunk=$(( (total + n - 1) / n ))
+  for i in $(seq 0 $((n - 1))); do
+    a=$(( i * chunk )); b=$(( a + chunk - 1 )); [ "$b" -ge "$total" ] && b=$(( total - 1 ))
+    rm -f "$dest.part$i"
+    curl -fsSL --retry 3 -A "$UA" -r "$a-$b" -o "$dest.part$i" "$url" & pids+=($!)
+  done
+  while :; do
+    size=0; for i in $(seq 0 $((n - 1))); do f="$(stat -f %z "$dest.part$i" 2>/dev/null || echo 0)"; size=$(( size + f )); done
+    echo "@progress $size $total $name"
+    local alive=0; for i in "${pids[@]}"; do kill -0 "$i" 2>/dev/null && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 0.5
+  done
+  for i in "${pids[@]}"; do wait "$i" || ok=0; done
+  if [ "$ok" = 1 ]; then
+    : > "$dest"; for i in $(seq 0 $((n - 1))); do cat "$dest.part$i" >> "$dest" || ok=0; done
+    [ "$(stat -f %z "$dest" 2>/dev/null || echo 0)" = "$total" ] || ok=0
+  fi
+  for i in $(seq 0 $((n - 1))); do rm -f "$dest.part$i"; done
+  [ "$ok" = 1 ] && { echo "@progress $total $total $name"; return 0; }
+  rm -f "$dest"; return 1
+}
+
+# 다음 단계 파일 미리 받기: 처음 준비에서 런타임을 풀고 Wine을 준비하는 동안(네트워크가 노는 시간)
+# Wine Mono, 넥슨 플러그, NGM을 뒤에서 받아 둬요. 각 단계는 다 받아 둔 파일이 있으면 그걸 써요.
+PREFETCH_DIR="$APP_HOME/cache/prefetch"
+prefetch_start() {
+  mkdir -p "$PREFETCH_DIR"
+  (
+    pf() { [ -f "$PREFETCH_DIR/$1.ok" ] && return 0
+           curl -fsSL --retry 3 -A "$UA" -o "$PREFETCH_DIR/$1.part" "$2" &&
+             mv "$PREFETCH_DIR/$1.part" "$PREFETCH_DIR/$1" && touch "$PREFETCH_DIR/$1.ok"; }
+    { mono_current || pf mono.tar.xz "$MONO_URL"; } &
+    pf plug.zip "$PLUG_URL" &
+    { for f in NGM.exe NGM64.exe SIG.exe; do pf "$f" "$NGM_URL/$f"; done; } &
+    wait
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$PREFETCH_DIR/.pid"
+}
+prefetched() { # <이름> [보여줄 이름]  미리 받은 파일 경로를 출력해요. 아직 받는 중이면 끝날 때까지 진행을 보여 주며 기다려요.
+  local f="$PREFETCH_DIR/$1" pid total=0 size
+  [ -f "$f.ok" ] && { echo "$f"; return 0; }
+  pid="$(cat "$PREFETCH_DIR/.pid" 2>/dev/null)"
+  if [ -f "$f.part" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "받는 중: ${2:-$1}" >&2
+    while [ ! -f "$f.ok" ] && kill -0 "$pid" 2>/dev/null; do
+      size="$(stat -f %z "$f.part" 2>/dev/null || stat -f %z "$f" 2>/dev/null || echo 0)"
+      echo "@progress $size 0 ${2:-$1}" >&2
+      sleep 0.5
+    done
+    [ -f "$f.ok" ] && { echo "$f"; return 0; }
+  fi
+  return 1
+}
+
 fetch() { # url dest [이름]  터미널이면 curl 진행 막대, 앱에서 돌 때는 0.5초마다 진행 한 줄:
   #   "@progress <받은 바이트> <전체 바이트(모르면 0)> <이름>"  런처가 막대, 속도, 남은 시간으로 보여 줘요.
   local url="$1" dest="$2" name="${3:-파일}" total pid size rc
@@ -66,9 +123,15 @@ fetch() { # url dest [이름]  터미널이면 curl 진행 막대, 앱에서 돌
   if [ -t 2 ]; then
     curl -fL -# --retry 3 -A "$UA" -o "$dest" "$url"; return
   fi
-  # 전체 크기: 리디렉션 끝의 Content-Length (서버가 안 알려 주면 0)
-  total="$(curl -fsSLI --max-time 15 -A "$UA" "$url" 2>/dev/null |
-           awk 'tolower($1) == "content-length:" { v = $2 } END { gsub(/\r/, "", v); print v + 0 }')" || total=0
+  # 전체 크기와 나눠 받기 지원: 리디렉션 끝의 Content-Length, Accept-Ranges (서버가 안 알려 주면 0, 없음)
+  local head ranges=no
+  head="$(curl -fsSLI --max-time 15 -A "$UA" "$url" 2>/dev/null)" || head=""
+  total="$(printf '%s\n' "$head" | awk 'tolower($1) == "content-length:" { v = $2 } END { gsub(/\r/, "", v); print v + 0 }')"
+  printf '%s\n' "$head" | tr -d '\r' | grep -qi '^accept-ranges: *bytes' && ranges=yes
+  # 큰 파일은 4조각으로 나눠 동시에 받아요. 한 연결로 23MB/s 나오던 GitHub에서 42MB/s까지 나왔어요.
+  if [ "$ranges" = yes ] && [ "${total:-0}" -gt 50000000 ] && fetch_parallel "$url" "$dest" "$name" "$total"; then
+    return 0
+  fi
   curl -fsSL --retry 3 -A "$UA" -o "$dest" "$url" & pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     size="$(stat -f %z "$dest" 2>/dev/null || echo 0)"
@@ -85,8 +148,12 @@ sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설치
   mkdir -p "$APP_HOME"
   local tmp; tmp="$(mktemp -d)"
+  local cached="$APP_HOME/cache/$RUNTIME_NAME.tar.xz"
   if [ "${1:-}" = "--from" ]; then
     cp "$2" "$tmp/runtime.tar.xz"
+  elif [ -f "$cached" ] && [ "$(sha_of "$cached")" = "$RUNTIME_SHA256" ]; then
+    echo "@note 받아 둔 런타임 파일을 써요 (다시 받지 않아요)."
+    cp -c "$cached" "$tmp/runtime.tar.xz" 2>/dev/null || cp "$cached" "$tmp/runtime.tar.xz"
   else
     fetch "$RUNTIME_URL" "$tmp/runtime.tar.xz" "Wine + DXMT 런타임"
     [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || { rm -rf "$tmp"; die "런타임 파일 체크섬이 맞지 않아요."; }
@@ -265,7 +332,10 @@ cmd_install_plug() { # [--zip <65538.z00>]
   need_prefix
   running_in_prefix 'NexonPlug|NGM64|NGM' && die "넥슨 플러그나 NGM이 실행 중이에요. ./azurctl.sh stop 후 다시 해 주세요."
   local tmp; tmp="$(mktemp -d)"
-  if [ "${1:-}" = "--zip" ]; then cp "$2" "$tmp/plug.zip"; else fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그"; fi
+  local pre
+  if [ "${1:-}" = "--zip" ]; then cp "$2" "$tmp/plug.zip"
+  elif pre="$(prefetched plug.zip "넥슨 플러그")"; then cp -c "$pre" "$tmp/plug.zip" 2>/dev/null || cp "$pre" "$tmp/plug.zip"
+  else fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그"; fi
   mkdir -p "$DRIVE_C/Nexon/NexonPlug"
   python3 -I "$SCRIPT_DIR/extract_zip.py" "$tmp/plug.zip" "$DRIVE_C/Nexon/NexonPlug"
   rm -rf "$tmp"
@@ -281,10 +351,12 @@ cmd_install_plug() { # [--zip <65538.z00>]
 
 cmd_install_ngm() { # [--src <folder with NGM.exe NGM64.exe SIG.exe>]
   need_prefix
-  local dir="$DRIVE_C/ProgramData/Nexon/NGM" f
+  local dir="$DRIVE_C/ProgramData/Nexon/NGM" f pre
   mkdir -p "$dir"
   for f in NGM.exe NGM64.exe SIG.exe; do
-    if [ "${1:-}" = "--src" ]; then cp "$2/$f" "$dir/$f"; else fetch "$NGM_URL/$f" "$dir/$f" "NGM ($f)"; fi
+    if [ "${1:-}" = "--src" ]; then cp "$2/$f" "$dir/$f"
+    elif pre="$(prefetched "$f" "NGM ($f)")"; then cp "$pre" "$dir/$f"
+    else fetch "$NGM_URL/$f" "$dir/$f" "NGM ($f)"; fi
   done
   for f in NGM.exe NGM64.exe; do
     reg_add 'HKLM\Software\Microsoft\Internet Explorer\MAIN\FeatureControl\FEATURE_BROWSER_EMULATION' /v "$f" /t REG_DWORD /d 11001
@@ -316,8 +388,9 @@ mono_current() { [ -d "$(mono_dir)/lib" ] && [ -f "$DRIVE_C/windows/.azur-mono" 
 cmd_install_mono() {
   need_prefix
   if [ ! -d "$(mono_dir)/lib" ]; then
-    local tmp; tmp="$(mktemp -d)"
-    fetch "$MONO_URL" "$tmp/mono.tar.xz" "Wine Mono"
+    local tmp pre; tmp="$(mktemp -d)"
+    if pre="$(prefetched mono.tar.xz "Wine Mono")"; then cp "$pre" "$tmp/mono.tar.xz"
+    else fetch "$MONO_URL" "$tmp/mono.tar.xz" "Wine Mono"; fi
     [ "$(sha_of "$tmp/mono.tar.xz")" = "$MONO_SHA256" ] || { rm -rf "$tmp"; die "Wine Mono 파일 체크섬이 맞지 않아요."; }
     mkdir -p "$WINE_DIR/share/wine/mono"
     tar -xJf "$tmp/mono.tar.xz" -C "$WINE_DIR/share/wine/mono"; rm -rf "$tmp"
@@ -1445,6 +1518,7 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
     esac
   done
   command -v python3 >/dev/null || die "python3가 필요해요. 터미널에서 xcode-select --install"
+  prefetch_start
   if ! runtime_current; then
     say "1/6 Wine + DXMT 런타임 (약 296MB)"
     [ -d "$PREFIX" ] && wserver -k 2>/dev/null || true   # 예전 Wine이 돌고 있으면 먼저 종료
@@ -1463,6 +1537,7 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
     say "CrossOver에 받아 둔 게임 가져오기"; cmd_import_crossover "$import_bottle"
   fi
   wserver -w 2>/dev/null || true
+  rm -rf "$PREFETCH_DIR"
   say "준비 완료. ./azurctl.sh plug 로 넥슨 플러그를 켜세요."
 }
 
