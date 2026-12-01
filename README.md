@@ -8,6 +8,13 @@ CrossOver 없이 무료 Wine과 DXMT로 넥슨 플러그와 아주르 프로밀�
 
 https://youtu.be/msRSRG-WunI
 
+## 베타 테스터 모집
+
+새 버전은 정식 배포 전에 베타 테스터분들께 먼저 드려요
+참여하고 싶으면 디스코드로 DM 주세요
+
+DM 보낼 때 macOS 버전이랑 쓰는 맥 기종(Intel / Apple Silicon)만 같이 적어 주세요
+
 문의 디코 irxxoa
 
 ## 사양
