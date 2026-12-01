@@ -642,7 +642,15 @@ cmd_play() {
   echo "$(date +%s) $limit $hide" > "$PLAY_REQUEST"
   if [ "$warm" = 1 ]; then
     plug_launch /dev/null "-gamecode:$NGM_GAMECODE" -launchgame
-  else
+    # 켜져 있던 넥슨 플러그가 막 꺼지는 중이었으면 요청이 같이 사라져요 (2026-12-01: 80초 동안 아무것도 안 뜸).
+    # 요청을 넘기는 두 번째 NexonPlug.exe는 잠깐 떴다 꺼지니, 8초 뒤에도 Wine과 넥슨 플러그가 있는지 봐요. 없으면 새로 켜요.
+    sleep 8
+    if [ "$(cmd_running)" != yes ] || ! pgrep -f 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null; then
+      warm=0; limit=150; echo "$(date +%s) $limit $hide" > "$PLAY_REQUEST"
+      echo "켜져 있던 넥슨 플러그가 꺼져 있어서 새로 켜요."
+    fi
+  fi
+  if [ "$warm" = 0 ]; then
     plug_prepare
     plug_launch "$LOG_DIR/nexonplug.log" "-gamecode:$NGM_GAMECODE" -launchgame
   fi
@@ -737,7 +745,8 @@ game_watch_loop() {
         for t in 20 40 70; do
           if [ $((now - started)) -ge $t ] && [[ "$focused" != *" $t"* ]]; then
             focused="$focused $t"
-            front="$(lsappinfo info -only pid "$(lsappinfo front 2>/dev/null)" 2>/dev/null | sed -E 's/.*=//')"
+            # lsappinfo는 macOS 버전에 따라 "pid"=123 또는 pid = 123으로 써요
+            front="$(lsappinfo info -only pid "$(lsappinfo front 2>/dev/null)" 2>/dev/null | grep -oE 'pid"? ?= ?[0-9]+' | grep -oE '[0-9]+$' | head -1)"
             [ "$front" = "$g" ] && plugmin_run /focusgame
           fi
         done
