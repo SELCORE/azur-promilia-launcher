@@ -9,13 +9,14 @@
 #     metal_hud(0/1) retina(0/1) left_cmd_ctrl(0/1) minimize_plug(0/1) after_game(restore/quit/none) avx2(0/1)
 #     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_resolution(0/1) width height custom_fps(0/1) fps
 #     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
+#     cpu_limit(0 전체 / 2 이상: 게임에 알릴 CPU 코어 수, 실험) engine(default 기본 / lite 저사양 / test 시험)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
 #           configure, link-game, import-crossover, game-direct, winecfg, shell,
 #           open-url <ngm://... | nexonplug://...> (브라우저 로그인 결과를 넥슨 플러그에 넘겨요. 런처 앱이 불러요)
 #           minimize-plug (넥슨 플러그 창 최소화. 게임이 켜지면 런처가 알아서 해요),
 #           play (넥슨 플러그를 켜고 로그인되면 바로 게임 실행), live (지금 상태 한 줄),
-#           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기)
+#           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기), engine [default|lite|test] (엔진 보기 / 바꾸기)
 #           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
 #           force-quit (진단을 남기고 게임과 Wine을 끄기. 런처의 ⌃⌥⌘G가 불러요)
 #           check-files (런타임, 넥슨 플러그, 게임 파일 검사), recommend [--apply] (이 맥에 맞는 권장 설정),
@@ -36,6 +37,7 @@ RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p9"
 RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p9"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
 RUNTIME_SHA256="84f44a8cf32f74b707e03afa676a3c002d9fe5cf0fac0b49d79c524f9414c58c"
+RUNTIME_BYTES=296027976
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
@@ -148,9 +150,12 @@ sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설치
   mkdir -p "$APP_HOME"
   local tmp; tmp="$(mktemp -d)"
-  local cached="$APP_HOME/cache/$RUNTIME_NAME.tar.xz"
+  local cached="$APP_HOME/cache/$RUNTIME_NAME.tar.xz" official=1
   if [ "${1:-}" = "--from" ]; then
+    [ -f "${2:-}" ] || { rm -rf "$tmp"; die "런타임 파일이 없어요: ${2:-}"; }
     cp "$2" "$tmp/runtime.tar.xz"
+    # 직접 넣은 파일이 공식 런타임과 다르면(시험용 빌드) 받아 둔 공식 파일 자리에 두지 않아요.
+    [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || official=0
   elif [ -f "$cached" ] && [ "$(sha_of "$cached")" = "$RUNTIME_SHA256" ]; then
     echo "@note 받아 둔 런타임 파일을 써요 (다시 받지 않아요)."
     cp -c "$cached" "$tmp/runtime.tar.xz" 2>/dev/null || cp "$cached" "$tmp/runtime.tar.xz"
@@ -163,12 +168,29 @@ cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설
     || { rm -rf "$tmp"; die "런타임 압축 안에 Wine이나 DXMT가 없어요."; }
   xattr -dr com.apple.quarantine "$tmp/x/wine" 2>/dev/null || true
   runtime_manifest "$tmp/x/wine" > "$tmp/x/wine/.azur-manifest"   # 파일 검사용 기준 (verify-runtime)
+  # Wine Mono는 런타임 압축에 없고 따로 받아 wine 폴더 안에 둔 것이라, 런타임을 바꿀 때 잠깐 옮겨 뒀다가
+  # 되돌려요. 안 그러면 런타임이 바뀔 때마다 Wine Mono를 다시 받아요.
+  local mono_keep="$APP_HOME/.mono-keep-$MONO_VER"
+  if [ -d "$(mono_dir)/lib" ]; then rm -rf "$mono_keep"; mv "$(mono_dir)" "$mono_keep"; fi
   rm -rf "$WINE_DIR"; mv "$tmp/x/wine" "$WINE_DIR"
-  # 받은 압축 파일은 남겨 둬서, 파일이 깨졌을 때 다시 받지 않고 고칠 수 있게 해요 (repair-runtime).
-  mkdir -p "$APP_HOME/cache"; rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
-  mv "$tmp/runtime.tar.xz" "$APP_HOME/cache/$RUNTIME_NAME.tar.xz"; rm -rf "$tmp"
+  if [ -d "$mono_keep/lib" ] && [ ! -e "$(mono_dir)" ]; then   # 지난번에 도중에 멈춰 남은 것도 여기서 되돌려요
+    mkdir -p "$WINE_DIR/share/wine/mono"; mv "$mono_keep" "$(mono_dir)"
+  fi
+  rm -rf "$APP_HOME"/.mono-keep-*
+  mkdir -p "$APP_HOME/cache"
+  if [ "$official" = 1 ]; then
+    # 받은 압축 파일은 남겨 둬서, 파일이 깨졌을 때 다시 받지 않고 고칠 수 있게 해요 (repair-runtime).
+    rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
+    mv "$tmp/runtime.tar.xz" "$APP_HOME/cache/$RUNTIME_NAME.tar.xz"
+  else
+    # 시험용 파일: 받아 둔 공식 파일은 그대로 두고, 무엇을 깔았는지만 적어 둬요 (문제 보고에 나와요).
+    echo "$(sha_of "$tmp/runtime.tar.xz" | cut -c1-12) $(basename "$2")" > "$WINE_DIR/.azur-runtime-custom"
+    echo "@note 공식 런타임과 다른 파일을 깔았어요 (시험용). 공식 런타임으로 돌아가려면: ./azurctl.sh repair-runtime"
+  fi
+  rm -rf "$tmp"
   echo "$RUNTIME_NAME" > "$WINE_DIR/.azur-runtime"   # 어떤 런타임인지 기록 (바뀌면 다시 받아요)
   echo "Wine: $(w --version 2>/dev/null) + DXMT"
+  engine_sync || true   # 저사양 엔진을 골라 뒀으면 새 런타임에 다시 깔아요
 }
 
 runtime_manifest() { # <wine 폴더>  파일마다 sha256 (링크는 대상 경로)
@@ -220,19 +242,33 @@ PY
 }
 
 cmd_repair_runtime() { # 받아 둔(없으면 새로 받은) 런타임 압축에서 다르거나 없는 파일만 다시 풀어요
-  [ "$(cmd_running)" = no ] || die "넥슨 플러그나 게임이 켜져 있어요. 종료한 뒤 고쳐 주세요."
-  local tgz="$APP_HOME/cache/$RUNTIME_NAME.tar.xz" tmp n
-  if [ ! -f "$tgz" ] || [ "$(sha_of "$tgz")" != "$RUNTIME_SHA256" ]; then
-    mkdir -p "$APP_HOME/cache"; rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
-    echo "런타임을 받아요 (약 296MB)…"
-    fetch "$RUNTIME_URL" "$tgz.part" "Wine + DXMT 런타임"
-    [ "$(sha_of "$tgz.part")" = "$RUNTIME_SHA256" ] || { rm -f "$tgz.part"; die "런타임 파일 체크섬이 맞지 않아요."; }
-    mv "$tgz.part" "$tgz"
+  runtime_repair
+  engine_sync || true   # 저사양 엔진을 골라 뒀으면 고친 런타임에 다시 깔아요
+}
+RUNTIME_TGZ="$APP_HOME/cache/$RUNTIME_NAME.tar.xz"   # 받아 둔 공식 런타임 압축 (고치기와 기본 엔진 깔기에 써요)
+runtime_tarball() { # 공식 런타임 압축을 준비해요: 받아 둔 것이 맞으면 그대로, 아니면 새로 받아요 (약 296MB). 못 하면 1
+  local part="$RUNTIME_TGZ.part"
+  if [ -f "$RUNTIME_TGZ" ] && [ "$(sha_of "$RUNTIME_TGZ")" = "$RUNTIME_SHA256" ]; then return 0; fi
+  mkdir -p "$APP_HOME/cache" || return 1
+  rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
+  echo "런타임을 받아요 (약 296MB)…"
+  fetch "$RUNTIME_URL" "$part" "Wine + DXMT 런타임" || { rm -f "$part"; return 1; }
+  if [ "$(sha_of "$part")" != "$RUNTIME_SHA256" ]; then
+    rm -f "$part"; warn "런타임 파일 체크섬이 맞지 않아요."; return 1
   fi
+  mv "$part" "$RUNTIME_TGZ"
+}
+runtime_repair() { # 공식 런타임(기본 엔진)으로 되돌려요
+  [ "$(cmd_running)" = no ] || die "넥슨 플러그나 게임이 켜져 있어요. 종료한 뒤 고쳐 주세요."
+  local tgz="$RUNTIME_TGZ" tmp n
+  runtime_tarball || die "런타임을 받지 못했어요. 인터넷 연결을 확인해 주세요."
   tmp="$(mktemp -d)"; mkdir -p "$tmp/x"; tar -xJf "$tgz" -C "$tmp/x"
   xattr -dr com.apple.quarantine "$tmp/x/wine" 2>/dev/null || true
   runtime_manifest "$tmp/x/wine" > "$tmp/x/wine/.azur-manifest"
   mkdir -p "$WINE_DIR"
+  # 저사양 엔진만 가진 파일은 먼저 지워요 (공식 런타임에 없는 파일이라 아래에서 되돌려지지 않아서요).
+  engine_files clean "$ENGINE_MARK" "$ENGINE_ENV_REL" >/dev/null 2>&1 || true
+  rm -f "$ENGINE_MARK"
   n="$(python3 -I - "$tmp/x/wine" "$WINE_DIR" <<'PY'
 import filecmp, os, shutil, sys
 src, dst = sys.argv[1], sys.argv[2]; fixed = 0
@@ -252,11 +288,325 @@ print(fixed)
 PY
 )"
   echo "$RUNTIME_NAME" > "$WINE_DIR/.azur-runtime"
+  rm -f "$WINE_DIR/.azur-runtime-custom"
   rm -rf "$tmp"
   echo "런타임 파일 ${n}개를 고쳤어요."
 }
 
 runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-runtime" 2>/dev/null)" = "$RUNTIME_NAME" ]; }
+
+# ---- 엔진 (기본 / 저사양 / 시험) ----
+# 엔진을 바꾸면 전에 쓰던 엔진의 파일을 지우고 새 엔진의 파일을 깔아요. 두 엔진을 함께 두지 않아요.
+# 엔진들은 같은 소스에서 빌드해서 파일 몇 개만 달라요 (runtime/build-runtime.sh의 VARIANT). 그래서
+#   저사양이나 시험 엔진으로 갈 때는 다른 파일만 든 꾸러미(약 9MB)를 받아서 깔고,
+#   기본으로 돌아올 때는 받아 둔 공식 런타임 압축에서 그 파일만 다시 꺼내 깔고 꾸러미는 지워요.
+#   저사양과 시험 사이를 오갈 때는 기본을 거쳐요.
+# 바꾼 결과는 그 엔진의 런타임 전체를 새로 푼 것과 파일 하나하나가 같아요.
+# 저사양과 시험 엔진은 실행 파일은 같고, 꾸러미에 든 share/wine/azur-engine.env 가 켜는 기능이 달라요.
+# 런처가 같은 이름의 환경 변수를 넘기면 그 값이 이겨요.
+#   저사양 (lite): 컨트롤러 입력을 초당 100번까지만 전달 (DualSense는 250번 보내요. 입력이 최대 0.01초 늦어질 수 있어요)
+#                  + 아래 시험 엔진의 두 가지. M5 Pro 실제 게임에서 재니(DualSense 연결, 같은 자리 3분씩, 2026-12-03)
+#                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고, 코어가 적은 맥에서
+#                  FPS로 이어지는지는 아직 못 쟀어요. 그런 맥에 권하기만 하고(engine_recommended) 알아서 바꾸지는 않아요.
+#   시험 (test):   개발 중인 변경을 먼저 켜 보는 엔진. 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기,
+#                  화면 색 정보를 2초 동안 기억하기. 컨트롤러 제한은 없어요. FPS가 오른다는 측정은 없어요.
+# 꾸러미는 정해진 기본 런타임(ENGINE_BASE)에 맞춰 만든 것이라, RUNTIME_NAME을 올리면 꾸러미도 새로 만들어야 해요.
+# 맞는 꾸러미가 없으면(체크섬을 비우면) 그 엔진은 고를 수 없고, 골라 둔 설정이 있어도 기본 엔진으로 돌아요.
+ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p9"
+ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p11-engines"
+ENGINE_NAMES="lite test"
+ENGINE_LITE_REV="p11-lite"
+ENGINE_LITE_SHA256="f33b52074fff695ed074bc8fb0d01a4ed2be41fd02af9b1d2f820f68de1ce603"
+ENGINE_LITE_BYTES=9297580
+ENGINE_TEST_REV="p11-test"
+ENGINE_TEST_SHA256="ee9089bdb1ab6c6660f12e8cb3e9f3da10747b9dfb83b8faee549d639c790277"
+ENGINE_TEST_BYTES=9297816
+ENGINE_ENV_REL="share/wine/azur-engine.env"     # 엔진의 기본값 파일 (기본 엔진에는 없어요)
+# 깔린 엔진: 이 파일이 없으면 기본. 있으면 첫 줄이 "<엔진> <꾸러미 버전>", 다음 줄부터 그 엔진이 깐 파일 목록
+# ("R <경로>" 기본 엔진의 파일을 지우고 깐 것, "A <경로>" 기본 엔진에는 없던 것).
+ENGINE_MARK="$WINE_DIR/.azur-engine"
+
+# engine_spec <엔진>  그 엔진의 꾸러미 정보를 E_REV E_SHA256 E_BYTES E_TITLE E_FILE E_URL 에 넣어요.
+# 모르는 엔진이거나 지금 런타임에 맞는 꾸러미가 없으면 1
+engine_spec() {
+  E_REV="" E_SHA256="" E_BYTES=0 E_TITLE="" E_FILE="" E_URL=""
+  case "$1" in
+    lite) E_REV="$ENGINE_LITE_REV"; E_SHA256="$ENGINE_LITE_SHA256"; E_BYTES="$ENGINE_LITE_BYTES"; E_TITLE="저사양" ;;
+    test) E_REV="$ENGINE_TEST_REV"; E_SHA256="$ENGINE_TEST_SHA256"; E_BYTES="$ENGINE_TEST_BYTES"; E_TITLE="시험" ;;
+    *) return 1 ;;
+  esac
+  [ -n "$E_SHA256" ] && [ "$ENGINE_BASE" = "$RUNTIME_NAME" ] || return 1
+  E_FILE="$APP_HOME/cache/azur-engine-overlay-$E_REV.tar.xz"
+  E_URL="$ENGINE_URL_BASE/azur-engine-overlay-$E_REV.tar.xz"
+}
+engine_available() { # 지금 런타임에 깔 수 있는 엔진 이름 (기본 말고)
+  local e out=""
+  for e in $ENGINE_NAMES; do if engine_spec "$e"; then out="$out $e"; fi; done
+  echo "${out# }"
+}
+engine_installed() { # default | lite | test | stale (예전 꾸러미가 깔려 있어요)
+  local first name rev
+  first="$(head -1 "$ENGINE_MARK" 2>/dev/null || true)"
+  name="${first%% *}"; rev="${first#* }"
+  if [ -z "$name" ]; then echo default
+  elif engine_spec "$name" && [ "$rev" = "$E_REV" ]; then echo "$name"
+  else echo stale; fi
+}
+engine_wanted() { # 설정에서 고른 엔진. 그 엔진을 깔 수 없는 런타임이면 기본
+  local e; e="$(setting engine)"
+  if [ "$e" != default ] && engine_spec "$e" && runtime_current && [ ! -f "$WINE_DIR/.azur-runtime-custom" ]; then
+    echo "$e"
+  else echo default; fi
+}
+engine_label() { # 사람이 읽는 이름
+  local e; e="$(engine_installed)"
+  case "$e" in
+    default) echo "기본" ;;
+    stale) echo "예전 꾸러미 ($(head -1 "$ENGINE_MARK" 2>/dev/null))" ;;
+    *) engine_spec "$e"; echo "$E_TITLE ($E_REV)" ;;
+  esac
+}
+engine_recommended() { # 이 맥에 권하는 엔진: 고성능 코어가 4개 이하이거나 메모리가 8GB 이하면 저사양 (권하기만 해요)
+  local pcores mem
+  pcores="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 0)"
+  mem="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+  [[ "$pcores" =~ ^[0-9]+$ ]] || pcores=0
+  [[ "$mem" =~ ^[0-9]+$ ]] || mem=0
+  if engine_spec lite && { { [ "$pcores" -ge 1 ] && [ "$pcores" -le 4 ]; } || { [ "$mem" -ge 1 ] && [ "$mem" -le 8589934592 ]; }; }; then
+    echo lite
+  else echo default; fi
+}
+
+# 한 엔진의 파일을 지우고 다른 엔진의 파일을 깔아요. 검사 기준(.azur-manifest)의 그 줄도 함께 고쳐서,
+# 바꾼 뒤에도 런타임 검사가 통과하고 다른 파일이 깨지면 여전히 잡아내요. 파일을 지우는 일은 여기서만 하고,
+# wine 폴더 안의 일반 파일만 지워요 (폴더, 링크, 폴더 밖을 가리키는 경로는 건드리지 않아요).
+#   install <새 엔진의 파일을 푼 wine 폴더>          그 안의 파일을 모두 깔아요. 출력: 깐 파일마다 "R <경로>" 또는 "A <경로>"
+#   remove  <기본 엔진의 파일을 푼 wine 폴더> <표식>  표식의 R 파일은 지우고 기본 엔진 것을 깔고, A 파일은 지워요. 출력: 파일 수
+#           기본 엔진의 파일이 하나라도 없으면 아무것도 안 바꾸고 3으로 끝나요.
+#   members <표식>                                    표식의 R 파일 경로 (공식 런타임 압축에서 꺼낼 이름: wine/<경로>)
+#   clean   <표식> [경로...]                          표식의 A 파일과 넘겨받은 경로를 지워요 (검사 기준은 그대로)
+#   packages <cache 폴더> [남길 파일 이름]            받아 둔 엔진 꾸러미(azur-engine-overlay-*) 가운데 남길 것 말고는 지워요
+engine_files() {
+  python3 -I - "$WINE_DIR" "$@" <<'PY'
+import hashlib, os, shutil, sys
+wine, mode = sys.argv[1], sys.argv[2]
+man = os.path.join(wine, ".azur-manifest")
+
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
+
+def put(new, dst):  # 옆에 새 파일을 써 놓고 이름을 바꿔요: 전의 파일은 이때 지워지고, 도중에 멈춰도 반쪽 파일이 남지 않아요
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(new, dst + ".azur-new")
+    os.replace(dst + ".azur-new", dst)
+
+def drop(rel):      # wine 폴더 안의 일반 파일 하나만 지워요
+    p = os.path.join(wine, rel)
+    if inside(rel) and os.path.isfile(p) and not os.path.islink(p): os.remove(p)
+
+def rows_of(path):  # [sha 또는 "link", 나머지]
+    with open(path, encoding="utf-8") as fh:
+        return [line.rstrip("\n").split("\t", 1) for line in fh if "\t" in line]
+
+def write_rows(rows):
+    with open(man + ".azur-new", "w", encoding="utf-8") as fh:
+        fh.write("".join("\t".join(r) + "\n" for r in rows))
+    os.replace(man + ".azur-new", man)
+
+def inside(rel):
+    return bool(rel) and not os.path.isabs(rel) and ".." not in rel.split("/")
+
+def marked(path):   # 표식의 목록: (지우고 깐 것, 새로 생긴 것)
+    replaced, added = [], []
+    try:
+        with open(path, encoding="utf-8") as fh: lines = fh.read().split("\n")[1:]
+    except OSError:
+        lines = []
+    for line in lines:
+        kind, _, rel = line.partition(" ")
+        if not inside(rel): continue
+        if kind == "R": replaced.append(rel)
+        elif kind == "A": added.append(rel)
+    return replaced, added
+
+if mode == "install":
+    src = sys.argv[3]
+    files = []
+    for d, dirs, names in os.walk(src):
+        dirs.sort()
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            if os.path.islink(p) or not os.path.isfile(p): sys.exit("꾸러미에 일반 파일이 아닌 것이 있어요: " + n)
+            files.append(os.path.relpath(p, src))
+    if not files: sys.exit("꾸러미가 비어 있어요.")
+    for rel in files:
+        if os.path.islink(os.path.join(wine, rel)): sys.exit("런타임의 링크는 바꾸지 않아요: " + rel)
+    rows = rows_of(man)
+    known = {r[1]: r for r in rows if r[0] != "link"}
+    out = []
+    for rel in files:
+        had = os.path.isfile(os.path.join(wine, rel))
+        put(os.path.join(src, rel), os.path.join(wine, rel))
+        h = sha(os.path.join(wine, rel))
+        if rel in known: known[rel][0] = h
+        else: rows.append([h, rel])
+        out.append(("R " if had else "A ") + rel)
+    write_rows(rows)
+    print("\n".join(out))
+elif mode == "remove":
+    src = sys.argv[3]
+    replaced, added = marked(sys.argv[4])
+    if not replaced and not added: sys.exit(3)
+    for rel in replaced:
+        p = os.path.join(src, rel)
+        if os.path.islink(p) or not os.path.isfile(p): sys.exit(3)     # 깔 기본 엔진 파일이 없어요
+    rows = rows_of(man)
+    known = {r[1]: r for r in rows if r[0] != "link"}
+    for rel in replaced:
+        put(os.path.join(src, rel), os.path.join(wine, rel))
+        h = sha(os.path.join(wine, rel))
+        if rel in known: known[rel][0] = h
+        else: rows.append([h, rel])
+    for rel in added: drop(rel)
+    gone = set(added)
+    write_rows([r for r in rows if r[0] == "link" or r[1] not in gone])
+    print(len(replaced) + len(added))
+elif mode == "members":
+    for rel in marked(sys.argv[3])[0]: print("wine/" + rel)
+elif mode == "clean":
+    for rel in marked(sys.argv[3])[1] + sys.argv[4:]: drop(rel)
+elif mode == "packages":
+    cache, keep = sys.argv[3], sys.argv[4:]
+    if os.path.isdir(cache):
+        for n in os.listdir(cache):
+            p = os.path.join(cache, n)
+            if n.startswith("azur-engine-overlay-") and n not in keep and os.path.isfile(p) and not os.path.islink(p):
+                os.remove(p)
+else:
+    sys.exit("install, remove, members, clean, packages 중 하나")
+PY
+}
+
+engine_fetch() { # <엔진>  그 엔진의 꾸러미를 받아 둬요 (받아 둔 것이 맞으면 그대로 써요). 다른 엔진의 꾸러미는 지워요
+  engine_spec "$1" || return 1
+  local part="$E_FILE.part"
+  engine_files packages "$APP_HOME/cache" "$(basename "$E_FILE")" || true
+  if [ -f "$E_FILE" ] && [ "$(sha_of "$E_FILE")" = "$E_SHA256" ]; then return 0; fi
+  mkdir -p "$APP_HOME/cache" || return 1
+  fetch "$E_URL" "$part" "$E_TITLE 엔진" || { rm -f "$part"; return 1; }
+  if [ "$(sha_of "$part")" != "$E_SHA256" ]; then
+    rm -f "$part"; warn "$E_TITLE 엔진 파일 체크섬이 맞지 않아요."; return 1
+  fi
+  mv "$part" "$E_FILE"
+}
+
+# 깔려 있는 저사양(또는 시험) 엔진의 파일을 지우고 기본 엔진의 파일을 깔아요. 기본 엔진의 파일은 받아 둔 공식 런타임
+# 압축에서 꺼내요 (받아 둔 것이 없으면 약 296MB를 받아요). 표식의 목록을 쓸 수 없으면 공식 런타임 전체와 맞춰요.
+engine_to_default() {
+  local tmp n="" ok=0 m members=() was
+  was="$(engine_label)"
+  say "$was 엔진을 지우고 기본 엔진을 까는 중"
+  while read -r m; do [ -n "$m" ] && members+=("$m"); done < <(engine_files members "$ENGINE_MARK" 2>/dev/null || true)
+  if [ "${#members[@]}" -gt 0 ] && runtime_tarball; then
+    tmp="$(mktemp -d)" || return 1
+    if tar -xJf "$RUNTIME_TGZ" -C "$tmp" "${members[@]}" 2>/dev/null \
+       && n="$(engine_files remove "$tmp/wine" "$ENGINE_MARK")"; then ok=1; fi
+    rm -rf "$tmp"
+  fi
+  if [ "$ok" = 1 ]; then
+    rm -f "$ENGINE_MARK"
+    echo "$was 엔진을 지우고 기본 엔진을 깔았어요 (파일 ${n}개)."
+  else
+    runtime_repair || return 1
+    echo "$was 엔진을 지우고 기본 엔진을 깔았어요."
+  fi
+}
+
+engine_apply() { # <엔진>  기본 엔진의 파일을 지우고 그 엔진의 파일을 깔아요 (기본 엔진이 깔려 있을 때만 불러요)
+  [ -f "$WINE_DIR/.azur-manifest" ] || { warn "런타임에 검사 기준이 없어요. 엔진 탭의 런타임 검사를 먼저 눌러 주세요."; return 1; }
+  engine_fetch "$1" || { warn "엔진을 받지 못했어요. 인터넷 연결을 확인해 주세요."; return 1; }
+  say "$E_TITLE 엔진을 까는 중"
+  local tmp list="" ok=0
+  tmp="$(mktemp -d)" || return 1
+  if tar -xJf "$E_FILE" -C "$tmp" 2>/dev/null && [ -d "$tmp/wine" ]; then
+    xattr -dr com.apple.quarantine "$tmp/wine" 2>/dev/null || true
+    if list="$(engine_files install "$tmp/wine")"; then ok=1; fi
+  fi
+  rm -rf "$tmp"
+  if [ "$ok" != 1 ]; then
+    warn "$E_TITLE 엔진을 깔지 못했어요. 기본 엔진으로 되돌려요."
+    runtime_repair >/dev/null || true
+    return 1
+  fi
+  printf '%s %s\n%s\n' "$1" "$E_REV" "$list" > "$ENGINE_MARK"
+  echo "기본 엔진의 파일을 지우고 $E_TITLE 엔진($E_REV)을 깔았어요 (파일 $(printf '%s\n' "$list" | grep -c .)개)."
+}
+
+# 고른 엔진(설정의 engine)과 깔린 엔진이 다르면 맞춰요. Wine이 꺼져 있을 때만 바꿔요. 0=맞아요, 1=못 맞췄어요
+engine_sync() {
+  [ -x "$WINE_DIR/bin/wine" ] || return 0
+  local want have keep=""
+  want="$(engine_wanted)"; have="$(engine_installed)"
+  if [ "$want" != "$have" ]; then
+    if [ "$(cmd_running)" != no ]; then
+      echo "게임이나 넥슨 플러그가 켜져 있어요. 엔진은 모두 끈 뒤 다음에 켤 때 바뀌어요."; return 1
+    fi
+    if [ "$have" != default ]; then engine_to_default || return 1; fi
+    if [ "$want" != default ]; then engine_apply "$want" || return 1; fi
+  fi
+  # 쓰지 않는 엔진의 꾸러미는 남겨 두지 않아요 (쓰는 엔진의 것은 고치기에 쓰려고 남겨요).
+  if [ "$want" != default ] && engine_spec "$want"; then keep="$(basename "$E_FILE")"; fi
+  engine_files packages "$APP_HOME/cache" ${keep:+"$keep"} || true
+  return 0
+}
+
+# 앱이 쓰는 한 줄. 인자가 없을 때: want= installed= available=<0|1> engines=<쉼표로 이은 이름> recommend=<default|lite> <이름>_rev=…
+cmd_engine() { # [default|lite|test]  엔진 보기 / 바꾸기
+  local to="${1:-}" e avail revs=""
+  if [ -z "$to" ]; then
+    avail="$(engine_available)"
+    for e in $avail; do engine_spec "$e"; revs="$revs ${e}_rev=$E_REV"; done
+    echo "want=$(setting engine) installed=$(engine_installed) available=$([ -n "$avail" ] && echo 1 || echo 0) engines=${avail// /,} recommend=$(engine_recommended)$revs"
+    return 0
+  fi
+  need_wine
+  if [ "$to" != default ]; then
+    [ ! -f "$WINE_DIR/.azur-runtime-custom" ] || die "직접 넣은 시험용 런타임에는 다른 엔진을 깔 수 없어요. 먼저 ./azurctl.sh repair-runtime"
+    runtime_current || die "런타임이 옛것이에요. 런처에서 준비를 먼저 마쳐 주세요."
+  fi
+  local before; before="$(setting engine)"
+  cmd_set engine "$to" >/dev/null
+  if [ "$(engine_wanted)" != "$(engine_installed)" ] && [ "$(cmd_running)" != no ]; then
+    echo "골라 뒀어요. 게임과 넥슨 플러그를 모두 끈 뒤 다음에 켤 때 바뀌어요."
+    return 0
+  fi
+  if ! engine_sync; then
+    cmd_set engine "$before" >/dev/null
+    engine_sync >/dev/null 2>&1 || true
+    die "엔진을 바꾸지 못했어요. 원래 엔진 그대로예요."
+  fi
+  echo "지금 엔진: $(engine_label)"
+}
+
+# 앱의 엔진 받기 화면이 쓰는 한 줄: 그 엔진으로 바꾸려면 받아야 할 바이트 (받을 것이 없으면 0)
+#   download=<합계> package=<엔진 꾸러미> runtime=<공식 런타임 압축>
+cmd_engine_plan() { # <default|lite|test>
+  local to="${1:?엔진 이름}" pkg=0 rt=0 have
+  have="$(engine_installed)"
+  if [ "$to" != default ]; then
+    engine_spec "$to" || die "이 버전에는 지금 런타임에 맞는 그 엔진이 없어요: $to"
+    if [ "$have" != "$to" ] && ! { [ -f "$E_FILE" ] && [ "$(sha_of "$E_FILE")" = "$E_SHA256" ]; }; then pkg="$E_BYTES"; fi
+  fi
+  # 저사양이나 시험 엔진에서 떠날 때는 기본 엔진의 파일을 공식 런타임 압축에서 꺼내요. 받아 둔 것이 없으면 그것도 받아요.
+  if [ "$have" != default ] && [ "$have" != "$to" ] \
+     && ! { [ -f "$RUNTIME_TGZ" ] && [ "$(sha_of "$RUNTIME_TGZ")" = "$RUNTIME_SHA256" ]; }; then
+    rt="$RUNTIME_BYTES"
+  fi
+  echo "download=$((pkg + rt)) package=$pkg runtime=$rt"
+}
 
 cmd_init_prefix() {
   need_wine
@@ -500,9 +850,9 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse quit_key"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine"
 setting_default() {
-  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse) echo 1 ;; after_game) echo restore ;; *) echo 0 ;; esac
+  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse) echo 1 ;; after_game) echo restore ;; engine) echo default ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -518,6 +868,9 @@ cmd_set() { # key value
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     width|height) [[ "$v" =~ ^[0-9]{3,5}$ ]] && [ "$v" -ge 640 ] || die "$k 는 640 이상의 숫자예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
+    cpu_limit) [[ "$v" =~ ^[0-9]{1,2}$ ]] && { [ "$v" = 0 ] || [ "$v" -ge 2 ]; } || die "cpu_limit 은 0(전체) 또는 2 이상의 숫자예요." ;;
+    engine) [[ "$v" =~ ^(default|lite|test)$ ]] || die "engine 은 default(기본), lite(저사양), test(시험) 중 하나예요."
+            [ "$v" = default ] || engine_spec "$v" || die "이 버전에는 지금 런타임에 맞는 그 엔진이 없어요: $v" ;;
     *) die "알 수 없는 설정: $k" ;;
   esac
   mkdir -p "$APP_HOME"; touch "$SETTINGS"
@@ -929,6 +1282,10 @@ cmd_recommend() {
     fi
   fi
   echo "tier=$tier"
+  # 저사양 엔진은 권하기만 해요: 바꾸려면 파일을 받아야 해서, 설정 → 엔진에서 직접 고르게 해요.
+  if [ "$(engine_recommended)" = lite ] && [ "$(setting engine)" != lite ]; then
+    tip="${tip:+$tip }설정 → 엔진에서 저사양 엔진을 골라 보세요. 컨트롤러를 쓸 때 Wine이 쓰는 CPU가 줄어요."
+  fi
   [ -n "$tip" ] && echo "tip=$tip"
   local r k v
   for r in "${recs[@]}"; do
@@ -979,6 +1336,10 @@ plug_prepare() { # 넥슨 플러그를 켜기 전에 글꼴, Mono, 설정을 맞
     local stale; stale="$(our_wine_pids)"
     # shellcheck disable=SC2086
     [ -n "$stale" ] && kill -9 $stale 2>/dev/null
+  fi
+  # 고른 엔진(기본 / 저사양)과 깔린 엔진이 다르면 켜기 전에 맞춰요. 못 맞추면 지금 깔린 엔진으로 켜요.
+  if [ "$(engine_wanted)" != "$(engine_installed)" ] && [ "$(cmd_running)" = no ]; then
+    engine_sync >/dev/null 2>&1 || warn "엔진을 바꾸지 못해서 지금 깔린 엔진으로 켜요."
   fi
   apply_settings
 }
@@ -1236,6 +1597,11 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # WINE_AZUR_SEMAPHORE_REUSE를 직접 주면 그 값이 이겨요.
   local semreuse=0
   [ "$(setting sem_reuse)" = 1 ] && semreuse=1
+  # 게임에 알릴 CPU 코어 수 (CrossOver 소스의 WINENCPU: 실제보다 적게만 알릴 수 있어요). Unity와 PhysX는
+  # 코어 수만큼 작업 스레드를 만드는데(M5 Pro에서 15개), 고성능 코어가 적은 맥에서는 스레드가 저효율 코어로
+  # 밀려 메인 스레드가 기다릴 수 있어요. 0이면 건드리지 않아요. WINENCPU를 직접 주면 그 값이 이겨요.
+  local ncpu="${WINENCPU:-}"
+  [ -z "$ncpu" ] && [ "$(setting cpu_limit)" -ge 2 ] && ncpu="$(setting cpu_limit)"
   # HDR (런타임 p8의 DXMT): 게임은 SDR로 그리고, DXMT가 맥의 HDR(EDR) 화면에 맞게 넓혀요.
   # 단계(hdr_peak 2/4/8)마다 밝은 부분의 최대 배수, 색 넓히기, 밝은 화면에서 흰색을 낮추는 한도가 함께 바뀌어요.
   local hdr="" hdr_peak="" hdr_sat="" hdr_pmin=""
@@ -1251,7 +1617,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # shellcheck disable=SC2086
   nohup env WINEPREFIX="$PREFIX" WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC=1 WINEESYNC=1 DXMT_LOG_PATH="$LOG_DIR" \
     DYLD_FALLBACK_LIBRARY_PATH="$WINE_DIR/lib:/usr/lib" MTL_HUD_ENABLED="$hud" DXMT_CONFIG="$dxmt_config" DXMT_LOG_LEVEL="${DXMT_LOG_LEVEL:-error}" \
-    ${no_bundle:+AZUR_NO_APP_BUNDLE=1} ${avx:+ROSETTA_ADVERTISE_AVX=1} \
+    ${no_bundle:+AZUR_NO_APP_BUNDLE=1} ${avx:+ROSETTA_ADVERTISE_AVX=1} ${ncpu:+WINENCPU=$ncpu} \
     WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
@@ -1374,7 +1740,8 @@ cmd_download_status() {
   local game="$DRIVE_C/Nexon/AzurPromilia" pend="$DRIVE_C/Nexon/Download/2887/install"
   local gb pieces state ngm=no stamp="$APP_HOME/.download-progress"
   # 게임 중에는 폴더 크기를 재지 않아요 (85GB를 훑는 일이라 게임에 방해돼요).
-  if pgrep -f 'AzurPromilia\.exe' >/dev/null 2>&1; then echo "state=playing game_gb=0.0 pieces=none"; return 0; fi
+  # 다른 곳과 같은 전체 경로로 찾아요. 이름만으로 찾으면 명령줄에 그 이름이 든 아무 프로세스(터미널 명령 등)에도 걸려요.
+  if pgrep -f 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null 2>&1; then echo "state=playing game_gb=0.0 pieces=none"; return 0; fi
   pgrep -f 'NGM64\.exe' >/dev/null && ngm=yes
   # 처음 설치할 때는 게임 폴더나 Download 폴더가 아직 없어요. 그때 실패로 끝나지 않게 || true (0.5.3.1까지는
   # 여기서 조용히 끝나서 런처가 "게임을 받는 중"을 못 띄웠어요).
@@ -1422,7 +1789,8 @@ cmd_report() {
     echo "- macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
     echo "- 맥: $(sysctl -n hw.model) / $(sysctl -n machdep.cpu.brand_string) / 메모리 $(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
     echo "- 여유 공간: $(df -h "$HOME" | awk 'NR==2{print $4}')"
-    echo "- 런타임: $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo 없음)"
+    echo "- 런타임: $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo 없음)$([ -f "$WINE_DIR/.azur-runtime-custom" ] && echo " · 직접 넣은 파일 $(cat "$WINE_DIR/.azur-runtime-custom")")"
+    echo "- 엔진: $(engine_label)$([ "$(setting engine)" = "$(engine_installed)" ] || echo " · 고른 것: $(setting engine)")"
     echo "- Wine Mono: $(cat "$DRIVE_C/windows/.azur-mono" 2>/dev/null || echo 없음)  WebView2: $(webview2_version 2>/dev/null || echo 없음)"
     echo "- 실행 중: $(cmd_running)  다운로드: $(cmd_download_status 2>/dev/null)"
     echo "- 설정: $(cmd_settings 2>/dev/null | tr '\n' ' ')"
@@ -1457,6 +1825,13 @@ cmd_report() {
 #   uninstall --keep-game  런처 데이터는 지우고 받은 게임은 남겨요 (다시 준비할 때 그대로 써요)
 #   uninstall --all        게임까지 모두 지워요
 KEEP_DIR="$APP_HOME/kept-game"
+# 셰이더 캐시: DXMT(shaders_*.db)와 Metal(com.apple.metal)이 macOS 사용자 캐시 폴더의 dxmt/<실행 파일 이름>에 둬요.
+# 런처 데이터 폴더 밖이라(설치 위치를 옮겨도 내장 디스크에 있어요) 모두 지울 때 따로 지워요. 다른 게임의 캐시는 건드리지 않아요.
+shader_cache_dirs() {
+  local c="${AZUR_USER_CACHE_DIR:-$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)}"
+  [ -n "$c" ] || return 0
+  printf '%s\n' "${c%/}/dxmt/AzurPromilia.exe" "${c%/}/dxmt/NexonPlug.exe"
+}
 cmd_uninstall() {
   local mode="${1:-}"
   [ "$mode" = --keep-game ] || [ "$mode" = --all ] || die "사용법: uninstall --keep-game | --all"
@@ -1477,6 +1852,10 @@ cmd_uninstall() {
   if [ "$mode" = --all ]; then
     [ -L "$APP_HOME" ] && rmdir "$(home_real)" 2>/dev/null   # 다른 디스크로 옮겨 둔 빈 폴더
     rm -rf "$APP_HOME"
+    local d
+    while IFS= read -r d; do
+      case "$d" in */dxmt/AzurPromilia.exe|*/dxmt/NexonPlug.exe) [ -d "$d" ] && rm -rf "$d" ;; esac
+    done < <(shader_cache_dirs)
   fi
   echo "지웠어요.$([ "$mode" = --keep-game ] && [ -d "$KEEP_DIR/AzurPromilia" ] && echo " 게임은 남겨 뒀어요. 다시 준비하면 그대로 써요.")"
 }
@@ -1501,6 +1880,7 @@ cmd_status() {
   printf '%-14s %s\n' "앱 폴더" "$APP_HOME"
   printf '%-14s %s\n' "Wine" "$([ -x "$WINE_DIR/bin/wine" ] && w --version 2>/dev/null || echo 없음)"
   printf '%-14s %s\n' "DXMT" "$([ -f "$WINE_DIR/lib/wine/x86_64-unix/winemetal.so" ] && echo 설치됨 || echo 없음)"
+  printf '%-14s %s\n' "엔진" "$(engine_label)"
   printf '%-14s %s\n' "Wine 환경" "$([ -d "$DRIVE_C" ] && echo 있음 || echo 없음)"
   printf '%-14s %s\n' "WebView2" "$([ -d "$DRIVE_C/Program Files (x86)/Microsoft/EdgeWebView/Application" ] && echo 있음 || echo 없음)"
   printf '%-14s %s\n' "넥슨 플러그" "$([ -f "$DRIVE_C/Nexon/NexonPlug/NexonPlug.exe" ] && echo 있음 || echo 없음)"
@@ -1751,7 +2131,7 @@ import os, plistlib, sys
 plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
-          "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE"):
+          "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU"):
     if os.environ.get(k):
         env[k] = os.environ[k]
 with open(plist, "wb") as f:
@@ -1798,7 +2178,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home|setup-plan)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan)
     "cmd_${sub//-/_}" "$@" ;;
-  *) sed -n '2,22p' "$0"; exit 1 ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
 esac

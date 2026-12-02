@@ -257,6 +257,42 @@ final class LauncherModel: ObservableObject {
     @Published var screenshotKey = true
     /// ⌃⌥⌘G로 게임 강제 종료 (기본 켜짐)
     @Published var quitKey = true
+    /// 게임에 알릴 CPU 코어 수 (0 = 전체). azurctl.sh가 WINENCPU로 넘겨요.
+    @Published var cpuLimit = 0
+    /// 엔진 (기본 "default" / 저사양 "lite" / 시험 "test"): 고른 것(engine)과 지금 깔린 것(engineInstalled).
+    /// 엔진은 게임과 넥슨 플러그가 모두 꺼져 있을 때만 바꿔요.
+    @Published var engine = "default"
+    @Published var engineInstalled = "default"
+    /// 지금 런타임에 깔 수 있는 엔진 (기본 말고)과 그 꾸러미 버전
+    @Published var engineChoices: [String] = []
+    @Published var engineRevs: [String: String] = [:]
+    /// 이 맥에 권하는 엔진 (고성능 코어가 4개 이하이거나 메모리가 8GB 이하면 "lite"). 권하기만 하고 알아서 바꾸지 않아요.
+    @Published var engineRecommend = "default"
+    /// 엔진 받기 화면: 받을 파일이 있는 엔진을 골랐을 때 떠요. engineTarget이 nil이면 화면이 없어요.
+    @Published var engineTarget: String?
+    @Published var enginePackageBytes: Double = 0   // 엔진 꾸러미
+    @Published var engineRuntimeBytes: Double = 0   // 기본 엔진의 파일을 꺼낼 런타임 압축 (받아 둔 것이 없을 때만)
+    @Published var engineChanging = false
+    @Published var engineError: String?
+    static func engineTitle(_ e: String) -> String { e == "lite" ? "저사양" : e == "test" ? "시험" : "기본" }
+    /// 엔진 설명 (엔진 탭과 엔진 받기 화면이 같이 써요)
+    static func engineAbout(_ e: String) -> String {
+        switch e {
+        case "lite":
+            return "게임이 아니라 Wine 쪽에서 쓰는 CPU를 줄여요. 컨트롤러 입력을 초당 100번까지만 게임에 전달해요(입력이 최대 0.01초 늦어질 수 있어요). M5 Pro에서 컨트롤러를 연결하고 재니 FPS는 그대로였고(75) CPU가 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없어요. 코어가 적은 맥에서 FPS가 오르는지는 아직 확인하지 못했어요."
+        case "test":
+            return "개발 중인 변경 두 가지를 먼저 켜 보는 엔진이에요: 장치를 읽을 때와 화면 정보를 확인할 때 기다리는 시간을 줄여요. 컨트롤러 입력 제한은 없어요. FPS가 오른다는 측정은 아직 없고, 이 엔진만 따로 게임에서 오래 돌려 보지는 못했어요."
+        default:
+            return "지금까지 쓰던 엔진이에요. 문제가 생기면 이 엔진으로 돌아오세요."
+        }
+    }
+    /// 이 맥에서 가장 빠른 코어 묶음의 개수 (hw.perflevel0: M1~M4는 고성능 코어, M5는 슈퍼 코어)
+    static let fastCores: Int = {
+        var n: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &n, &size, nil, 0) == 0, n > 0 { return Int(n) }
+        return ProcessInfo.processInfo.processorCount
+    }()
     /// 게임이 굳었다고 감시가 알려 줌 (live의 hang=yes)
     @Published var gameHung = false
     /// 강제 종료 결과 띠
@@ -724,6 +760,20 @@ final class LauncherModel: ObservableObject {
         minimizePlug = kv["minimize_plug"] != "0"
         avx2 = kv["avx2"] != "0"
         semReuse = kv["sem_reuse"] != "0"
+        cpuLimit = Int(kv["cpu_limit"] ?? "0") ?? 0
+        engine = kv["engine"] ?? "default"
+        // 깔린 엔진, 고를 수 있는 엔진, 권하는 엔진: "want=… installed=… engines=lite,test recommend=… lite_rev=…"
+        let (_, engineOut) = await ctlRun("engine")
+        var ekv: [String: String] = [:]
+        for word in engineOut.split(whereSeparator: { $0 == " " || $0.isNewline }) {
+            let parts = word.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2 { ekv[parts[0]] = parts[1] }
+        }
+        engineInstalled = ekv["installed"] ?? "default"
+        engineChoices = (ekv["engines"] ?? "").split(separator: ",").map(String.init)
+        engineRecommend = ekv["recommend"] ?? "default"
+        engineRevs = [:]
+        for e in engineChoices { engineRevs[e] = ekv["\(e)_rev"] }
         afterGame = kv["after_game"] ?? "restore"
         batteryFps = kv["battery_fps"] != "0"
         menuBar = kv["menu_bar"] != "0"
@@ -764,6 +814,89 @@ final class LauncherModel: ObservableObject {
     }
 
     func save(_ key: String, _ on: Bool) { save(key, on ? "1" : "0") }
+
+    /// 엔진 고르기. 받을 파일이 있으면 엔진 받기 화면을 띄우고(다운로드를 눌러야 받아요), 없으면 바로 바꿔요.
+    func pickEngine(_ to: String) {
+        guard !busy, !loading, !engineChanging, engineTarget == nil, to != engine else { return }
+        if running {
+            notice = "게임과 넥슨 플러그를 모두 끈 뒤에 엔진을 바꿀 수 있어요."
+            return
+        }
+        Task {
+            let (status, out) = await ctlRun("engine-plan", to, timeout: 120)
+            guard status == 0 else { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines); return }
+            var kv: [String: Double] = [:]
+            for word in out.split(whereSeparator: { $0 == " " || $0.isNewline }) {
+                let parts = word.split(separator: "=", maxSplits: 1).map(String.init)
+                if parts.count == 2, let n = Double(parts[1]) { kv[parts[0]] = n }
+            }
+            if (kv["download"] ?? 0) > 0 {
+                enginePackageBytes = kv["package"] ?? 0
+                engineRuntimeBytes = kv["runtime"] ?? 0
+                engineError = nil
+                engineTarget = to
+            } else {
+                changeEngine(to)
+            }
+        }
+    }
+
+    /// 받을 파일 없이 엔진 바꾸기: 전에 쓰던 엔진의 파일을 지우고 새 엔진을 깔아요. 못 바꾸면 스크립트가 원래 엔진으로 되돌려요.
+    func changeEngine(_ to: String) {
+        guard !busy else { return }
+        busy = true
+        engine = to
+        progress = "\(Self.engineTitle(to)) 엔진으로 바꾸는 중…"
+        Task {
+            let (status, out) = await ctlRun("engine", to, timeout: 900)
+            let text = Self.engineResult(out)
+            if status != 0 { errorText = text } else { errorText = nil; notice = text }
+            busy = false
+            progress = ""
+            await loadSettings()
+        }
+    }
+
+    /// 엔진 받기 화면의 다운로드: 받는 동안 그 화면에 진행을 보여 주고, 다 깔리면 화면을 닫아요.
+    func startEngineDownload() {
+        guard let to = engineTarget, !engineChanging, !busy else { return }
+        if running {
+            engineError = "게임과 넥슨 플러그를 모두 끈 뒤에 다시 눌러 주세요."
+            return
+        }
+        engineChanging = true
+        engineError = nil
+        busy = true
+        resetProgress()
+        setupStarted = Date()
+        setupHeading = "엔진 바꾸기"
+        setupTitle = "\(Self.engineTitle(to)) 엔진 받기"
+        Task {
+            let (status, out) = await shell([ctl, "engine", to], timeout: 3600, onLine: { line in
+                Task { @MainActor [weak self] in self?.handleProgressLine(line) }
+            })
+            resetProgress()
+            engineChanging = false
+            busy = false
+            progress = ""
+            await loadSettings()
+            let text = Self.engineResult(out)
+            if status == 0 {
+                engineTarget = nil
+                notice = text
+            } else {
+                let why = out.split(whereSeparator: \.isNewline).map(String.init).filter { $0.hasPrefix("주의: ") || $0.hasPrefix("오류: ") }
+                engineError = why.isEmpty ? text : why.map { String($0.dropFirst(4)) }.joined(separator: " ")
+            }
+        }
+    }
+
+    /// azurctl.sh engine 의 출력에서 진행 줄을 빼고 결과만 남겨요.
+    static func engineResult(_ out: String) -> String {
+        out.split(whereSeparator: \.isNewline).map(String.init)
+            .filter { !$0.hasPrefix("@progress") && !$0.hasPrefix("받는 중:") && !$0.hasPrefix("==> ") && !$0.hasPrefix("@note") }
+            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     func resetProgress() {
         setupStep = 0; setupTitle = ""; setupNote = nil; setupStarted = nil; setupHeading = nil
@@ -1200,6 +1333,8 @@ struct ContentView: View {
         .overlay { settingsOverlay }
         .overlay { if m.showUpdate && m.newVersion != nil { updateScreen.transition(.opacity) } }
         .animation(.easeInOut(duration: 0.25), value: m.showUpdate)
+        .overlay { if m.engineTarget != nil { engineScreen.transition(.opacity) } }
+        .animation(.easeInOut(duration: 0.25), value: m.engineTarget)
         .preferredColorScheme(.dark)
         .alert("알림", isPresented: Binding(get: { m.notice != nil }, set: { if !$0 { m.notice = nil } })) {
             Button("확인") { m.notice = nil }
@@ -1370,6 +1505,132 @@ struct ContentView: View {
     }
 
     // MARK: 업데이트 화면 (처음 준비 화면과 같은 모양)
+
+    /// 엔진 받기 화면: 받을 파일이 있는 엔진을 골랐을 때 떠요. 받을 것을 알리고, 다운로드를 눌러야 받아요.
+    var engineScreen: some View {
+        let to = m.engineTarget ?? "default"
+        return TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 0) {
+                Text("AZUR PROMILIA LAUNCHER")
+                    .font(.system(size: 12, weight: .heavy)).tracking(1.6)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.top, 4)
+                Spacer(minLength: 0)
+                HStack(alignment: .top, spacing: 32) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(m.engineChanging ? "엔진을 바꾸는 중이에요" : "\(LauncherModel.engineTitle(to)) 엔진을 받아요")
+                            .font(.system(size: 28, weight: .bold))
+                        Text("\(LauncherModel.engineTitle(m.engineInstalled)) 엔진  →  \(LauncherModel.engineTitle(to)) 엔진")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("이 엔진은").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                            .padding(.top, 4)
+                        Text(LauncherModel.engineAbout(to))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("엔진을 바꾸면 전에 쓰던 엔진의 파일은 지우고 새 엔진을 깔아요. 설정과 게임은 그대로예요. 설정 → 엔진에서 언제든 다시 바꿀 수 있어요.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(width: 400, alignment: .leading)
+                    Group {
+                        if m.engineChanging {
+                            engineProgressPanel(now: ctx.date)
+                        } else {
+                            engineIntroPanel(to)
+                        }
+                    }
+                    .frame(width: 440)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 36)
+            .padding(.bottom, 28)
+            .frame(width: Self.width, height: Self.heroHeight + Self.barHeight, alignment: .topLeading)
+            .background { fullArtBackground }
+            .foregroundStyle(.white)
+        }
+    }
+
+    func engineFileRow(_ title: String, _ from: String, _ bytes: Double) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text(from).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer(minLength: 8)
+            Text(Self.size(bytes)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+        }
+    }
+
+    func engineIntroPanel(_ to: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("받을 파일").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+            if m.enginePackageBytes > 0 {
+                engineFileRow("\(LauncherModel.engineTitle(to)) 엔진\(m.engineRevs[to].map { " (\($0))" } ?? "")",
+                              "이 런처의 GitHub 릴리스", m.enginePackageBytes)
+            }
+            if m.engineRuntimeBytes > 0 {
+                engineFileRow("Wine + DXMT 런타임", "기본 엔진의 파일을 꺼내는 데 써요 · 이 런처의 GitHub 릴리스", m.engineRuntimeBytes)
+            }
+            Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+            HStack {
+                Text("모두").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(Self.size(m.enginePackageBytes + m.engineRuntimeBytes))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            }
+            Text("받은 파일이 GitHub에 올라간 것과 같은지(체크섬) 확인한 뒤 깔아요.")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            if let e = m.engineError {
+                Text("엔진을 바꾸지 못했어요: \(e)").font(.system(size: 12)).foregroundStyle(Color(hex: "#ff8a80"))
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 12) {
+                BigButton(title: m.engineError == nil ? "다운로드" : "다시 시도", enabled: !m.busy) { m.startEngineDownload() }
+                Button("취소") { m.engineTarget = nil }
+                    .buttonStyle(.plain).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 12)
+            }
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
+    }
+
+    func engineProgressPanel(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("엔진 바꾸기").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                if let start = m.setupStarted {
+                    Text("\(Self.duration(now.timeIntervalSince(start)))째")
+                        .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            Text(m.setupTitle.isEmpty ? "준비하는 중…" : m.setupTitle)
+                .font(.system(size: 17, weight: .semibold)).lineLimit(2)
+            if !m.dlName.isEmpty, m.dlTotal > 0 {
+                ProgressView(value: min(m.dlDone, m.dlTotal), total: m.dlTotal).progressViewStyle(.linear).tint(.white)
+                Text(downloadLine).font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            } else {
+                ProgressView().progressViewStyle(.linear).tint(.white)
+            }
+            Spacer(minLength: 8)
+            Text("다 되면 이 화면이 닫혀요. 그동안 런처를 끄지 마세요.")
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(20)
+        .frame(height: 380, alignment: .topLeading)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)))
+    }
 
     var updateScreen: some View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -2279,6 +2540,9 @@ struct SettingsPanel: View {
         section("런타임") {
             VStack(alignment: .leading, spacing: 6) {
                 infoLine("런타임", runtimeName.map { $0.replacingOccurrences(of: "azur-runtime-", with: "") } ?? "아직 없어요 (준비 시작을 눌러 주세요)")
+                infoLine("엔진", m.engineInstalled == "default" ? "기본"
+                         : m.engineInstalled == "stale" ? "예전 꾸러미 (엔진을 다시 골라 주세요)"
+                         : "\(LauncherModel.engineTitle(m.engineInstalled))\(m.engineRevs[m.engineInstalled].map { " · \($0)" } ?? "")")
                 infoLine("Wine", "11.0 · CrossOver 26.3 소스로 빌드")
                 infoLine("그래픽", "DXMT v0.80 · DirectX 11 → Metal")
                 infoLine("CPU", "Rosetta 2 · 인텔용 게임 코드를 번역해요")
@@ -2293,6 +2557,10 @@ struct SettingsPanel: View {
             .padding(12)
         }
 
+        section("엔진 고르기") {
+            engineRow
+        }
+
         section("성능 (실험)") {
             row("AVX2 명령어 (Rosetta)", "게임 일부(Unity Burst)가 더 빠른 코드로 돌아요. 필드 64 → 67 FPS. 자주 튕기면 꺼 보세요.",
                 $m.avx2, restart: true) { m.save("avx2", $0) }
@@ -2302,7 +2570,77 @@ struct SettingsPanel: View {
                     ? "켠 채 게임이 굳어서 런처가 자동으로 껐어요. 기록 폴더의 hang 파일을 이슈에 붙여 주시면 원인을 찾을게요. 다시 켜도 돼요."
                     : "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 채 게임이 굳으면 런처가 다음 실행부터 자동으로 꺼요.",
                 $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
+            line
+            cpuLimitRow
         }
+    }
+
+    /// 엔진 고르기: 기본 / 저사양 / 시험. 바꾸면 전에 쓰던 엔진의 파일을 지우고 새 엔진의 파일을 깔아요.
+    /// 받을 파일이 있으면 엔진 받기 화면이 떠요. 저사양 맥에는 저사양 엔진을 권하기만 해요.
+    var engineRow: some View {
+        let recommendLite = m.engineRecommend == "lite" && m.engineChoices.contains("lite")
+        return VStack(alignment: .leading, spacing: 8) {
+            label("엔진", "바꾸면 전에 쓰던 엔진의 파일은 지우고 새 엔진을 깔아요. 받을 파일이 있으면 다운로드 화면이 떠요.", restart: true)
+            Picker("", selection: Binding(get: { m.engine }, set: { m.pickEngine($0) })) {
+                Text("기본").tag("default")
+                ForEach(m.engineChoices, id: \.self) { e in
+                    Text(LauncherModel.engineTitle(e) + (e == "lite" && recommendLite ? " (추천)" : "")).tag(e)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(m.busy || m.state != .ready || m.engineChoices.isEmpty || m.running)
+            if m.busy && m.progress.contains("엔진") {
+                // 받을 파일 없이 바꿀 때도 10초쯤 걸려요 (런타임 압축에서 파일을 꺼내요). 그동안 하는 일을 보여 줘요.
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    engineNote(m.progress)
+                }
+            } else if m.engineChoices.isEmpty {
+                engineNote("이 버전에는 지금 런타임에 맞는 다른 엔진이 없어요.")
+            } else if m.running {
+                engineNote("게임과 넥슨 플러그를 모두 끈 뒤에 바꿀 수 있어요.")
+            } else if m.engine != m.engineInstalled && !m.busy {
+                engineNote("다음에 게임을 켤 때 \(LauncherModel.engineTitle(m.engine)) 엔진으로 바뀌어요.")
+            }
+            if recommendLite && m.engine != "lite" {
+                Text("이 맥에는 저사양 엔진을 권해요. 고성능 코어가 4개 이하이거나 메모리가 8GB 이하인 맥이라, Wine이 쓰는 CPU를 줄이면 게임에 돌아가는 몫이 늘 수 있어요. 효과는 주로 컨트롤러를 쓸 때 나와요.")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(hex: "#1565c0"))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(["default"] + m.engineChoices, id: \.self) { e in
+                    (Text(LauncherModel.engineTitle(e) + "  ").font(.system(size: 11, weight: .semibold))
+                     + Text(LauncherModel.engineAbout(e)).font(.system(size: 11)).foregroundColor(Self.sub))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    func engineNote(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(Self.sub).fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 게임에 알릴 CPU 코어 수: 전체 / 빠른 코어 수 (터미널에서 다른 값을 넣었으면 그 값도 보여요)
+    var cpuLimitRow: some View {
+        let total = ProcessInfo.processInfo.processorCount, fast = LauncherModel.fastCores
+        return VStack(alignment: .leading, spacing: 8) {
+            label("게임에 알릴 CPU 코어 수",
+                  "게임은 코어 수만큼 작업 스레드를 만들어요(이 맥은 \(total)개). 빠른 코어가 적은 맥에서는 줄이면 덜 끊길 수 있는데, 효과는 맥마다 달라요. Metal HUD로 FPS를 비교해 보고 정하세요.",
+                  restart: true)
+            Picker("", selection: Binding(get: { m.cpuLimit }, set: { m.cpuLimit = $0; m.save("cpu_limit", String($0)) })) {
+                Text("전체 \(total)개").tag(0)
+                if fast >= 2 && fast < total { Text("빠른 코어 수 \(fast)개").tag(fast) }
+                if m.cpuLimit != 0 && m.cpuLimit != fast { Text("\(m.cpuLimit)개").tag(m.cpuLimit) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
     func infoLine(_ key: String, _ value: String) -> some View {
