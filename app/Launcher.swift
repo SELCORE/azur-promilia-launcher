@@ -1119,17 +1119,21 @@ final class LauncherModel: ObservableObject {
         Task {
             let (status, out) = await ctlRun("recommend", timeout: 30)
             guard status == 0 else { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines); return }
-            var mac = "", changes: [String] = []
+            var mac = "", tier = "", tip = "", changes: [String] = []
             for line in out.split(whereSeparator: \.isNewline).map(String.init) {
                 if line.hasPrefix("mac=") { mac = String(line.dropFirst(4)); continue }
+                if line.hasPrefix("tier=") { tier = String(line.dropFirst(5)); continue }
+                if line.hasPrefix("tip=") { tip = String(line.dropFirst(4)); continue }
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 guard parts.count >= 2, parts.count < 3 || parts[2].isEmpty else { continue }   // 이미 같은 값은 빼요
                 if !parts[1].isEmpty { changes.append("· " + parts[1]) }
             }
+            let who = tier.isEmpty ? mac : "\(mac) (\(tier))"
+            let tipText = tip.isEmpty ? "" : "\n\n직접 하면 좋은 것: \(tip)"
             if changes.isEmpty {
-                notice = "이미 이 맥(\(mac))의 권장 설정이에요."
+                notice = "이미 이 맥 \(who)의 권장 설정이에요." + tipText
             } else {
-                recommendText = "\(mac)에 맞춰 이렇게 바꿔요. 다음에 게임을 켤 때 적용돼요.\n\n" + changes.joined(separator: "\n")
+                recommendText = "\(who)에 맞춰 이렇게 바꿔요. 다음에 게임을 켤 때 적용돼요.\n\n" + changes.joined(separator: "\n") + tipText
             }
         }
     }

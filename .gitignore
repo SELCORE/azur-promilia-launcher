@@ -9,3 +9,4 @@
 dist/
 runtime-work/
 app/local-icon.png
+__pycache__/

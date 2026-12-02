@@ -1,0 +1,49 @@
+name: ci
+
+# 커밋과 풀 리퀘스트마다 돌아요: 셸 스크립트 검사(shellcheck), azurctl.sh 테스트(bats),
+# 파이썬 문법 검사, 런처 앱 빌드. 네트워크, Wine, 게임 없이 돌아요.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install shellcheck bats-core
+
+      - name: shellcheck (warnings fail the build)
+        run: shellcheck -S warning azurctl.sh build-app.sh make-dmg.sh runtime/build-runtime.sh
+
+      - name: azurctl.sh tests
+        run: bats tests/
+
+      - name: Python syntax
+        run: python3 -m py_compile extract_zip.py rename_font.py runtime/patches/apply.py runtime/patches/dxmt-apply.py
+
+      - name: Build the app
+        run: |
+          PUBLIC_ICON=1 ./build-app.sh
+          ./make-dmg.sh
+          test -x "dist/Azur Promilia Launcher.app/Contents/MacOS/AzurPromiliaLauncher"
+          codesign --verify --deep --strict "dist/Azur Promilia Launcher.app"
+          ditto -x -k dist/Azur-Promilia-Launcher.zip "$RUNNER_TEMP/zipcheck"
+          test -f "$RUNNER_TEMP/zipcheck/Azur Promilia Launcher.app/Contents/Info.plist"
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Azur-Promilia-Launcher
+          path: |
+            dist/Azur-Promilia-Launcher.dmg
+            dist/Azur-Promilia-Launcher.zip
+          retention-days: 14

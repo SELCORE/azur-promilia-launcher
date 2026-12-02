@@ -60,21 +60,21 @@ need_prefix() { need_wine; [ -d "$DRIVE_C" ] || die "Wine 환경이 없어요. �
 running_in_prefix() { w tasklist 2>/dev/null | grep -qiE "^($1)\.exe"; }
 
 fetch_parallel() { # url dest 이름 전체바이트  조각을 동시에 받아 이어 붙여요. 하나라도 실패하면 1
-  local url="$1" dest="$2" name="$3" total="$4" n=4 i a b chunk pids=() size f ok=1
+  local url="$1" dest="$2" name="$3" total="$4" n=4 i a b chunk part_pids=() size f ok=1
   chunk=$(( (total + n - 1) / n ))
   for i in $(seq 0 $((n - 1))); do
     a=$(( i * chunk )); b=$(( a + chunk - 1 )); [ "$b" -ge "$total" ] && b=$(( total - 1 ))
     rm -f "$dest.part$i"
-    curl -fsSL --retry 3 -A "$UA" -r "$a-$b" -o "$dest.part$i" "$url" & pids+=($!)
+    curl -fsSL --retry 3 -A "$UA" -r "$a-$b" -o "$dest.part$i" "$url" & part_pids+=($!)
   done
   while :; do
     size=0; for i in $(seq 0 $((n - 1))); do f="$(stat -f %z "$dest.part$i" 2>/dev/null || echo 0)"; size=$(( size + f )); done
     echo "@progress $size $total $name"
-    local alive=0; for i in "${pids[@]}"; do kill -0 "$i" 2>/dev/null && alive=1; done
+    local alive=0; for i in "${part_pids[@]}"; do kill -0 "$i" 2>/dev/null && alive=1; done
     [ "$alive" = 0 ] && break
     sleep 0.5
   done
-  for i in "${pids[@]}"; do wait "$i" || ok=0; done
+  for i in "${part_pids[@]}"; do wait "$i" || ok=0; done
   if [ "$ok" = 1 ]; then
     : > "$dest"; for i in $(seq 0 $((n - 1))); do cat "$dest.part$i" >> "$dest" || ok=0; done
     [ "$(stat -f %z "$dest" 2>/dev/null || echo 0)" = "$total" ] || ok=0
@@ -275,9 +275,13 @@ cmd_init_prefix() {
 
 WV2_APPGUID='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
 WV2_BOOTSTRAP_URL="https://go.microsoft.com/fwlink/p/?LinkId=2124703"   # Microsoft 공식 WebView2 설치 프로그램
+version_dirs() { # <폴더>  그 안의 1.2.3.4 모양 폴더 이름을 버전 순으로 (마지막이 가장 새 것)
+  local d
+  for d in "$1"/*/; do d="${d%/}"; d="${d##*/}"; [[ "$d" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "$d"; done |
+    sort -t. -k1,1n -k2,2n -k3,3n -k4,4n
+}
 webview2_version() {
-  ls "$DRIVE_C/Program Files (x86)/Microsoft/EdgeWebView/Application" 2>/dev/null \
-    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1
+  version_dirs "$DRIVE_C/Program Files (x86)/Microsoft/EdgeWebView/Application" | tail -1
 }
 webview2_freeze() {
   # Wine에서 동작이 확인된 버전에 고정해요. 자동 업데이트로 최신 버전이 깔리면 NGM 화면이 안 뜰 수 있어요.
@@ -297,7 +301,7 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
   local key="HKLM\\Software\\Wow6432Node\\Microsoft\\EdgeUpdate\\Clients\\$WV2_APPGUID" ver
   if [ "${1:-}" = "--from" ]; then
     local src="$2"
-    ver="$(ls "$src/Application" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+    ver="$(version_dirs "$src/Application" | tail -1)"
     [ -n "$ver" ] || die "WebView2 런타임 버전 폴더를 찾지 못했어요: $src/Application"
     local dest="$DRIVE_C/Program Files (x86)/Microsoft/EdgeWebView"
     mkdir -p "$(dirname "$dest")"; rm -rf "$dest"
@@ -328,6 +332,7 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
   echo "WebView2 런타임 $ver 준비 완료"
 }
 
+# shellcheck disable=SC2120  # 인자는 디스패처("cmd_${sub}" "$@")가 넘겨요
 cmd_install_plug() { # [--zip <65538.z00>]
   need_prefix
   running_in_prefix 'NexonPlug|NGM64|NGM' && die "넥슨 플러그나 NGM이 실행 중이에요. ./azurctl.sh stop 후 다시 해 주세요."
@@ -349,6 +354,7 @@ cmd_install_plug() { # [--zip <65538.z00>]
   echo "넥슨 플러그 설치 완료"
 }
 
+# shellcheck disable=SC2120  # 인자는 디스패처("cmd_${sub}" "$@")가 넘겨요
 cmd_install_ngm() { # [--src <folder with NGM.exe NGM64.exe SIG.exe>]
   need_prefix
   local dir="$DRIVE_C/ProgramData/Nexon/NGM" f pre
@@ -396,7 +402,8 @@ cmd_install_mono() {
     tar -xJf "$tmp/mono.tar.xz" -C "$WINE_DIR/share/wine/mono"; rm -rf "$tmp"
   fi
   # 같은 폴더의 .cab이 필요해서 Z: 드라이브(맥 경로) 그대로 설치해요.
-  local msi="Z:$(printf '%s' "$(mono_dir)/support/winemono-support.msi" | tr '/' '\\')"
+  local msi
+  msi="Z:$(printf '%s' "$(mono_dir)/support/winemono-support.msi" | tr '/' '\\')"
   w msiexec /i "$msi" /qn >/dev/null 2>&1 || true
   [ -d "$DRIVE_C/windows/Microsoft.NET/Framework64" ] || die "Wine Mono 지원 패키지를 설치하지 못했어요."
   echo "$MONO_VER" > "$DRIVE_C/windows/.azur-mono"
@@ -893,20 +900,36 @@ PY
 mac_model_name() { system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Name/{print $2; exit}'; }
 mac_chip_name()  { system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Chip/{print $2; exit}'; }
 cmd_recommend() {
-  local model chip air=0 base=0 recs=()
+  # 칩 등급: 고성능 코어 수(4개 이하 / 5개 이상)와 팬 유무(Air). 전투는 Rosetta CPU 부담에 막혀서
+  # 고성능 코어 수가 FPS를 가장 크게 가르고(M2 Air 실측: 필드 21~30, 전투 10~21), GPU는 여유가 있었어요.
+  local model chip air=0 pcores recs=() tier tip=""
   model="$(mac_model_name)"; chip="$(mac_chip_name)"
   case "$model" in *Air*) air=1 ;; esac
-  case "$chip" in *Pro*|*Max*|*Ultra*) ;; *) base=1 ;; esac
+  pcores="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu)"
+  [[ "$pcores" =~ ^[0-9]+$ ]] || pcores=4
   echo "mac=${model:-알 수 없음} · ${chip:-알 수 없음}"
   # 게임이 굳어서 자동으로 꺼진 필드 FPS 향상은 다시 켜지 않아요
   [ -f "$SEM_AUTO_OFF" ] || recs+=("sem_reuse=1	필드 FPS 향상 켜기 (게임이 굳으면 알아서 꺼져요)")
   [ "$(uname -m)" = arm64 ] && recs+=("avx2=1	AVX2 켜기")
   recs+=("game_mode=1	macOS 게임 모드 켜기" "minimize_plug=1	게임 중 넥슨 플러그 최소화" "battery_fps=1	배터리일 때 60 FPS 제한")
   if [ "$air" = 1 ]; then
-    recs+=("custom_fps=1	FPS를 45로 제한 (팬이 없어 오래 하면 뜨거워지고 느려져요)" "fps=45	" "retina=0	레티나 끄기 (가볍게 그려요)" "hdr=0	HDR 끄기")
-  elif [ "$base" = 1 ]; then
-    recs+=("retina=0	레티나 끄기 (기본 칩에는 무거워요)")
+    tier="팬 없음 · 고성능 코어 ${pcores}개"
+    recs+=("custom_fps=1	FPS를 30으로 고정 (팬이 없어 오래 하면 뜨거워지고 느려져요. 고정하면 덜 들쭉날쭉해요)" "fps=30	"
+           "retina=0	레티나 끄기 (가볍게 그려요)" "hdr=0	HDR 끄기")
+    tip="게임 안 그래픽 설정을 '낮음'으로 낮추면 전투가 조금 더 부드러워져요."
+  elif [ "$pcores" -le 4 ]; then
+    tier="고성능 코어 ${pcores}개"
+    recs+=("custom_fps=1	FPS를 40으로 고정 (들쭉날쭉한 걸 줄여요)" "fps=40	" "retina=0	레티나 끄기 (가볍게 그려요)")
+    tip="게임 안 그래픽 설정을 '낮음'으로 낮추면 전투가 조금 더 부드러워져요."
+  else
+    tier="고성능 코어 ${pcores}개"
+    # 직접 정한 주사율(예: 120)은 그대로 두고, 60 아래로 묶여 있을 때만 풀어요
+    if [ "$(setting custom_fps)" = 1 ] && [ "$(setting fps)" -lt 60 ]; then
+      recs+=("custom_fps=0	FPS 제한 풀기 (이 맥은 여유가 있어요)")
+    fi
   fi
+  echo "tier=$tier"
+  [ -n "$tip" ] && echo "tip=$tip"
   local r k v
   for r in "${recs[@]}"; do
     k="${r%%=*}"; v="${r#*=}"; v="${v%%	*}"
@@ -1581,6 +1604,41 @@ sys.exit(0 if a + [0] * (n - len(a)) > b + [0] * (n - len(b)) else 1)' "$1" "$2"
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
 
+write_update_finisher() { # <작업 폴더>  런처가 꺼진 뒤 앱을 갈아 끼우는 마무리 스크립트(finish.sh)를 써요
+  cat > "$1/finish.sh" <<'FINISH'
+#!/bin/bash
+# 앱이 있는 폴더 안에서 이름만 바꿔서 갈아 끼워요 (다른 디스크로 옮기면 복사 후 지우기라 macOS 앱 보호에 막혀요).
+dir="$1" app="$2" ver="$3" pid="$4" relaunch="$5" label="${6:-}"
+parent="$(dirname "$app")"
+new="$dir/new/Azur Promilia Launcher.app"
+stage_new="$parent/.Azur Promilia Launcher.update-new.app" stage_old="$parent/.Azur Promilia Launcher.update-old.app"
+result() { printf '%s\n' "$*" > "$dir/result"; echo "$*"; }
+why() { tr '\n' ' ' < "$dir/mv.err" | sed 's|/Users/[^/ ]*|~|g' | cut -c1-200; }
+if [ -n "$pid" ]; then
+  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+fi
+rm -rf "$stage_new" "$stage_old" 2>/dev/null
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  result "fail 런처가 꺼지지 않아서 업데이트를 그만뒀어요."; relaunch=0
+elif ! mv "$new" "$stage_new" 2>"$dir/mv.err"; then
+  rm -rf "$stage_new"; result "fail 새 런처를 런처 폴더에 넣지 못했어요: $(why)"
+elif ! mv "$app" "$stage_old" 2>"$dir/mv.err"; then
+  rm -rf "$stage_new"; result "fail 지금 런처를 옮기지 못했어요: $(why)"
+elif mv "$stage_new" "$app" 2>"$dir/mv.err"; then
+  # 옛 런처는 지우고, 지우지 못하면 휴지통으로 (숨은 옛 앱이 남아 링크 열기를 가로채지 않게)
+  rm -rf "$stage_old" 2>/dev/null || mv "$stage_old" "$HOME/.Trash/Azur Promilia Launcher $ver 이전.app" 2>/dev/null
+  rm -rf "$dir/new"; result "ok $ver"
+else
+  mv "$stage_old" "$app"; rm -rf "$stage_new"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요: $(why)"
+fi
+rm -f "$dir/mv.err"
+[ "$relaunch" = 1 ] && open -a "$app"
+rm -f "$dir/finish.plist"
+[ -n "$label" ] && launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+exit 0
+FINISH
+}
+
 cmd_self_update() {
   local app="" want="" wait_pid="" cur info ver sha url got new label relaunch=1
   while [ $# -gt 0 ]; do
@@ -1651,38 +1709,7 @@ sys.exit(2)' "$want" "$UPDATE_ASSET")" ||
   codesign --verify --deep --strict "$new" 2>/dev/null || die "새 런처의 코드 서명이 깨져 있어요."
 
   # 마무리 스크립트: 런처가 꺼지길 기다렸다가(최대 60초) 바꾸고, 결과를 남기고, 다시 열어요.
-  cat > "$UPDATE_DIR/finish.sh" <<'FINISH'
-#!/bin/bash
-# 앱이 있는 폴더 안에서 이름만 바꿔서 갈아 끼워요 (다른 디스크로 옮기면 복사 후 지우기라 macOS 앱 보호에 막혀요).
-dir="$1" app="$2" ver="$3" pid="$4" relaunch="$5" label="${6:-}"
-parent="$(dirname "$app")"
-new="$dir/new/Azur Promilia Launcher.app"
-stage_new="$parent/.Azur Promilia Launcher.update-new.app" stage_old="$parent/.Azur Promilia Launcher.update-old.app"
-result() { printf '%s\n' "$*" > "$dir/result"; echo "$*"; }
-why() { tr '\n' ' ' < "$dir/mv.err" | sed 's|/Users/[^/ ]*|~|g' | cut -c1-200; }
-if [ -n "$pid" ]; then
-  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-fi
-rm -rf "$stage_new" "$stage_old" 2>/dev/null
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-  result "fail 런처가 꺼지지 않아서 업데이트를 그만뒀어요."; relaunch=0
-elif ! mv "$new" "$stage_new" 2>"$dir/mv.err"; then
-  rm -rf "$stage_new"; result "fail 새 런처를 런처 폴더에 넣지 못했어요: $(why)"
-elif ! mv "$app" "$stage_old" 2>"$dir/mv.err"; then
-  rm -rf "$stage_new"; result "fail 지금 런처를 옮기지 못했어요: $(why)"
-elif mv "$stage_new" "$app" 2>"$dir/mv.err"; then
-  # 옛 런처는 지우고, 지우지 못하면 휴지통으로 (숨은 옛 앱이 남아 링크 열기를 가로채지 않게)
-  rm -rf "$stage_old" 2>/dev/null || mv "$stage_old" "$HOME/.Trash/Azur Promilia Launcher $ver 이전.app" 2>/dev/null
-  rm -rf "$dir/new"; result "ok $ver"
-else
-  mv "$stage_old" "$app"; rm -rf "$stage_new"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요: $(why)"
-fi
-rm -f "$dir/mv.err"
-[ "$relaunch" = 1 ] && open -a "$app"
-rm -f "$dir/finish.plist"
-[ -n "$label" ] && launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
-exit 0
-FINISH
+  write_update_finisher "$UPDATE_DIR"
 
   if [ -z "$wait_pid" ]; then
     bash "$UPDATE_DIR/finish.sh" "$UPDATE_DIR" "$app" "$ver" "" 0 >/dev/null
@@ -1714,7 +1741,8 @@ PLIST
 # 런처를 꺼도 게임은 그대로예요. AZUR_NO_DETACH=1이면 예전처럼 바로 실행해요.
 RUN_DIR="$APP_HOME/.run"
 run_detached() { # <명령> [인자...]  끝날 때까지 기다렸다가 출력과 종료 코드를 그대로 돌려줘요. 못 하면 125
-  local label="local.azur-promilia-launcher.$1.$(date +%s).$$" plist out rcf st rc
+  local label plist out rcf st rc
+  label="local.azur-promilia-launcher.$1.$(date +%s).$$"
   mkdir -p "$RUN_DIR" || return 125
   find "$RUN_DIR" -type f -mtime +1 -delete 2>/dev/null || true   # 지난 작업이 남긴 파일
   plist="$RUN_DIR/$label.plist"; out="$RUN_DIR/$label.out"; rcf="$RUN_DIR/$label.rc"
@@ -1746,6 +1774,8 @@ PLIST
   return "$rc"
 }
 
+# 테스트(tests/azurctl.bats)는 AZUR_LIB_ONLY=1 로 함수만 불러와요. 명령은 실행하지 않아요.
+[ "${AZUR_LIB_ONLY:-0}" = 1 ] && return 0
 sub="${1:-status}"; shift || true
 # 설치 위치를 외장 드라이브로 옮겼는데 그 드라이브가 빠져 있어요
 if home_missing; then

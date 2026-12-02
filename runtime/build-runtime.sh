@@ -113,7 +113,8 @@ cmd_fetch() {
 }
 
 configure_env() {
-  export PATH="$(dirname "$ARM_BREW")/../opt/bison/bin:$(dirname "$ARM_BREW")/../opt/flex/bin:$(dirname "$ARM_BREW"):$PATH"
+  PATH="$(dirname "$ARM_BREW")/../opt/bison/bin:$(dirname "$ARM_BREW")/../opt/flex/bin:$(dirname "$ARM_BREW"):$PATH"
+  export PATH
   # Only our x86_64 libraries may be found, never the arm64 ones in /opt/homebrew.
   x86_env
 }
@@ -177,7 +178,7 @@ cmd_bundle() {
   done
   # Wine dlopens these by plain name; the launcher sets DYLD_FALLBACK_LIBRARY_PATH to lib/.
   find "$DIST/lib" -maxdepth 1 -name '*.dylib' -exec codesign --force --sign - {} \; 2>/dev/null
-  ls "$DIST/lib"/*.dylib | xargs -n1 basename
+  for f in "$DIST/lib"/*.dylib; do basename "$f"; done
 
   add_dxmt_upstream
   add_dxmt_patched
@@ -226,7 +227,7 @@ cmd_dxmt() {
   DEVELOPER_DIR="$xcode" xcrun -sdk macosx metal --version >/dev/null 2>&1 \
     || die "Metal compiler not usable: accept the Xcode license and run xcodebuild -downloadComponent MetalToolchain"
   "$ARM_BREW" install cmake ninja meson
-  export PATH="$(dirname "$ARM_BREW"):$PATH"
+  PATH="$(dirname "$ARM_BREW"):$PATH"; export PATH
   if [ ! -f "$llvm/lib/libLLVMCore.a" ]; then
     say "Building LLVM 15.0.7 (x86_64) for DXMT"
     [ -d "$WORK/llvm-project" ] || git clone -q --depth 1 --branch llvmorg-15.0.7 https://github.com/llvm/llvm-project.git "$WORK/llvm-project"
