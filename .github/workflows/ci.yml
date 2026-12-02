@@ -15,10 +15,11 @@ permissions:
 jobs:
   test:
     runs-on: macos-15
-    # 테스트 이름과 메시지가 한글이라 UTF-8 로캘이 필요해요 (없으면 bats가 이름을 못 읽어요).
+    # 테스트 이름이 한글이에요. macOS bash 3.2 + bats는 UTF-8 로캘에서 한글 이름을 못 찾고(unknown test name),
+    # C 로캘에서는 바이트 그대로 다뤄서 돌아요. 그래서 C로 고정해요.
     env:
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
+      LANG: C
+      LC_ALL: C
     steps:
       - uses: actions/checkout@v4
 
