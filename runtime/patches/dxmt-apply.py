@@ -37,6 +37,20 @@ Azur Promilia on an M5 Pro; reported upstream for an M5 MacBook Air in 3Shain/dx
    frame rate halves. DXMT_MIN_FRAME_LATENCY=N keeps the latency at N or more. The Metal HUD line
    also shows the latency in use and how long Present and nextDrawable waited on average.
 
+7. display-desc-cache (src/winemetal/unix/winemetal_unix.c)
+   Unity asks DXGI for the output (and its HDR description) every frame, and each new DXGI output
+   object asks macOS for the display's colour profile: an XPC round trip to the ColorSync service
+   plus parsing the profile, 2-5% of the game's main thread in samples. Nothing released the
+   profile, its four tags or the NSScreen objects either, so memory grew a little every frame.
+   The primaries and white point of a display are kept for DXMT_DISPLAY_DESC_CACHE_MS milliseconds
+   when that is set (unset or 0: no cache; opt-in since p11 because the one in-game comparison
+   showed no gain, the low-spec engine sets 2000); the EDR headroom is still read on every call
+   because it follows the screen brightness. The ColorSync and AppKit objects are always released.
+
+8. dxgi-output-count (src/dxgi/dxgi_output.cpp)
+   With DXMT_PACING_LOG=1 the DXGI log (<exe>_dxgi.log) gets a line for every 256 DXGI outputs the
+   game creates, with the rate, so the cost in 7 can be judged from a real run. Nothing otherwise.
+
 Running it again on a patched tree is fine.
 """
 import os
@@ -356,5 +370,181 @@ patch(metal, "auto-hdr shader",
       "    return float4(lin, output.w);\n"
       "  }\n"
       "  float edr_scale = meta.edr_scale;\n  if (present_backbuffer_is_srgb)\n")
+
+# 7. display-desc-cache: the display's colour gamut is cached, and nothing leaks per call
+unix = "src/winemetal/unix/winemetal_unix.c"
+patch(unix, "display-desc-cache release tag",
+      "  if (!tag_data)\n    return false;\n"
+      "  if (CFDataGetLength(tag_data) != sizeof(icc_XYZ_t))\n    return false;\n"
+      "  icc_XYZ_t *data = (icc_XYZ_t *)CFDataGetBytePtr(tag_data);\n"
+      "  if (data->sig != 0x205a5958)\n    return false;\n"
+      "  double X = (int32_t)__builtin_bswap32(data->x) / 65536.0;\n"
+      "  double Y = (int32_t)__builtin_bswap32(data->y) / 65536.0;\n"
+      "  double Z = (int32_t)__builtin_bswap32(data->z) / 65536.0;\n"
+      "  *out_x = X / (X + Y + Z);\n"
+      "  *out_y = Y / (X + Y + Z);\n"
+      "  return true;\n",
+      "  if (!tag_data)\n    return false;\n"
+      "  bool ok = false; /* azur display-desc-cache: the tag used to leak on every call */\n"
+      "  if (CFDataGetLength(tag_data) == sizeof(icc_XYZ_t)) {\n"
+      "    icc_XYZ_t *data = (icc_XYZ_t *)CFDataGetBytePtr(tag_data);\n"
+      "    if (data->sig == 0x205a5958) {\n"
+      "      double X = (int32_t)__builtin_bswap32(data->x) / 65536.0;\n"
+      "      double Y = (int32_t)__builtin_bswap32(data->y) / 65536.0;\n"
+      "      double Z = (int32_t)__builtin_bswap32(data->z) / 65536.0;\n"
+      "      *out_x = X / (X + Y + Z);\n"
+      "      *out_y = Y / (X + Y + Z);\n"
+      "      ok = true;\n"
+      "    }\n"
+      "  }\n"
+      "  CFRelease(tag_data);\n"
+      "  return ok;\n")
+patch(unix, "display-desc-cache",
+      "  struct WMTDisplayDescription *desc_out = params->arg.ptr;\n"
+      "  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);\n"
+      "  if (!profile || !GetDisplayColorGamut(profile, desc_out))\n"
+      "    GetDisplayColorGamut(ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile), desc_out);\n"
+      "  NSScreen *screen = GetNSScreenForDisplayID(display_id);\n"
+      "  if (screen) {\n"
+      "    desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];\n"
+      "    desc_out->maximum_reference_edr_color_component_value =\n"
+      "        [screen maximumReferenceExtendedDynamicRangeColorComponentValue];\n"
+      "    desc_out->maximum_potential_edr_color_component_value =\n"
+      "        [screen maximumPotentialExtendedDynamicRangeColorComponentValue];\n"
+      "  } else {\n"
+      "    desc_out->maximum_edr_color_component_value = 1.0;\n"
+      "    desc_out->maximum_reference_edr_color_component_value = 0.0;\n"
+      "    desc_out->maximum_potential_edr_color_component_value = 1.0;\n"
+      "  }\n"
+      "  return STATUS_SUCCESS;\n",
+      "  struct WMTDisplayDescription *desc_out = params->arg.ptr;\n"
+      "  azur_get_display_gamut(display_id, desc_out);\n"
+      "  @autoreleasepool { /* azur display-desc-cache: the NSScreen objects used to pile up on the calling thread */\n"
+      "    NSScreen *screen = GetNSScreenForDisplayID(display_id);\n"
+      "    if (screen) {\n"
+      "      desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];\n"
+      "      desc_out->maximum_reference_edr_color_component_value =\n"
+      "          [screen maximumReferenceExtendedDynamicRangeColorComponentValue];\n"
+      "      desc_out->maximum_potential_edr_color_component_value =\n"
+      "          [screen maximumPotentialExtendedDynamicRangeColorComponentValue];\n"
+      "    } else {\n"
+      "      desc_out->maximum_edr_color_component_value = 1.0;\n"
+      "      desc_out->maximum_reference_edr_color_component_value = 0.0;\n"
+      "      desc_out->maximum_potential_edr_color_component_value = 1.0;\n"
+      "    }\n"
+      "  }\n"
+      "  return STATUS_SUCCESS;\n")
+patch(unix, "display-desc-cache helper",
+      "static NTSTATUS\n_WMTGetDisplayDescription(void *obj) {\n",
+      "/* azur display-desc-cache: see runtime/patches/dxmt-apply.py in azur-promilia-launcher.\n"
+      " * Unity creates a DXGI output every frame; asking ColorSync for the display profile each time\n"
+      " * costs an XPC round trip on the game's main thread. Keep the gamut of each display for a while. */\n"
+      "#include <os/lock.h>\n"
+      "#include <time.h>\n"
+      "#define AZUR_GAMUT_SIZE offsetof(struct WMTDisplayDescription, maximum_edr_color_component_value)\n"
+      "static struct {\n"
+      "  CGDirectDisplayID display_id;\n"
+      "  bool valid;\n"
+      "  uint64_t time_ns;\n"
+      "  struct WMTDisplayDescription desc;\n"
+      "} azur_gamut_cache[4];\n"
+      "static os_unfair_lock azur_gamut_lock = OS_UNFAIR_LOCK_INIT;\n"
+      "\n"
+      "static void\n"
+      "azur_get_display_gamut(CGDirectDisplayID display_id, struct WMTDisplayDescription *desc_out) {\n"
+      "  static _Atomic int64_t ttl_ms = -1;\n"
+      "  int64_t ttl = atomic_load(&ttl_ms);\n"
+      "  if (ttl < 0) {\n"
+      "    const char *v = getenv(\"DXMT_DISPLAY_DESC_CACHE_MS\");\n"
+      "    ttl = v && *v ? atoll(v) : 0;\n"
+      "    if (ttl < 0) ttl = 0;\n"
+      "    atomic_store(&ttl_ms, ttl);\n"
+      "  }\n"
+      "  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n"
+      "  if (ttl) {\n"
+      "    bool hit = false;\n"
+      "    os_unfair_lock_lock(&azur_gamut_lock);\n"
+      "    for (int i = 0; i < 4; i++) {\n"
+      "      if (azur_gamut_cache[i].valid && azur_gamut_cache[i].display_id == display_id &&\n"
+      "          now - azur_gamut_cache[i].time_ns < (uint64_t)ttl * 1000000) {\n"
+      "        memcpy(desc_out, &azur_gamut_cache[i].desc, AZUR_GAMUT_SIZE);\n"
+      "        hit = true;\n"
+      "        break;\n"
+      "      }\n"
+      "    }\n"
+      "    os_unfair_lock_unlock(&azur_gamut_lock);\n"
+      "    if (hit)\n"
+      "      return;\n"
+      "  }\n"
+      "  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);\n"
+      "  bool ok = profile && GetDisplayColorGamut(profile, desc_out);\n"
+      "  if (profile)\n"
+      "    CFRelease(profile);\n"
+      "  if (!ok) {\n"
+      "    profile = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);\n"
+      "    if (profile) {\n"
+      "      GetDisplayColorGamut(profile, desc_out);\n"
+      "      CFRelease(profile);\n"
+      "    }\n"
+      "  }\n"
+      "  if (!ttl)\n"
+      "    return;\n"
+      "  os_unfair_lock_lock(&azur_gamut_lock);\n"
+      "  int slot = -1; /* this display's entry, else a free one, else the oldest */\n"
+      "  for (int i = 0; i < 4 && slot < 0; i++)\n"
+      "    if (azur_gamut_cache[i].valid && azur_gamut_cache[i].display_id == display_id)\n"
+      "      slot = i;\n"
+      "  for (int i = 0; i < 4 && slot < 0; i++)\n"
+      "    if (!azur_gamut_cache[i].valid)\n"
+      "      slot = i;\n"
+      "  if (slot < 0) {\n"
+      "    slot = 0;\n"
+      "    for (int i = 1; i < 4; i++)\n"
+      "      if (azur_gamut_cache[i].time_ns < azur_gamut_cache[slot].time_ns)\n"
+      "        slot = i;\n"
+      "  }\n"
+      "  azur_gamut_cache[slot].display_id = display_id;\n"
+      "  azur_gamut_cache[slot].valid = true;\n"
+      "  azur_gamut_cache[slot].time_ns = now;\n"
+      "  memcpy(&azur_gamut_cache[slot].desc, desc_out, AZUR_GAMUT_SIZE);\n"
+      "  os_unfair_lock_unlock(&azur_gamut_lock);\n"
+      "}\n"
+      "\n"
+      "static NTSTATUS\n_WMTGetDisplayDescription(void *obj) {\n")
+
+# ---------------------------------------------------------------- 8. dxgi-output-count
+patch("src/dxgi/dxgi_output.cpp", "dxgi-output-count includes",
+      """#include <algorithm>
+#include <numeric>
+""",
+      """#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <format>
+#include <numeric>
+""")
+
+patch("src/dxgi/dxgi_output.cpp", "dxgi-output-count",
+      """      : adapter_(adapter), monitor_(monitor), options_(options) {
+    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()""",
+      """      : adapter_(adapter), monitor_(monitor), options_(options) {
+    {  /* azur dxgi-output-count: see runtime/patches/dxmt-apply.py in azur-promilia-launcher */
+      static const bool pacing_log = [] { const char *v = getenv("DXMT_PACING_LOG"); return v && *v && *v != '0'; }();
+      if (pacing_log) {
+        static std::atomic<uint32_t> created{0};
+        static std::atomic<int64_t> last_ms{0};
+        uint32_t n = ++created;
+        if ((n & 255) == 0) {
+          int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          int64_t prev = last_ms.exchange(now);
+          if (prev)
+            Logger::err(std::format("azur dxgi outputs: {} created, {:.1f}/s", n,
+                                    256000.0 / double(std::max<int64_t>(now - prev, 1))));
+        }
+      }
+    }
+    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()""")
 
 print("all dxmt patches applied")

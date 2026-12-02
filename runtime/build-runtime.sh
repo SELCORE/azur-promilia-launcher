@@ -16,13 +16,20 @@
 #        runtime/build-runtime.sh fetch && runtime/build-runtime.sh configure \
 #          && runtime/build-runtime.sh repack-server <runtime .tar.xz>   (only wineserver changed)
 #        runtime/build-runtime.sh repack-files <runtime .tar.xz> <file>...  (only these files changed)
+#        VARIANT=lite runtime/build-runtime.sh overlay <runtime .tar.xz> <file>...
+#          (an engine for the launcher's engine picker: only the files that differ from that runtime)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
+#        VARIANT (default none): another engine from the same binaries. The package gets
+#        share/wine/azur-engine.env (runtime/patches/apply.py 12) and "-<variant>" at the end of its name.
+#          lite  low-spec engine: fewer controller reports, plus the two switches of "test"
+#          test  test engine: device reads without the memory lock, display description cache
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p9}"   # bump when runtime/patches changes
+PATCH_REV="${PATCH_REV:-p11}"   # bump when runtime/patches changes
+VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 SRC_URL="https://media.codeweavers.com/pub/crossover/source/crossover-sources-${CX_VER}.tar.gz"
@@ -38,6 +45,7 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # configure/libtool break on paths with spaces (e.g. ~/Library/Application Support).
 case "$WORK" in *" "*) die "WORK must not contain spaces: $WORK (try WORK=\$HOME/azur-runtime-build)";; esac
+case "$VARIANT" in ""|lite|test) ;; *) die "unknown VARIANT: $VARIANT (leave it empty or use lite or test)";; esac
 
 # Download with resume and retries; keeps a .part file until complete. Extra URLs are mirrors.
 fetch_url() { # out url [mirror...]
@@ -292,7 +300,7 @@ cmd_repack_server() {
 #   dxmt/<arch>/<file>  from $WORK/dxmt-install (run 'dxmt' first)
 #   dlls/<dir>/<file>   Wine module built from the patched source (run 'fetch' and 'configure' first)
 cmd_repack_files() {
-  local base="${1:?usage: repack-files <runtime .tar.xz> <file>...}" f src dst minos wine_mod=""; shift
+  local base="${1:?usage: repack-files <runtime .tar.xz> <file>...}" f src dst minos wine_mod="" replaced=(); shift
   [ $# -gt 0 ] || die "name the files to replace"
   for f in "$@"; do
     case "$f" in dlls/*) wine_mod=1 ;; dxmt/*) ;; *) die "unknown file $f (dxmt/<arch>/<file> or dlls/<dir>/<file>)" ;; esac
@@ -325,19 +333,77 @@ cmd_repack_files() {
     [ -f "$dst" ] || die "${dst#$DIST/} is not in $base"
     cp -f "$src" "$dst"
     echo "replaced ${dst#$DIST/}"
+    replaced+=("wine/${dst#$DIST/}")
   done
-  cmd_package
+  if [ -n "${OVERLAY_ONLY:-}" ]; then
+    [ -n "$VARIANT" ] || die "overlay needs VARIANT (lite or test)"
+    write_engine_defaults; write_sources
+    pack_overlay "${replaced[@]}"
+  else
+    cmd_package
+  fi
+}
+
+# overlay <runtime .tar.xz> <file>...: like repack-files, but packs only what differs from that
+# runtime (the replaced files, share/wine/azur-engine.env and SOURCES.txt). The launcher's engine
+# picker puts these on top of the standard runtime. Packing again changes the checksum (file times).
+cmd_overlay() { OVERLAY_ONLY=1 cmd_repack_files "$@"; }
+
+pack_overlay() { # <path under dist>...
+  local name="azur-engine-overlay-${PATCH_REV}-${VARIANT}" out="$WORK/out"
+  mkdir -p "$out"
+  say "Packing $name.tar.xz"
+  (cd "$WORK/dist" && tar -cJf "$out/$name.tar.xz" "$@" wine/share/wine/azur-engine.env wine/SOURCES.txt)
+  (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
+  ls -la "$out/$name.tar.xz"; cat "$out/$name.tar.xz.sha256"
+}
+
+# The other engines are the same build with other defaults (runtime/patches/apply.py 12).
+write_engine_defaults() {
+  local f="$DIST/share/wine/azur-engine.env"
+  rm -f "$f"
+  case "$VARIANT" in
+    lite) cat > "$f" <<'EOF'
+# Azur Promilia Launcher: defaults of the low-spec engine (runtime/build-runtime.sh, VARIANT=lite).
+# Every Wine process sets these at startup unless the variable is already set.
+# Controller input: pass on at most 100 reports a second (a DualSense sends 250).
+WINE_AZUR_HID_MAX_HZ=100
+# Device reads do not hold the memory lock across the round trip to wineserver.
+WINE_AZUR_VIRTUAL_BOUNCE=1
+# Keep the display's colour description for 2 s instead of asking macOS every time.
+DXMT_DISPLAY_DESC_CACHE_MS=2000
+EOF
+      ;;
+    test) cat > "$f" <<'EOF'
+# Azur Promilia Launcher: defaults of the test engine (runtime/build-runtime.sh, VARIANT=test).
+# Every Wine process sets these at startup unless the variable is already set.
+# Device reads do not hold the memory lock across the round trip to wineserver.
+WINE_AZUR_VIRTUAL_BOUNCE=1
+# Keep the display's colour description for 2 s instead of asking macOS every time.
+DXMT_DISPLAY_DESC_CACHE_MS=2000
+EOF
+      ;;
+  esac
 }
 
 cmd_package() {
   [ -x "$DIST/bin/wine" ] || die "run build first"
-  local name="azur-runtime-cx${CX_VER}-dxmt${DXMT_VER#v}-${PATCH_REV}" out="$WORK/out"
+  local name="azur-runtime-cx${CX_VER}-dxmt${DXMT_VER#v}-${PATCH_REV}${VARIANT:+-$VARIANT}" out="$WORK/out"
   mkdir -p "$out"
+  write_engine_defaults
+  write_sources
+  say "Packing $name.tar.xz"
+  (cd "$WORK/dist" && tar -cJf "$out/$name.tar.xz" wine)
+  (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
+  ls -la "$out"; cat "$out/$name.tar.xz.sha256"
+}
+
+write_sources() {
   cat > "$DIST/SOURCES.txt" <<EOF
 This runtime was built by runtime/build-runtime.sh in https://github.com/SELCORE/azur-promilia-launcher
 
 Wine:  CodeWeavers CrossOver ${CX_VER} source (LGPL-2.1-or-later), with the small patches
-       in runtime/patches/apply.py (revision ${PATCH_REV})
+       in runtime/patches/apply.py (revision ${PATCH_REV}${VARIANT:+, engine variant ${VARIANT}: see share/wine/azur-engine.env})
        ${SRC_URL}
 DXMT:  ${DXMT_VER} by Feifan He for CodeWeavers (LGPL-2.1-or-later)
        https://github.com/3Shain/dxmt/tree/${DXMT_VER}
@@ -348,10 +414,6 @@ Bundled libraries, built from their official source releases by the same script:
 $(printf '%s\n' "$LIB_SOURCES" | awk -F'|' 'NF>=2{print "  "$1": "$2}')
   (GMP, Nettle, GnuTLS: LGPL; FreeType: FreeType License)
 EOF
-  say "Packing $name.tar.xz"
-  (cd "$WORK/dist" && tar -cJf "$out/$name.tar.xz" wine)
-  (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
-  ls -la "$out"; cat "$out/$name.tar.xz.sha256"
 }
 
 case "${1:-all}" in
@@ -359,6 +421,7 @@ case "${1:-all}" in
   bundle) cmd_bundle ;; package) cmd_package ;; dxmt) cmd_dxmt ;; repack) shift; cmd_repack "$@" ;;
   repack-server) shift; cmd_repack_server "$@" ;;
   repack-files) shift; cmd_repack_files "$@" ;;
+  overlay) shift; cmd_overlay "$@" ;;
   all) cmd_deps; cmd_fetch; cmd_configure; cmd_build; cmd_dxmt; cmd_bundle; cmd_package ;;
-  *) sed -n '2,19p' "$0"; exit 1 ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 1 ;;
 esac

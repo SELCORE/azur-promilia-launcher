@@ -80,6 +80,37 @@ Running it again on an already patched tree is fine: patches that are already in
    part, at most 16 are parked, and a parked handle behaves as closed: every entry point that could
    use it (release, query, the waits, duplicate, object info, close) rejects it.
    WINE_AZUR_SEMAPHORE_REUSE=0 turns it off.
+
+10. virtual-lock-bounce (dlls/ntdll/unix/virtual.c)
+   Reads and ioctls on devices (every HID report from a controller, twice: the read and its
+   completion) go to wineserver through virtual_locked_server_call, which holds the process-wide
+   virtual memory mutex for the whole round trip so the reply can be read straight into the caller's
+   buffer. Azur Promilia has three threads reading the controller that way, and meanwhile its main
+   thread waits on that mutex in NtAllocateVirtualMemory/NtFreeVirtualMemory (up to 4% of its
+   samples). Replies of up to 4096 bytes now go to a buffer on the stack first: the mutex is taken
+   only to check the caller's buffer before the call and to copy into it afterwards (with the same
+   write watch handling as before). Larger replies are unchanged. Off unless
+   WINE_AZUR_VIRTUAL_BOUNCE=1 (p10; opt-in since p11, because the one in-game comparison showed
+   no gain: the low-spec engine turns it on, see 12).
+
+11. hid-rate-limit (dlls/winebus.sys/bus_iohid.c)
+   A controller that reports all the time (a DualSense sends 250 reports a second even when
+   nobody touches it) costs a round trip through winedevice, wineserver and the game for every
+   report and every reader in the game: 13% + 10% of an M5 Pro core in wineserver and winedevice
+   with four readers, before the game's own reader threads. WINE_AZUR_HID_MAX_HZ=N (10-1000) passes
+   on at most N input reports a second per device. A report that comes too soon waits, and the
+   newest waiting report is sent when its turn comes (from the IOHID wait loop, so the last state
+   of a controller that goes quiet still arrives, at most 1/N s late); a report with another
+   report ID sends the waiting one first, so nothing gets out of order. Unset or 0: every report
+   is passed on as before (p11).
+
+12. engine-defaults (dlls/ntdll/unix/loader.c)
+   One build, several engines: if <prefix>/share/wine/azur-engine.env exists, every Wine process
+   reads it at startup and sets each NAME=value line as an environment variable unless that
+   variable is already set (so the launcher and the user still win). Lines starting with # are
+   ignored. The standard engine ships without the file; the low-spec engine ships one that turns
+   on the switches meant for Macs with few fast cores (build-runtime.sh, VARIANT=lite).
+   AZUR_NO_ENGINE_DEFAULTS=1 skips the file (p11).
 """
 import os
 import sys
@@ -918,5 +949,267 @@ patch("dlls/ntdll/unix/file.c", "semaphore-reuse set object info",
     switch (info_class)
     {
     case ObjectHandleFlagInformation:""")
+
+# ---------------------------------------------------------------- 10. virtual-lock-bounce
+patch("dlls/ntdll/unix/virtual.c", "virtual-lock-bounce helper",
+      """/***********************************************************************
+ *           virtual_locked_server_call
+ */
+unsigned int virtual_locked_server_call( void *req_ptr )
+{""",
+      """/* azur-promilia-launcher: virtual-lock-bounce (see runtime/patches/apply.py) */
+#define AZUR_BOUNCE_SIZE 4096
+
+static BOOL azur_bounce_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv( "WINE_AZUR_VIRTUAL_BOUNCE" );
+        enabled = (env && env[0] == '1');
+    }
+    return enabled;
+}
+
+/***********************************************************************
+ *           virtual_locked_server_call
+ */
+unsigned int virtual_locked_server_call( void *req_ptr )
+{""")
+patch("dlls/ntdll/unix/virtual.c", "virtual-lock-bounce",
+      """    if (!size) return wine_server_call( req_ptr );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!(ret = check_write_access( addr, size, &has_write_watch )))
+    {
+        ret = server_call_unlocked( req );""",
+      """    if (!size) return wine_server_call( req_ptr );
+
+    if (size <= AZUR_BOUNCE_SIZE && azur_bounce_enabled())  /* azur virtual-lock-bounce */
+    {
+        /* Small reply: read it into a local buffer so the virtual mutex is not held across the
+         * round trip to wineserver, then copy it out under the mutex. */
+        char buffer[AZUR_BOUNCE_SIZE];
+        data_size_t reply_size;
+        unsigned int status;
+
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        ret = check_write_access( addr, size, &has_write_watch );
+        if (!ret && has_write_watch) mprotect_range( addr, size, 0, 0 );  /* watches back on until the copy */
+        mutex_unlock( &virtual_mutex );  /* signals stay blocked for the server call */
+        if (ret)
+        {
+            memset( &req->u.reply, 0, sizeof(req->u.reply) );
+            pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+            return ret;
+        }
+        req->reply_data = buffer;
+        ret = server_call_unlocked( req );
+        req->reply_data = addr;
+        if ((reply_size = wine_server_reply_size( req )))
+        {
+            has_write_watch = FALSE;
+            mutex_lock( &virtual_mutex );
+            if (!(status = check_write_access( addr, size, &has_write_watch )))
+            {
+                memcpy( addr, buffer, reply_size );
+                if (has_write_watch) update_write_watches( addr, size, reply_size );
+            }
+            else ret = status;  /* the buffer was unmapped or protected during the call */
+            mutex_unlock( &virtual_mutex );
+        }
+        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+        return ret;
+    }
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!(ret = check_write_access( addr, size, &has_write_watch )))
+    {
+        ret = server_call_unlocked( req );""")
+
+# ---------------------------------------------------------------- 11. hid-rate-limit
+patch("dlls/winebus.sys/bus_iohid.c", "hid-rate-limit state",
+      """struct iohid_device
+{
+    struct unix_device unix_device;
+    IOHIDDeviceRef device;
+    uint8_t *buffer;
+};""",
+      """struct iohid_device
+{
+    struct unix_device unix_device;
+    IOHIDDeviceRef device;
+    uint8_t *buffer;
+    /* azur hid-rate-limit: the newest input report that is waiting for its turn */
+    uint8_t *azur_pending;
+    CFIndex azur_pending_len, azur_pending_cap;
+    uint32_t azur_pending_id;
+    uint64_t azur_last_ns;
+};""")
+
+patch("dlls/winebus.sys/bus_iohid.c", "hid-rate-limit",
+      """static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+        IOReturn result, void *sender, IOHIDReportType type,
+        uint32_t reportID, uint8_t *report, CFIndex report_length)
+{
+    struct unix_device *iface = (struct unix_device *)context;
+    bus_event_queue_input_report(&event_queue, iface, report, report_length);
+}""",
+      """/* azur-promilia-launcher: hid-rate-limit (see runtime/patches/apply.py) */
+#include <time.h>
+
+static uint64_t azur_report_interval_ns(void)
+{
+    static int64_t interval = -1;
+
+    if (interval < 0)
+    {
+        const char *env = getenv("WINE_AZUR_HID_MAX_HZ");
+        int hz = env ? atoi(env) : 0;
+        interval = (hz >= 10 && hz <= 1000) ? 1000000000ll / hz : 0;
+    }
+    return interval;
+}
+
+/* send the waiting reports whose turn has come (IOHID thread, iohid_cs held) */
+static void azur_flush_pending_reports(void)
+{
+    uint64_t interval = azur_report_interval_ns(), now;
+    struct iohid_device *impl;
+
+    if (!interval) return;
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
+    {
+        if (!impl->azur_pending_len || now - impl->azur_last_ns < interval) continue;
+        bus_event_queue_input_report(&event_queue, &impl->unix_device, impl->azur_pending, impl->azur_pending_len);
+        impl->azur_pending_len = 0;
+        impl->azur_last_ns = now;
+    }
+}
+
+/* seconds until the earliest waiting report is due (IOHID thread, iohid_cs held) */
+static double azur_next_flush_delay(void)
+{
+    uint64_t interval = azur_report_interval_ns(), now, due, soonest = ~(uint64_t)0;
+    struct iohid_device *impl;
+
+    if (!interval) return 10;
+    LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
+    {
+        if (!impl->azur_pending_len) continue;
+        due = impl->azur_last_ns + interval;
+        if (due < soonest) soonest = due;
+    }
+    if (soonest == ~(uint64_t)0) return 10;
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return soonest > now ? (soonest - now) / 1e9 : 0;
+}
+
+static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+        IOReturn result, void *sender, IOHIDReportType type,
+        uint32_t reportID, uint8_t *report, CFIndex report_length)
+{
+    struct unix_device *iface = (struct unix_device *)context;
+    struct iohid_device *impl = impl_from_unix_device(iface);
+    uint64_t interval = azur_report_interval_ns(), now;
+
+    if (interval && impl->azur_pending && report_length > 0 && report_length <= impl->azur_pending_cap)
+    {
+        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (impl->azur_pending_len && impl->azur_pending_id != reportID)
+        {
+            /* another kind of report: the waiting one goes out first, in order */
+            bus_event_queue_input_report(&event_queue, iface, impl->azur_pending, impl->azur_pending_len);
+            impl->azur_pending_len = 0;
+            impl->azur_last_ns = now;
+        }
+        if (now - impl->azur_last_ns < interval)
+        {
+            /* too soon: keep only the newest; azur_flush_pending_reports sends it when it is due */
+            memcpy(impl->azur_pending, report, report_length);
+            impl->azur_pending_len = report_length;
+            impl->azur_pending_id = reportID;
+            return;
+        }
+        impl->azur_pending_len = 0;
+        impl->azur_last_ns = now;
+    }
+    bus_event_queue_input_report(&event_queue, iface, report, report_length);
+}""")
+
+patch("dlls/winebus.sys/bus_iohid.c", "hid-rate-limit buffer",
+      """    impl->buffer = malloc(length);
+
+    IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);""",
+      """    impl->buffer = malloc(length);
+    impl->azur_pending = malloc(length);  /* azur hid-rate-limit (never freed, like buffer) */
+    impl->azur_pending_cap = impl->azur_pending ? length : 0;
+    impl->azur_pending_len = 0;
+    impl->azur_last_ns = 0;
+
+    IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);""")
+
+patch("dlls/winebus.sys/bus_iohid.c", "hid-rate-limit flush",
+      """        pthread_mutex_lock(&iohid_cs);
+        ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, TRUE);
+        pthread_mutex_unlock(&iohid_cs);""",
+      """        pthread_mutex_lock(&iohid_cs);
+        ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, azur_next_flush_delay(), TRUE);
+        azur_flush_pending_reports();  /* azur hid-rate-limit */
+        pthread_mutex_unlock(&iohid_cs);""")
+
+# ---------------------------------------------------------------- 12. engine-defaults
+patch("dlls/ntdll/unix/loader.c", "engine-defaults",
+      """/***********************************************************************
+ *           __wine_main
+ *
+ * Main entry point called by the wine loader.
+ */
+DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+{
+    main_argc = argc;
+    main_argv = argv;
+
+    init_paths();
+""",
+      """/* azur-promilia-launcher: engine-defaults (see runtime/patches/apply.py) */
+static void azur_load_engine_defaults(void)
+{
+    char line[512], *path, *eq, *end;
+    FILE *f;
+
+    if (!data_dir || getenv( "AZUR_NO_ENGINE_DEFAULTS" )) return;
+    path = build_path( data_dir, "azur-engine.env" );
+    if ((f = fopen( path, "r" )))
+    {
+        while (fgets( line, sizeof(line), f ))
+        {
+            if (line[0] == '#' || !(eq = strchr( line, '=' )) || eq == line) continue;
+            end = eq + strlen( eq );
+            while (end > eq + 1 && (end[-1] == 10 || end[-1] == 13 || end[-1] == ' ' || end[-1] == 9)) end--;
+            *end = 0;
+            *eq = 0;
+            setenv( line, eq + 1, 0 );  /* whatever the launcher or the user set wins */
+        }
+        fclose( f );
+    }
+    free( path );
+}
+
+/***********************************************************************
+ *           __wine_main
+ *
+ * Main entry point called by the wine loader.
+ */
+DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+{
+    main_argc = argc;
+    main_argv = argv;
+
+    init_paths();
+    azur_load_engine_defaults();
+""")
 
 print("all patches applied")
