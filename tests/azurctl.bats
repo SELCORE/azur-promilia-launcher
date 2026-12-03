@@ -10,6 +10,7 @@ setup() {
   TMP="$(mktemp -d)"
   export AZUR_HOME="$TMP/Azur Promilia Launcher"
   export AZUR_NO_DETACH=1
+  export AZUR_DISPLAY_HZ=0   # 화면 주사율은 모르는 것으로 (테스트하는 맥의 화면에 따라 결과가 달라지지 않게)
   mkdir -p "$AZUR_HOME"
 }
 
@@ -63,6 +64,10 @@ az_fake() {
     RUNTIME_SHA256="$(sha_of "$RT")"
     f="$APP_HOME/cache/azur-engine-overlay-$ENGINE_LITE_REV.tar.xz"; [ -f "$f" ] && ENGINE_LITE_SHA256="$(sha_of "$f")"
     f="$APP_HOME/cache/azur-engine-overlay-$ENGINE_TEST_REV.tar.xz"; [ -f "$f" ] && ENGINE_TEST_SHA256="$(sha_of "$f")"
+    for f in "$APP_HOME/cache/azur-engine-overlay-$ENGINE_DXMT_REV.tar.xz" "$ENGINE_LOCAL_DIR/azur-engine-overlay-$ENGINE_DXMT_REV.tar.xz"; do
+      [ -f "$f" ] && ENGINE_DXMT_SHA256="$(sha_of "$f")"
+    done
+    ENGINE_DXMT_URL_BASE="$ENGINE_URL_BASE"
     ENGINE_URL_BASE="file://$AZUR_HOME/no-such-folder"
     "$@"' _ "$@"
 }
@@ -395,7 +400,7 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
 @test "engine: 런타임 이름과 엔진 꾸러미의 기본 런타임이 맞아요 (런타임을 올리면 꾸러미도 새로 만들거나 비워야 해요)" {
   run lib eval '[ -z "$ENGINE_LITE_SHA256$ENGINE_TEST_SHA256" ] || [ "$ENGINE_BASE" = "$RUNTIME_NAME" ]'
   [ "$status" -eq 0 ]
-  [ "$(lib engine_available)" = "lite test" ]
+  [ "$(lib engine_available)" = "lite test dxmt" ]
 }
 
 @test "engine lite: 기본 엔진 파일을 지우고 저사양을 깔아도 런타임 검사를 통과하고, default로 원래대로 돌아와요" {
@@ -590,4 +595,241 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   "$AZ" set engine lite
   run recommend_as "MacBook Air" "Apple M2" 4 8
   [[ "$output" != *"저사양 엔진을 골라"* ]] || false
+}
+
+@test "fit_fps: 60Hz 화면에서는 40 대신 30, 120Hz에서는 40, 주사율을 모르면 그대로" {
+  [ "$(lib fit_fps 40 60)" = 30 ]
+  [ "$(lib fit_fps 40 120)" = 40 ]
+  [ "$(lib fit_fps 40 144)" = 36 ]
+  [ "$(lib fit_fps 30 60)" = 30 ]
+  [ "$(lib fit_fps 30 120)" = 30 ]
+  [ "$(lib fit_fps 40 0)" = 40 ]
+  [ "$(lib fit_fps 40 50)" = 30 ]
+  [ "$(AZUR_DISPLAY_HZ=60 lib display_hz)" = 60 ]
+  [ "$(AZUR_DISPLAY_HZ=abc lib display_hz)" = 0 ]
+  [ "$(AZUR_DISPLAY_HZ=5 lib display_hz)" = 0 ]
+}
+
+@test "recommend: 고성능 코어 4개 이하 맥은 60Hz 화면이면 30, 120Hz 화면이면 40으로 고정해요" {
+  AZUR_DISPLAY_HZ=60 run recommend_as "Mac mini" "Apple M2" 4
+  [[ "$output" == *"fps=30"* ]] || false
+  [[ "$output" == *"60Hz"* ]] || false
+  AZUR_DISPLAY_HZ=120 run recommend_as "MacBook Pro" "Apple M3" 4
+  [[ "$output" == *"fps=40"* ]] || false
+  AZUR_DISPLAY_HZ=60 run recommend_as "MacBook Air" "Apple M2" 4
+  [[ "$output" == *"fps=30"* ]] || false
+}
+
+@test "저사양 엔진: 화면 주사율보다 많이 그리지 않아요 (직접 정한 값과 기본 엔진은 그대로)" {
+  env_wine
+  export AZUR_DISPLAY_HZ=60
+  "$AZ" set battery_fps 0
+  run launch_env
+  [[ "$output" == *"DXMT_CONFIG="$'\n'* ]] || false          # 기본 엔진: 상한 없음
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  run launch_env
+  [[ "$output" == *"DXMT_CONFIG=d3d11.preferredMaxFrameRate=60;"* ]] || false
+  AZUR_DISPLAY_HZ=120 run launch_env
+  [[ "$output" == *"DXMT_CONFIG=d3d11.preferredMaxFrameRate=120;"* ]] || false
+  AZUR_DISPLAY_HZ=0 run launch_env
+  [[ "$output" == *"DXMT_CONFIG="$'\n'* ]] || false          # 주사율을 모르면 상한 없음
+  "$AZ" set custom_fps 1; "$AZ" set fps 30
+  run launch_env
+  [[ "$output" == *"DXMT_CONFIG=d3d11.preferredMaxFrameRate=30;"* ]] || false
+}
+
+@test "저사양 엔진: 컨트롤러 보고서를 화면 주사율만큼만 넘겨요 (최소 60, 직접 정한 값과 기본 엔진은 그대로)" {
+  env_wine
+  unset WINE_AZUR_HID_MAX_HZ
+  export AZUR_DISPLAY_HZ=120
+  run launch_env
+  [[ "$output" != *"WINE_AZUR_HID_MAX_HZ="* ]] || false     # 기본 엔진: 넘기지 않아요
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  run launch_env
+  [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=120"* ]] || false
+  AZUR_DISPLAY_HZ=60 run launch_env
+  [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=60"* ]] || false
+  AZUR_DISPLAY_HZ=0 run launch_env
+  [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=60"* ]] || false    # 주사율을 모르면 60
+  AZUR_DISPLAY_HZ=48 run launch_env
+  [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=60"* ]] || false
+  WINE_AZUR_HID_MAX_HZ=250 run launch_env
+  [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=250"* ]] || false
+}
+
+@test "감시는 백그라운드 우선순위로 내려가고(효율 코어), Wine을 띄울 때는 되돌려요" {
+  command -v taskpolicy >/dev/null || skip "taskpolicy가 없어요"
+  run lib eval 'ps -o pri= -p $$ | tr -d " "; bg_self; ps -o pri= -p $$ | tr -d " "; sh -c "ps -o pri= -p \$\$" | tr -d " "; ( fg_self; sh -c "ps -o pri= -p \$\$" | tr -d " " ); ps -o pri= -p $$ | tr -d " "'
+  [ "$status" -eq 0 ]
+  local before="${lines[0]}"
+  [ "$before" -gt 4 ] || skip "테스트가 이미 백그라운드 우선순위에서 돌고 있어요 (pri=$before)"
+  [ "${lines[1]}" = 4 ]           # 내린 뒤
+  [ "${lines[2]}" = 4 ]           # 자식도 같이
+  [ "${lines[3]}" -gt 4 ]         # fg_self 한 하위 셸의 자식은 보통 우선순위
+  [ "${lines[4]}" = 4 ]           # 감시 자신은 그대로 낮게
+}
+
+
+@test "다른 Wine에서 뜬 같은 게임은 우리 게임으로 보지 않아요" {
+  # pgrep이 이 런처의 Wine이 아닌 프로세스(여기서는 테스트 셸)를 찾아 줘도 걸러내요
+  mkdir -p "$TMP/bin"
+  printf '#!/bin/sh\necho %s\n' "$$" > "$TMP/bin/pgrep"; chmod +x "$TMP/bin/pgrep"
+  PATH="$TMP/bin:$PATH"
+  run lib our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe'
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  run "$AZ" live
+  [[ "$output" == *"plug=no game=no"* ]] || false
+  run "$AZ" download-status
+  [[ "$output" != *"state=playing"* ]] || false
+}
+
+@test "플레이 시간: 판을 열고 닫아 적고, 전체·오늘·판 수를 알려줘요" {
+  no_pgrep
+  now="$(date +%s)"
+  # 끝난 판 둘 (열흘 전 1시간, 방금 10분) + 감시가 죽어서 남은 판 하나 (5분 뒤까지 봄)
+  printf '%s %s\n' "$((now - 864000))" "$((now - 860400))" > "$AZUR_HOME/playtime.log"
+  run lib play_seen "$((now - 600))"
+  [ -f "$AZUR_HOME/.play-open" ]
+  run lib play_close "$now"
+  [ ! -f "$AZUR_HOME/.play-open" ]
+  [ "$(wc -l < "$AZUR_HOME/playtime.log" | tr -d ' ')" = 2 ]
+  run "$AZ" playtime
+  [[ "$output" == *"total=4200 "* ]] || false
+  [[ "$output" == *"sessions=2 "* ]] || false
+  [[ "$output" == *"last=$now"* ]] || false
+  week="$(echo "$output" | tr ' ' '\n' | sed -n 's/^week=//p')"
+  [ "$week" = 600 ]
+  # 끈 시각이 켠 시각보다 앞이면 적지 않아요
+  run lib play_seen "$now"
+  run lib play_close "$((now - 5))"
+  [ "$(wc -l < "$AZUR_HOME/playtime.log" | tr -d ' ')" = 2 ]
+}
+
+@test "업스케일: 켜면 MetalFX 배수를 DXMT에 넘기고 Retina 모드는 꺼요 (끄면 아무것도 안 넘겨요)" {
+  env_wine
+  export AZUR_DISPLAY_HZ=0
+  "$AZ" set battery_fps 0
+  run launch_env
+  [[ "$output" != *"DXMT_METALFX_SPATIAL_SWAPCHAIN"* ]] || false
+  [[ "$output" != *"metalSpatialUpscaleFactor"* ]] || false
+  "$AZ" set upscale 2
+  run launch_env
+  [[ "$output" == *"DXMT_METALFX_SPATIAL_SWAPCHAIN=1"* ]] || false
+  [[ "$output" == *"DXMT_CONFIG=d3d11.metalSpatialUpscaleFactor=2;"* ]] || false
+  # 주사율 상한과 함께 써도 둘 다 넘겨요
+  "$AZ" set custom_fps 1; "$AZ" set fps 60; "$AZ" set upscale 1.5
+  run launch_env
+  [[ "$output" == *"DXMT_CONFIG=d3d11.preferredMaxFrameRate=60;d3d11.metalSpatialUpscaleFactor=1.5;"* ]] || false
+  # Retina 모드: 업스케일을 켜면 설정이 1이어도 꺼서 넣어요 (apply_settings는 reg_sync의 출력을 버려서 stderr로 봐요)
+  "$AZ" set retina 1
+  run lib eval 'reg_sync() { printf "%s\n" "$@" >&2; }; apply_settings'
+  [[ "$output" == *"RetinaMode|sz|n"* ]] || false
+  "$AZ" set upscale 0
+  run lib eval 'reg_sync() { printf "%s\n" "$@" >&2; }; apply_settings'
+  [[ "$output" == *"RetinaMode|sz|y"* ]] || false
+  run "$AZ" set upscale 3
+  [ "$status" -ne 0 ]
+  run "$AZ" set upscale 1.25
+  [ "$status" -ne 0 ]
+}
+
+@test "engine dxmt: 직접 넣어 둔 꾸러미(engine-packages)가 맞으면 받지 않고 그걸 깔고, default로 원래대로 돌아와요" {
+  fake_engine_home
+  local w="$AZUR_HOME/wine" so="lib/wine/x86_64-unix/winemetal.so" rev pkg
+  rev="$(lib eval 'echo "$ENGINE_DXMT_REV"')"; pkg="azur-engine-overlay-$rev.tar.xz"
+  cp "$w/.azur-manifest" "$TMP/manifest.before"
+  # 꾸러미가 어디에도 없으면 받을 크기를 알려 주고, 받는 곳이 없으니 바꾸지 못하고 기본 그대로예요
+  run az_fake cmd_engine_plan dxmt
+  [[ "$output" == "download=$(lib eval 'echo "$ENGINE_DXMT_BYTES"') "* ]] || false
+  run az_fake cmd_engine dxmt
+  [ "$status" -ne 0 ]
+  [ "$(cat "$w/$so")" = "metal" ]
+  [ "$("$AZ" get engine)" = "default" ]
+  # 꾸러미를 cache가 아니라 engine-packages에 둬요
+  fake_overlay dxmt "dxmt-dev-metal"
+  mkdir -p "$AZUR_HOME/engine-packages"
+  mv "$AZUR_HOME/cache/$pkg" "$AZUR_HOME/engine-packages/$pkg"
+  # 체크섬이 다른 파일은 쓰지 않아요 (진짜 체크섬과 견주면 가짜 꾸러미는 안 맞아요)
+  run lib cmd_engine_plan dxmt
+  [[ "$output" == "download=$(lib eval 'echo "$ENGINE_DXMT_BYTES"') "* ]] || false
+  run az_fake cmd_engine_plan dxmt
+  [[ "$output" == "download=0 "* ]] || false
+  run az_fake cmd_engine dxmt
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DXMT 개발판"* ]] || false
+  [ "$(cat "$w/$so")" = "dxmt-dev-metal" ]
+  [ "$(head -1 "$w/.azur-engine")" = "dxmt $rev" ]
+  [ -f "$AZUR_HOME/engine-packages/$pkg" ]      # 넣어 둔 것은 그대로 둬요
+  run az_fake cmd_engine
+  [[ "$output" == "want=dxmt installed=dxmt "* ]] || false
+  [[ "$output" == *"engines=lite,test,dxmt"* ]] || false
+  run "$AZ" verify-runtime
+  [ "${lines[${#lines[@]}-1]}" = "result=ok" ]
+  run az_fake cmd_engine default
+  [ "$status" -eq 0 ]
+  [ "$(cat "$w/$so")" = "metal" ]
+  cmp "$w/.azur-manifest" "$TMP/manifest.before"
+}
+
+# 가짜 D3DMetal 꾸러미: GPTK처럼 유닉스 쪽 라이브러리가 external 안의 파일을 가리키는 링크예요
+fake_d3dmetal() { # [링크 대상]
+  local st="$TMP/gptk/wine/lib" pkg="$AZUR_HOME/engine-packages/azur-engine-overlay-d3dmetal-9.9.tar.xz"
+  mkdir -p "$st/external" "$st/wine/x86_64-unix" "$st/wine/x86_64-windows" "$AZUR_HOME/engine-packages"
+  echo shared > "$st/external/libd3dshared.dylib"
+  echo d3dm-pe > "$st/wine/x86_64-windows/d3d11.dll"
+  ln -sf "${1:-../../external/libd3dshared.dylib}" "$st/wine/x86_64-unix/d3d11.so"
+  tar -cJf "$pkg" -C "$TMP/gptk" wine
+  printf 'rev=d3dmetal-9.9\nsha256=%s\nbytes=%s\n' "$(shasum -a 256 "$pkg" | awk '{print $1}')" "$(stat -f %z "$pkg")" > "$AZUR_HOME/engine-packages/d3dmetal.info"
+}
+
+@test "engine d3dmetal: 가져온 꾸러미가 있을 때만 고를 수 있고, 링크째로 깔았다가 default로 원래대로 돌아와요" {
+  fake_engine_home
+  local w="$AZUR_HOME/wine"
+  cp "$w/.azur-manifest" "$TMP/manifest.before"
+  ( cd "$w" && find . ! -name '.azur-engine' | sort ) > "$TMP/files.before"
+  [ "$(lib engine_available)" = "lite test dxmt" ]
+  run az_fake cmd_engine d3dmetal
+  [ "$status" -ne 0 ]
+  fake_d3dmetal
+  [ "$(lib engine_available)" = "lite test dxmt d3dmetal" ]
+  run az_fake cmd_engine_plan d3dmetal
+  [[ "$output" == "download=0 "* ]] || false
+  run az_fake cmd_engine d3dmetal
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"D3DMetal (d3dmetal-9.9)"* ]] || false
+  [ -L "$w/lib/wine/x86_64-unix/d3d11.so" ]
+  [ "$(cat "$w/lib/wine/x86_64-unix/d3d11.so")" = "shared" ]
+  grep -q '^L lib/wine/x86_64-unix/d3d11.so$' "$w/.azur-engine"
+  run "$AZ" verify-runtime
+  [ "${lines[${#lines[@]}-1]}" = "result=ok" ]
+  run az_fake cmd_engine default
+  [ "$status" -eq 0 ]
+  [ ! -e "$w/lib/external" ]
+  [ ! -L "$w/lib/wine/x86_64-unix/d3d11.so" ]
+  cmp "$w/.azur-manifest" "$TMP/manifest.before"
+  ( cd "$w" && find . ! -name '.azur-engine' | sort ) | cmp - "$TMP/files.before"
+}
+
+@test "engine d3dmetal: 폴더 밖을 가리키는 링크가 든 꾸러미는 깔지 않고 기본 그대로예요" {
+  fake_engine_home
+  fake_d3dmetal "../../../../../outside"
+  run az_fake cmd_engine d3dmetal
+  [ "$status" -ne 0 ]
+  [ ! -L "$AZUR_HOME/wine/lib/wine/x86_64-unix/d3d11.so" ]
+  [ "$("$AZ" get engine)" = "default" ]
+}
+
+@test "gptk-import: Apple이 서명하지 않은 D3DMetal은 받지 않아요" {
+  fake_engine_home
+  local g="$TMP/fakegptk/redist/lib"
+  mkdir -p "$g/external/D3DMetal.framework/Versions/A/Resources" "$g/wine/x86_64-windows" "$g/wine/x86_64-unix"
+  echo x > "$g/external/D3DMetal.framework/Versions/A/D3DMetal"; echo x > "$g/external/libd3dshared.dylib"
+  for f in d3d11 dxgi; do echo x > "$g/wine/x86_64-windows/$f.dll"; echo x > "$g/wine/x86_64-unix/$f.so"; done
+  run "$AZ" gptk-import "$TMP/fakegptk"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Apple이 서명한 D3DMetal이 아니에요"* ]] || false
+  [ ! -e "$AZUR_HOME/engine-packages/d3dmetal.info" ]
+  run "$AZ" gptk-import "$TMP/no-such"
+  [ "$status" -ne 0 ]
 }

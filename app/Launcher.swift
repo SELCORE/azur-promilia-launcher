@@ -3,6 +3,7 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
+import AVFoundation
 
 @main
 struct AzurLauncherApp: App {
@@ -16,6 +17,10 @@ struct AzurLauncherApp: App {
                     appDelegate.deliver = { [weak model] url in model?.openPlugURL(url) }
                     appDelegate.onScreenshotKey = { [weak model] in model?.takeScreenshot(fromHotKey: true) }
                     appDelegate.onForceQuitKey = { [weak model] in model?.forceQuitGame(fromHotKey: true) }
+                }
+                // 게임 중에는 상태를 덜 자주 확인하니, 런처를 앞으로 가져오면 바로 한 번 확인해요.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    Task { await model.refreshRunning() }
                 }
         }
         .windowResizability(.contentSize)
@@ -127,7 +132,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         InstallLocation.requireApplicationsFolder()
+        Self.publishDisplayHz()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { _ in Self.publishDisplayHz() }
     }
+
+    /// 주 화면의 주사율(MacBook Air는 60, ProMotion은 120). azurctl.sh가 AZUR_DISPLAY_HZ로 받아서,
+    /// 저사양 엔진의 프레임 상한과 권장 설정의 FPS 고정값을 화면에 맞춰요. 모니터를 바꾸면 다시 알려 줘요.
+    static var displayHz: Int { (NSScreen.main ?? NSScreen.screens.first)?.maximumFramesPerSecond ?? 0 }
+    static func publishDisplayHz() { setenv("AZUR_DISPLAY_HZ", String(displayHz), 1) }
 
     /// ⌘⇧9(스크린샷)와 ⌃⌥⌘G(게임 강제 종료)를 전역 단축키로 등록해요. 게임이 앞에 있어도 받아요.
     /// (Carbon 단축키라 손쉬운 사용 권한이 필요 없어요. ⌥⇧⌘Q는 macOS의 "바로 로그아웃"이라 피했어요.)
@@ -175,7 +188,12 @@ struct NewsItem: Identifiable {
     let title: String
     let date: Date
 
-    var url: URL? { URL(string: "https://forum.nexon.com/azurpromilia/board_view?thread=\(id)") }
+    /// 공식 홈페이지의 그 글. 예전 포럼 주소(forum.nexon.com)는 이제 이벤트 페이지로 넘어가서 글이 안 열려요.
+    /// 글 번호만 맞으면 어느 게시판 주소로도 열리지만, 위쪽 메뉴 표시가 맞도록 게시판을 골라요.
+    var url: URL? {
+        let section = board.contains("이벤트") ? "event" : board.contains("업데이트") ? "update" : board.contains("공지") ? "notice" : "chronicle"
+        return URL(string: "https://azurpromilia.nexon.com/news/\(section)/\(id)")
+    }
     var shortBoard: String { board == "공지사항" ? "공지" : board }
     var badgeColor: Color {
         if board.contains("공지") { return Color(hex: "#ffd166") }
@@ -195,6 +213,14 @@ final class LauncherModel: ObservableObject {
     @Published var plugRunning = false
     @Published var gameRunning = false
     @Published var gameCPU = 0
+    /// 게임이 쓰는 메모리 (MB)
+    @Published var gameMem = 0
+    /// 맥의 발열 상태 (macOS가 알려주는 4단계)
+    @Published var thermal = ProcessInfo.processInfo.thermalState
+    /// 플레이 시간 (초): 전체, 오늘, 최근 7일. azurctl.sh playtime 이 이 맥의 기록에서 계산해요.
+    @Published var playTotal = 0
+    @Published var playToday = 0
+    @Published var playWeek = 0
     /// 게임시작을 누른 뒤 게임이 켜지기 전: "login"(넥슨 플러그 로그인 중), "ngm"(NGM이 게임을 켜는 중),
     /// "needlogin"(기다려도 로그인이 안 끝남: 넥슨 플러그에서 직접 로그인해야 해요), 아니면 "none"
     @Published var stage = "none"
@@ -239,6 +265,8 @@ final class LauncherModel: ObservableObject {
 
     @Published var metalHud = false
     @Published var retina = false
+    /// 업스케일 (DXMT의 MetalFX Spatial): "0" 끔, "1.5", "2". 켜면 Retina 모드는 스크립트가 꺼요.
+    @Published var upscale = "0"
     /// 자동 HDR (런타임 p8의 DXMT). 밝은 부분을 SDR 흰색의 hdrPeak배까지 넓혀요.
     @Published var hdr = false
     @Published var hdrPeak = "4"
@@ -259,7 +287,7 @@ final class LauncherModel: ObservableObject {
     @Published var quitKey = true
     /// 게임에 알릴 CPU 코어 수 (0 = 전체). azurctl.sh가 WINENCPU로 넘겨요.
     @Published var cpuLimit = 0
-    /// 엔진 (기본 "default" / 저사양 "lite" / 시험 "test"): 고른 것(engine)과 지금 깔린 것(engineInstalled).
+    /// 엔진 (기본 "default" / 저사양 "lite" / 시험 "test" / DXMT 개발판 "dxmt"): 고른 것(engine)과 지금 깔린 것(engineInstalled).
     /// 엔진은 게임과 넥슨 플러그가 모두 꺼져 있을 때만 바꿔요.
     @Published var engine = "default"
     @Published var engineInstalled = "default"
@@ -274,14 +302,20 @@ final class LauncherModel: ObservableObject {
     @Published var engineRuntimeBytes: Double = 0   // 기본 엔진의 파일을 꺼낼 런타임 압축 (받아 둔 것이 없을 때만)
     @Published var engineChanging = false
     @Published var engineError: String?
-    static func engineTitle(_ e: String) -> String { e == "lite" ? "저사양" : e == "test" ? "시험" : "기본" }
+    static func engineTitle(_ e: String) -> String {
+        e == "lite" ? "저사양" : e == "test" ? "시험" : e == "dxmt" ? "DXMT 개발판" : e == "d3dmetal" ? "D3DMetal" : "기본"
+    }
     /// 엔진 설명 (엔진 탭과 엔진 받기 화면이 같이 써요)
     static func engineAbout(_ e: String) -> String {
         switch e {
         case "lite":
-            return "게임이 아니라 Wine 쪽에서 쓰는 CPU를 줄여요. 컨트롤러 입력을 초당 100번까지만 게임에 전달해요(입력이 최대 0.01초 늦어질 수 있어요). M5 Pro에서 컨트롤러를 연결하고 재니 FPS는 그대로였고(75) CPU가 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없어요. 코어가 적은 맥에서 FPS가 오르는지는 아직 확인하지 못했어요."
+            return "게임이 아니라 Wine 쪽에서 쓰는 CPU를 줄여요. 화면 주사율보다 많이 그리지 않고(MacBook Air는 60Hz라 60 FPS까지), 컨트롤러 입력을 초당 100번까지만 게임에 전달해요(입력이 최대 0.01초 늦어질 수 있어요). M5 Pro에서 컨트롤러를 연결하고 재니 FPS는 그대로였고(75) CPU가 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없어요. 코어가 적은 맥에서 FPS가 오르는지는 아직 확인하지 못했어요."
         case "test":
             return "개발 중인 변경 두 가지를 먼저 켜 보는 엔진이에요: 장치를 읽을 때와 화면 정보를 확인할 때 기다리는 시간을 줄여요. 컨트롤러 입력 제한은 없어요. FPS가 오른다는 측정은 아직 없고, 이 엔진만 따로 게임에서 오래 돌려 보지는 못했어요."
+        case "dxmt":
+            return "그래픽 변환기(DXMT)만 정식판 0.80 대신 개발 중인 최신판으로 바꿔요. Wine 쪽은 기본 엔진과 같아요. 0.80 뒤에 들어간 그래픽 쪽 고침이 들어 있어서 맥에 따라 더 잘 돌 수도, 화면이 깨지거나 꺼질 수도 있어요. 시험 창에서만 확인했고 실제 게임에서 오래 돌려 보지는 못했어요. 이상하면 기본으로 돌아오세요."
+        case "d3dmetal":
+            return "그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요. 직접 받은 GPTK 파일을 이 맥에서만 써요. Wine 쪽은 기본 엔진과 같아요. HDR, 업스케일, 프레임 제한 같은 DXMT 기능은 이 엔진에서 듣지 않아요. 시험 창에서만 확인했고 실제 게임에서는 아직 안 돌려 봤어요."
         default:
             return "지금까지 쓰던 엔진이에요. 문제가 생기면 이 엔진으로 돌아오세요."
         }
@@ -303,6 +337,95 @@ final class LauncherModel: ObservableObject {
     /// 넥슨 플러그 게임 화면과 같은 그림 (background, game_logo, game_banner). 넥슨 공개 API에서 받아 이 맥에만 저장해요.
     @Published var art: [String: NSImage] = [:]
     @Published var keyColor = Color(hex: "#21639a")
+    /// 공식 사이트(azurpromilia.jp) 첫 화면 영상. 처음 한 번 공식 사이트에서 받아 cache/art/site에만 둬요 (저장소·릴리스에는 없어요).
+    static let siteVideoURL = "https://webusstatic.yo-star.com/azurpromilia-jp/azurpromilia-jp-official-2026/prod/azurpromiliajpofficial2026/assets/video-DV-GyjAY.mp4"
+    @Published var siteVideo: URL?
+    /// 영상의 첫 장면 (영상을 멈췄을 때, 받는 동안에는 넥슨 플러그 그림)
+    @Published var siteStill: NSImage?
+    var backgroundArt: NSImage? { siteStill ?? art["background"] }
+    var siteArtDir: URL { appHome.appendingPathComponent("cache/art/site") }
+
+    func loadSiteArt() async {
+        let dir = siteArtDir, fm = FileManager.default
+        let video = dir.appendingPathComponent("hero.mp4"), still = dir.appendingPathComponent("hero.jpg")
+        let urlFile = dir.appendingPathComponent("hero.url")
+        func show() async {
+            if !fm.fileExists(atPath: still.path) {
+                let g = AVAssetImageGenerator(asset: AVURLAsset(url: video))
+                g.maximumSize = CGSize(width: 1920, height: 1080)
+                guard let (cg, _) = try? await g.image(at: .zero) else { return }
+                let rep = NSBitmapImageRep(cgImage: cg)
+                try? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])?.write(to: still)
+            }
+            siteStill = NSImage(contentsOf: still)
+            siteVideo = video
+        }
+        // 받아 둔 영상이 있으면 먼저 보여줘요
+        let hadVideo = fm.fileExists(atPath: video.path)
+        if hadVideo { await show() }
+        // 공식 사이트가 영상 파일 이름을 바꾸면 따라가요. 일주일에 한 번 사이트에서 지금 주소를 찾아보고,
+        // 못 찾으면 전에 찾은 주소(없으면 위의 주소)를 그대로 써요.
+        let d = UserDefaults.standard
+        if Date().timeIntervalSince1970 - d.double(forKey: "siteVideoChecked") > 7 * 86400 {
+            if let found = await Self.discoverSiteVideo() { d.set(found, forKey: "siteVideoFound") }
+            d.set(Date().timeIntervalSince1970, forKey: "siteVideoChecked")
+        }
+        let wanted = d.string(forKey: "siteVideoFound") ?? Self.siteVideoURL
+        if hadVideo && (try? String(contentsOf: urlFile, encoding: .utf8)) == wanted { return }
+        // 새 주소에서 못 받으면 받아 둔 영상을 그대로 써요 (지우지 않아요)
+        guard let tmp = await Self.downloadVideo(wanted) else { return }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        siteVideo = nil   // 재생 중인 파일을 바꾸기 전에 내려요
+        try? fm.removeItem(at: video)
+        try? fm.removeItem(at: still)
+        guard (try? fm.moveItem(at: tmp, to: video)) != nil else { return }
+        try? wanted.write(to: urlFile, atomically: true, encoding: .utf8)
+        await show()
+    }
+    private static func downloadVideo(_ s: String) async -> URL? {
+        guard let u = URL(string: s), let (tmp, resp) = try? await URLSession.shared.download(from: u),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              (http.mimeType ?? "").hasPrefix("video/") else { return nil }
+        return tmp
+    }
+
+    /// 공식 사이트 첫 화면이 지금 쓰는 영상 주소를 찾아요. 사이트는 영상 이름을 스크립트 조각 안에 적어 두기 때문에
+    /// 첫 화면 → 스크립트 → 그 스크립트가 부르는 조각 순서로 따라가며 "video-….mp4"를 찾아요 (같은 자산 폴더 안에서만, 최대 120개).
+    static func discoverSiteVideo() async -> String? {
+        func text(_ s: String) async -> String? {
+            guard let u = URL(string: s) else { return nil }
+            var req = URLRequest(url: u, timeoutInterval: 15)
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200, data.count < 4_000_000 else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        func matches(_ pattern: String, _ body: String) -> [String] {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+            return re.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap {
+                Range($0.range, in: body).map { String(body[$0]) }
+            }
+        }
+        guard let page = await text("https://azurpromilia.jp/"),
+              let first = matches(#"https://webusstatic\.yo-star\.com/[A-Za-z0-9_./-]+/assets/[A-Za-z0-9_.-]+\.js"#, page).first,
+              let slash = first.range(of: "/", options: .backwards) else { return nil }
+        let base = String(first[..<slash.upperBound])
+        let videoPattern = NSRegularExpression.escapedPattern(for: base) + #"video-[A-Za-z0-9_-]+\.mp4"#
+        var queue = matches(NSRegularExpression.escapedPattern(for: base) + #"[A-Za-z0-9_.-]+\.js"#, page)
+        var seen = Set(queue), fetched = 0
+        while !queue.isEmpty, fetched < 120 {
+            // 첫 화면 조각(Index-…)을 먼저 봐요. 영상 이름이 거기 있어요.
+            let i = queue.firstIndex { $0.dropFirst(base.count).hasPrefix("Index-") } ?? 0
+            let u = queue.remove(at: i)
+            fetched += 1
+            guard let body = await text(u) else { continue }
+            if let v = matches(videoPattern, body).first { return v }
+            for name in matches(#"[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.js"#, body) where seen.insert(base + name).inserted {
+                queue.append(base + name)
+            }
+        }
+        return nil
+    }
     /// 커뮤니티 고정 글 (최신 순)
     @Published var news: [NewsItem] = []
     @Published var newsFailed = false
@@ -363,8 +486,12 @@ final class LauncherModel: ObservableObject {
                 if self.state == .noDrive { await self.refresh(); tick += 1; continue }
                 // 설치 위치를 옮기는 동안에는 상태 확인을 쉬어요 (옮기는 폴더에 파일을 쓰지 않게)
                 if self.busy && self.setupHeading == "설치 위치 옮기기" { continue }
-                await self.refreshRunning()
-                if tick % 3 == 0 { await self.refreshDownload() }   // 다운로드 상태는 15초에 한 번
+                // 게임 중에는 덜 자주 봐요 (상태는 15초, 다운로드는 1분에 한 번). 게임이 켜지고 꺼지는 일은
+                // azurctl.sh의 감시가 따로 챙기고, 런처를 앞으로 가져오면 바로 다시 확인해요.
+                if self.gameRunning && tick % 3 != 0 { tick += 1; continue }
+                await self.refreshRunning(background: true)
+                if tick % (self.gameRunning ? 12 : 3) == 0 { await self.refreshDownload(background: true) }   // 다운로드 상태는 15초에 한 번
+                if tick % 12 == 6 { await self.refreshPlayTime() }   // 플레이 시간은 1분에 한 번
                 if tick % 720 == 719 { await self.loadNews() }      // 소식은 한 시간에 한 번
                 if tick % 4320 == 4319 { await self.checkForUpdate() }   // 새 버전은 6시간에 한 번
                 tick += 1
@@ -372,19 +499,29 @@ final class LauncherModel: ObservableObject {
         }
         Task { await checkForUpdate() }
         Task { await loadArt() }
+        Task { await loadSiteArt() }
+        Task { await refreshPlayTime() }
         Task { await loadNews() }
     }
 
     /// bash로 명령을 실행해요. onLine이 있으면 한 줄씩 넘겨줘요.
     /// - timeout: 이 시간(초)이 지나도 안 끝나면 멈춰요. nil이면 끝날 때까지 기다려요(준비처럼 오래 걸리는 일).
     /// 스크립트가 띄운 Wine/wineserver가 출력 파이프를 물고 있어도, 스크립트가 끝나면 기다리지 않고 돌아와요.
-    nonisolated func shell(_ args: [String], timeout: TimeInterval? = 30,
+    /// - background: 주기적인 상태 확인처럼 급하지 않은 일은 백그라운드 우선순위로 돌려요. 효율 코어에서만 돌아서,
+    ///   고성능 코어가 4개뿐인 맥에서 게임이 쓸 코어를 건드리지 않아요 (이렇게 띄운 것의 자식도 같아요).
+    nonisolated func shell(_ args: [String], timeout: TimeInterval? = 30, background: Bool = false,
                            onLine: (@Sendable (String) -> Void)? = nil) async -> (Int32, String) {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
                 let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/bash")
-                p.arguments = args
+                let taskpolicy = "/usr/sbin/taskpolicy"
+                if background, FileManager.default.isExecutableFile(atPath: taskpolicy) {
+                    p.executableURL = URL(fileURLWithPath: taskpolicy)
+                    p.arguments = ["-b", "/bin/bash"] + args
+                } else {
+                    p.executableURL = URL(fileURLWithPath: "/bin/bash")
+                    p.arguments = args
+                }
                 p.standardInput = FileHandle.nullDevice
                 let pipe = Pipe()
                 p.standardOutput = pipe
@@ -430,6 +567,11 @@ final class LauncherModel: ObservableObject {
 
     func ctlRun(_ args: String..., timeout: TimeInterval? = 30) async -> (Int32, String) {
         await shell([ctl] + args, timeout: timeout)
+    }
+
+    /// 주기적인 상태 확인용: 백그라운드 우선순위로 돌려요.
+    func ctlPoll(_ args: String...) async -> (Int32, String) {
+        await shell([ctl] + args, timeout: 30, background: true)
     }
 
     func refresh() async {
@@ -546,8 +688,8 @@ final class LauncherModel: ObservableObject {
         return t.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    func refreshRunning() async {
-        let (_, r) = await ctlRun("live")
+    func refreshRunning(background: Bool = false) async {
+        let (_, r) = background ? await ctlPoll("live") : await ctlRun("live")
         var kv: [String: String] = [:]
         for part in r.split(whereSeparator: { $0 == " " || $0.isNewline }) {
             let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
@@ -562,6 +704,8 @@ final class LauncherModel: ObservableObject {
         semReuseAutoOff = kv["semoff"] == "yes"
         compilingShaders = gameRunning && kv["shaders"] == "yes"
         gameCPU = Int(kv["game_cpu"] ?? "0") ?? 0
+        gameMem = Int(kv["game_mem"] ?? "0") ?? 0
+        thermal = ProcessInfo.processInfo.thermalState
         onBattery = kv["battery"] == "yes"
         stage = kv["stage"] ?? "none"
         playAge = Int(kv["play_age"] ?? "0") ?? 0
@@ -570,9 +714,9 @@ final class LauncherModel: ObservableObject {
         stale = staleCount >= 2 && !acting
     }
 
-    func refreshDownload() async {
+    func refreshDownload(background: Bool = false) async {
         guard state == .ready else { return }
-        let (_, out) = await ctlRun("download-status")
+        let (_, out) = background ? await ctlPoll("download-status") : await ctlRun("download-status")
         for part in out.split(whereSeparator: { $0 == " " || $0.isNewline }) {
             let kv = part.split(separator: "=", maxSplits: 1).map(String.init)
             guard kv.count == 2 else { continue }
@@ -752,6 +896,7 @@ final class LauncherModel: ObservableObject {
         }
         metalHud = kv["metal_hud"] == "1"
         retina = kv["retina"] == "1"
+        upscale = ["1.5", "2"].contains(kv["upscale"] ?? "") ? kv["upscale"]! : "0"
         hdr = kv["hdr"] == "1"
         hdrPeak = kv["hdr_peak"] ?? "4"
         leftCmdCtrl = kv["left_cmd_ctrl"] == "1"
@@ -838,6 +983,26 @@ final class LauncherModel: ObservableObject {
             } else {
                 changeEngine(to)
             }
+        }
+    }
+
+    /// 직접 받은 GPTK(디스크 이미지)에서 D3DMetal 엔진 꾸러미를 만들어요. 파일은 이 맥의 런처 데이터 폴더에만 둬요.
+    func importGPTK(_ url: URL) {
+        guard !busy else { return }
+        busy = true
+        progress = "D3DMetal 엔진을 만드는 중…"
+        Task {
+            let (status, out) = await ctlRun("gptk-import", url.path, timeout: 600)
+            let lines = out.split(whereSeparator: \.isNewline).map(String.init)
+            if status != 0 {
+                errorText = lines.last(where: { $0.hasPrefix("오류:") || $0.hasPrefix("주의:") }) ?? "GPTK를 가져오지 못했어요."
+            } else {
+                errorText = nil
+                notice = lines.first(where: { $0.hasPrefix("D3DMetal") }) ?? "D3DMetal 엔진을 만들었어요."
+            }
+            busy = false
+            progress = ""
+            await loadSettings()
         }
     }
 
@@ -1012,9 +1177,49 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    var thermalLabel: String {
+        switch thermal {
+        case .nominal: return "정상"
+        case .fair: return "조금 높음"
+        case .serious: return "높음"
+        case .critical: return "매우 높음"
+        @unknown default: return "모름"
+        }
+    }
+    /// 발열이 높아서 맥이 성능을 낮추는 중이에요 (게임이 끊길 수 있어요)
+    var throttling: Bool { thermal == .serious || thermal == .critical }
+
+    func refreshPlayTime() async {
+        let (rc, r) = await ctlPoll("playtime")
+        guard rc == 0 else { return }
+        var kv: [String: Int] = [:]
+        for part in r.split(whereSeparator: { $0 == " " || $0.isNewline }) {
+            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
+            if pair.count == 2 { kv[pair[0]] = Int(pair[1]) }
+        }
+        playTotal = kv["total"] ?? 0; playToday = kv["today"] ?? 0; playWeek = kv["week"] ?? 0
+    }
+    static func duration(_ sec: Int) -> String {
+        let h = sec / 3600, m = (sec % 3600) / 60
+        return h > 0 ? "\(h)시간 \(m)분" : "\(m)분"
+    }
+    /// "오늘 1시간 20분 · 최근 7일 5시간 3분 · 전체 34시간 10분". 기록이 없으면 nil.
+    var playTimeLine: String? {
+        guard playTotal >= 60 else { return nil }
+        var parts: [String] = []
+        if playToday >= 60 { parts.append("오늘 \(Self.duration(playToday))") }
+        if playWeek >= 60 && playWeek != playToday && playWeek != playTotal { parts.append("최근 7일 \(Self.duration(playWeek))") }
+        parts.append("전체 \(Self.duration(playTotal))")
+        return parts.joined(separator: " · ")
+    }
+
     var statusLine: String {
         var s: String
-        if gameRunning { s = "게임 실행 중 · CPU \(gameCPU)%" }
+        if gameRunning {
+            s = "게임 실행 중 · CPU \(gameCPU)%"
+            if gameMem > 0 { s += String(format: " · 메모리 %.1fGB", Double(gameMem) / 1024) }
+            s += " · 발열 \(thermalLabel)"
+        }
         else if stage == "ngm" { s = "게임 켜는 중 · \(playAge)초" }
         else if stage == "login" { s = "넥슨 플러그 로그인 중 · \(playAge)초" }
         else if stage == "needlogin" { s = "로그인이 필요해요" }
@@ -1308,6 +1513,8 @@ struct ContentView: View {
     @EnvironmentObject var m: LauncherModel
     @State private var showSettings = false
     @State private var newsTab = 0   // 0 전체, 1 공지, 2 이벤트
+    /// 배경 영상을 움직일지 (끄면 첫 장면만 보여줘요)
+    @AppStorage("motionBackground") private var motionBackground = true
 
     static let width: CGFloat = 960
     static let heroHeight: CGFloat = 412   // 제목 줄 아래부터. 그림은 제목 줄 뒤까지 이어져요.
@@ -1370,11 +1577,18 @@ struct ContentView: View {
     var heroArt: some View {
         let h = Self.heroHeight + 40
         return ZStack {
-            if let bg = m.art["background"] {
+            if motionBackground, let v = m.siteVideo {
+                // 공식 사이트 첫 화면 영상. 게임 중이거나 다른 화면이 덮고 있으면 멈춰요.
+                LoopingVideo(url: v, playing: !m.gameRunning && m.state != .needsSetup
+                             && !m.showUpdate && m.engineTarget == nil)
+                    .frame(width: Self.width, height: h)
+                    .clipped()
+            } else if let bg = m.backgroundArt {
+                // 넥슨 그림은 위쪽에 맞춰 짜르고, 공식 사이트 그림은 가운데를 보여줘요.
                 Image(nsImage: bg)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: Self.width, height: h, alignment: .top)
+                    .frame(width: Self.width, height: h, alignment: m.siteStill == nil ? .top : .center)
                     .clipped()
             } else {
                 LinearGradient(colors: [m.keyColor.opacity(0.9), .black], startPoint: .top, endPoint: .bottom)
@@ -1390,7 +1604,8 @@ struct ContentView: View {
         ZStack(alignment: .top) {
             topBar
 
-            Group {
+            // 공식 사이트 그림 위에는 로고를 얹지 않아요 (인물 얼굴을 가려서).
+            if m.siteStill == nil { Group {
                 if let logo = m.art["game_logo"] {
                     Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(width: 340)
                 } else {
@@ -1398,7 +1613,7 @@ struct ContentView: View {
                 }
             }
             .shadow(color: .black.opacity(0.5), radius: 12)
-            .position(x: Self.width * 0.56, y: Self.heroHeight * 0.38)
+            .position(x: Self.width * 0.56, y: Self.heroHeight * 0.38) }
 
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
@@ -1419,7 +1634,7 @@ struct ContentView: View {
             Spacer()
             if m.state == .ready {
                 HStack(spacing: 6) {
-                    Circle().fill(m.gameRunning ? Color.green : (m.running ? Color.blue : Color.gray)).frame(width: 7, height: 7)
+                    Circle().fill(m.gameRunning ? (m.throttling ? Color.orange : Color.green) : (m.running ? Color.blue : Color.gray)).frame(width: 7, height: 7)
                     Text(m.statusLine).font(.system(size: 12, weight: .medium))
                 }
                 .padding(.horizontal, 10).padding(.vertical, 5)
@@ -1776,7 +1991,7 @@ struct ContentView: View {
     /// 처음 준비 화면과 업데이트 화면의 배경: 게임 그림을 창 전체에, 왼쪽 글자 뒤는 더 어둡게
     var fullArtBackground: some View {
         ZStack {
-            if let bg = m.art["background"] {
+            if let bg = m.backgroundArt {
                 Image(nsImage: bg).resizable().aspectRatio(contentMode: .fill)
                     .frame(width: Self.width, height: Self.heroHeight + Self.barHeight + 40).clipped()
             } else {
@@ -2043,6 +2258,12 @@ struct ContentView: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+                if m.state == .ready, let t = m.playTimeLine {
+                    Label(t, systemImage: "clock")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .help("게임을 켜 둔 시간이에요. 이 맥에만 적어 두고 어디에도 보내지 않아요.")
+                }
                 if m.state == .ready {
                     HStack(spacing: 12) {
                         Button(m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그만 열기") {
@@ -2108,7 +2329,7 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 4)
                 Button {
-                    if let u = URL(string: "https://forum.nexon.com/azurpromilia") { NSWorkspace.shared.open(u) }
+                    if let u = URL(string: "https://azurpromilia.nexon.com/news/notice") { NSWorkspace.shared.open(u) }
                 } label: {
                     Text("더보기")
                     .font(.system(size: 11))
@@ -2263,6 +2484,7 @@ struct SettingsPanel: View {
     }
     /// 마지막으로 본 탭 (다음에 설정을 열 때 그 탭으로)
     @AppStorage("settingsTab") private var tab: Tab = .general
+    @AppStorage("motionBackground") private var motionBackground = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2287,7 +2509,7 @@ struct SettingsPanel: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("비공식 런처 · 계정 제재 위험은 본인 책임이에요 · v\(m.appVersion)")
-                        Text("게임 그림과 소식은 넥슨 플러그와 같은 넥슨 공개 API에서 받아 이 맥에만 저장해요.")
+                        Text("게임 그림과 소식은 넥슨 공개 API에서, 배경 영상은 공식 사이트에서 받아 이 맥에만 저장해요.")
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(.black.opacity(0.4))
@@ -2375,6 +2597,9 @@ struct SettingsPanel: View {
             line
             row("스크린샷 단축키 ⌘⇧9", "게임 화면만 사진 › Azur Promilia 폴더에 저장해요. 처음 한 번 화면 기록 권한을 물어요.",
                 $m.screenshotKey) { m.save("screenshot_key", $0) }
+            line
+            row("움직이는 배경", "공식 사이트 첫 화면 영상을 배경으로 틀어요. 게임 중에는 멈춰요. 끄면 첫 장면만 보여줘요.",
+                $motionBackground) { _ in }
         }
 
         section("버전") {
@@ -2507,8 +2732,13 @@ struct SettingsPanel: View {
         section("화면") {
             // 해상도 직접 정하기는 뺐어요: 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
             // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
-            row("Retina 모드", "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
-                $m.retina, restart: true) { m.save("retina", $0) }
+            row("Retina 모드", m.upscale != "0"
+                    ? "업스케일을 켜 둬서 꺼져 있어요. 게임은 화면 크기(포인트)로 그리고 업스케일이 키워서 내보내요."
+                    : "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
+                Binding(get: { m.retina && m.upscale == "0" }, set: { m.retina = $0 }), restart: true) { m.save("retina", $0) }
+                .disabled(m.upscale != "0")
+            line
+            upscaleRow
             line
             hdrRow
             line
@@ -2544,7 +2774,8 @@ struct SettingsPanel: View {
                          : m.engineInstalled == "stale" ? "예전 꾸러미 (엔진을 다시 골라 주세요)"
                          : "\(LauncherModel.engineTitle(m.engineInstalled))\(m.engineRevs[m.engineInstalled].map { " · \($0)" } ?? "")")
                 infoLine("Wine", "11.0 · CrossOver 26.3 소스로 빌드")
-                infoLine("그래픽", "DXMT v0.80 · DirectX 11 → Metal")
+                infoLine("그래픽", m.engineInstalled == "d3dmetal" ? "D3DMetal (Apple GPTK) · DirectX 11 → Metal"
+                         : m.engineInstalled == "dxmt" ? "DXMT 개발판 · DirectX 11 → Metal" : "DXMT v0.80 · DirectX 11 → Metal")
                 infoLine("CPU", "Rosetta 2 · 인텔용 게임 코드를 번역해요")
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
@@ -2575,7 +2806,7 @@ struct SettingsPanel: View {
         }
     }
 
-    /// 엔진 고르기: 기본 / 저사양 / 시험. 바꾸면 전에 쓰던 엔진의 파일을 지우고 새 엔진의 파일을 깔아요.
+    /// 엔진 고르기: 기본 / 저사양 / 시험 / DXMT 개발판 / D3DMetal(직접 받은 GPTK를 가져왔을 때만). 바꾸면 전에 쓰던 엔진의 파일을 지우고 새 엔진의 파일을 깔아요.
     /// 받을 파일이 있으면 엔진 받기 화면이 떠요. 저사양 맥에는 저사양 엔진을 권하기만 해요.
     var engineRow: some View {
         let recommendLite = m.engineRecommend == "lite" && m.engineChoices.contains("lite")
@@ -2617,8 +2848,35 @@ struct SettingsPanel: View {
                 }
             }
             .padding(.top, 2)
+            gptkRow
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    /// D3DMetal은 런처가 받아 주지 않아요. Apple 개발자 사이트에서 직접 받은 디스크 이미지를 고르면 엔진으로 만들어요.
+    var gptkRow: some View {
+        let have = m.engineChoices.contains("d3dmetal")
+        return HStack(alignment: .top, spacing: 8) {
+            engineNote(have
+                ? "D3DMetal\(m.engineRevs["d3dmetal"].map { " (\($0.replacingOccurrences(of: "d3dmetal-", with: ""))" + ")" } ?? "")을 가져왔어요. 다른 버전으로 바꾸려면 디스크 이미지를 다시 골라 주세요."
+                : "D3DMetal 엔진을 쓰려면 Apple 개발자 사이트에서 Evaluation environment for Windows games 디스크 이미지를 받아서 골라 주세요.")
+            Spacer(minLength: 8)
+            Button(have ? "다른 GPTK 고르기…" : "GPTK 고르기…") { pickGPTK() }
+                .controlSize(.small)
+                .disabled(m.busy || m.state != .ready || m.running)
+        }
+        .padding(.top, 4)
+    }
+
+    func pickGPTK() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true     // 이미 열어 둔 볼륨을 골라도 돼요
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "가져오기"
+        panel.message = "Apple에서 받은 Evaluation environment for Windows games 디스크 이미지(.dmg)를 골라 주세요."
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        if panel.runModal() == .OK, let url = panel.url { m.importGPTK(url) }
     }
 
     func engineNote(_ text: String) -> some View {
@@ -2885,9 +3143,25 @@ struct SettingsPanel: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
+    var upscaleRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            label("업스케일 (MetalFX, 베타)",
+                  "게임이 그린 화면을 고른 배수만큼 또렷하게 키워서 내보내요. 게임이 그리는 양은 그대로고, 키우는 일만큼 GPU를 조금 더 써요 (2배가 1.5배보다 더 써요). Retina 화면에서는 2배가 화면의 원래 해상도와 맞아요. 가볍게 하려면 게임 설정 → 그래픽에서 해상도를 낮추고 이걸 켜세요.",
+                  restart: true)
+            Picker("", selection: Binding(get: { m.upscale }, set: { m.upscale = $0; m.save("upscale", $0) })) {
+                Text("끔").tag("0")
+                Text("1.5배").tag("1.5")
+                Text("2배").tag("2")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
     var fpsRow: some View {
         HStack(alignment: .center, spacing: 12) {
-            label("모니터 주사율 직접 정하기", "FPS가 60 아래로 묶이면 켜고 모니터 주사율(예: 120)을 넣으세요.", restart: true)
+            label("모니터 주사율 직접 정하기", fpsHint, restart: true)
             Spacer(minLength: 8)
             HStack(spacing: 4) {
                 numberField("fps", "Hz", $m.fps)
@@ -2898,6 +3172,14 @@ struct SettingsPanel: View {
             toggle($m.customFps) { m.save("custom_fps", $0) }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    /// 이 화면의 주사율과, 낮게 묶을 때 고르게 보이는 값(주사율을 나누어떨어뜨리는 값)을 알려 줘요.
+    var fpsHint: String {
+        let hz = AppDelegate.displayHz
+        guard hz >= 30 else { return "FPS가 60 아래로 묶이면 켜고 모니터 주사율(예: 120)을 넣으세요." }
+        let even = [hz, hz / 2, hz / 3, hz / 4].filter { $0 >= 30 }.map(String.init).joined(separator: ", ")
+        return "FPS가 60 아래로 묶이면 켜고 모니터 주사율을 넣으세요. 이 화면은 \(hz)Hz예요. 더 낮게 묶을 때는 \(even)처럼 주사율을 나누어떨어뜨리는 값이 고르게 보여요."
     }
 
     func numberField(_ key: String, _ placeholder: String, _ text: Binding<String>) -> some View {
@@ -3009,6 +3291,7 @@ struct MenuBarContent: View {
 
     var body: some View {
         Text(m.statusLine)
+        if let t = m.playTimeLine { Text("플레이 시간 · \(t)") }
         Divider()
         Button("게임 바로 시작") { m.play() }
             .disabled(m.acting || m.gameRunning || m.state != .ready)
@@ -3028,4 +3311,62 @@ struct MenuBarContent: View {
         Button("스크린샷 폴더 열기") { m.openScreenshots() }
         Button("런처 끝내기") { NSApp.terminate(nil) }
     }
+}
+
+// MARK: 움직이는 배경 (공식 사이트 첫 화면 영상)
+
+/// 소리 없이 반복 재생해요. 게임 중이거나 창이 가려져 있으면 멈춰서 CPU·GPU를 쓰지 않아요.
+struct LoopingVideo: NSViewRepresentable {
+    let url: URL
+    let playing: Bool
+
+    final class PlayerView: NSView {
+        let player = AVQueuePlayer()
+        var looper: AVPlayerLooper?
+        var url: URL?
+        var wantPlay = false
+        private var obs: NSObjectProtocol?
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            let l = AVPlayerLayer(player: player)
+            l.videoGravity = .resizeAspectFill
+            layer = l
+            player.isMuted = true
+            player.preventsDisplaySleepDuringVideoPlayback = false
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func load(_ u: URL) {
+            guard u != url else { return }
+            url = u
+            player.removeAllItems()
+            looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: u))
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let o = obs { NotificationCenter.default.removeObserver(o); obs = nil }
+            guard let w = window else { player.pause(); return }
+            obs = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                                         object: w, queue: .main) { [weak self] _ in self?.apply() }
+            apply()
+        }
+
+        /// 창이 화면에 보이고 재생해야 할 때만 틀어요.
+        func apply() {
+            let visible = window?.occlusionState.contains(.visible) ?? false
+            if wantPlay && visible { player.play() } else { player.pause() }
+        }
+        deinit { if let o = obs { NotificationCenter.default.removeObserver(o) } }
+    }
+
+    func makeNSView(context: Context) -> PlayerView { PlayerView(frame: .zero) }
+    func updateNSView(_ v: PlayerView, context: Context) {
+        v.load(url)
+        v.wantPlay = playing
+        v.apply()
+    }
+    static func dismantleNSView(_ v: PlayerView, coordinator: ()) { v.player.pause() }
 }

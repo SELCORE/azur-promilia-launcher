@@ -13,7 +13,8 @@
 | `./azurctl.sh report` | 문제 보고 내용을 출력해요 (토큰, 이메일, 사용자 이름은 가려요) |
 | `./azurctl.sh play` | 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요 |
 | `./azurctl.sh verify-runtime` / `repair-runtime` | 런타임 파일 검사 / 다르거나 없는 파일만 고치기 |
-| `./azurctl.sh engine [default\|lite\|test\|dxmt]` | 엔진 보기 / 바꾸기 (기본 / 저사양 / 시험 / DXMT 개발판). 꾸러미를 `engine-packages` 폴더에 직접 넣어 두면 받지 않고 그걸 써요 |
+| `./azurctl.sh engine [default\|lite\|test\|dxmt\|d3dmetal]` | 엔진 보기 / 바꾸기 (기본 / 저사양 / 시험 / DXMT 개발판). 꾸러미를 `engine-packages` 폴더에 직접 넣어 두면 받지 않고 그걸 써요 |
+| `./azurctl.sh gptk-import [dmg]` | 직접 받은 Apple GPTK(Evaluation environment for Windows games)로 D3DMetal 엔진 꾸러미를 만들어요. 그 뒤 `engine d3dmetal`로 골라요 |
 | `./azurctl.sh check-files` | 런타임, 넥슨 플러그, 게임 파일 검사 (설정의 **게임 파일 검사**) |
 | `./azurctl.sh recommend [--apply]` | 이 맥에 맞는 권장 설정 보기 / 바꾸기 |
 | `./azurctl.sh wine-terminal` | Wine 환경이 잡힌 터미널을 열어요 |
