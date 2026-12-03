@@ -695,6 +695,7 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [ ! -f "$AZUR_HOME/.play-open" ]
   [ "$(wc -l < "$AZUR_HOME/playtime.log" | tr -d ' ')" = 2 ]
   run "$AZ" playtime
+  [ "$status" -eq 0 ]      # 앱은 실패로 끝난 명령의 출력을 버려요 (0.6.0.0에서 열린 판이 없으면 1로 끝나 화면에 안 나왔어요)
   [[ "$output" == *"total=4200 "* ]] || false
   [[ "$output" == *"sessions=2 "* ]] || false
   [[ "$output" == *"last=$now"* ]] || false

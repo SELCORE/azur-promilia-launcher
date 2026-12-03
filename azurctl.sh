@@ -1664,7 +1664,7 @@ cmd_playtime() { # 앱이 쓰는 한 줄: total=<초> today=<초> week=<초> ses
     open="$(head -1 "$PLAY_OPEN" 2>/dev/null)"; [[ "$open" =~ ^[0-9]+$ ]] || open=0
     our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null || now="$(stat -f %m "$PLAY_OPEN" 2>/dev/null || echo "$now")"
   fi
-  { cat "$PLAY_LOG" 2>/dev/null; [ "$open" -gt 0 ] && echo "$open $now open"; } | awk -v day="$day" '
+  { cat "$PLAY_LOG" 2>/dev/null || true; if [ "$open" -gt 0 ]; then echo "$open $now open"; fi; } | awk -v day="$day" '
     $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 > $1 {
       d = $2 - $1; total += d; n++
       if ($3 != "open" && $2 > last) last = $2
