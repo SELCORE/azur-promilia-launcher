@@ -430,9 +430,6 @@ final class LauncherModel: ObservableObject {
     @Published var news: [NewsItem] = []
     @Published var newsFailed = false
     private var autoPlayed = false
-    @Published var customResolution = false
-    @Published var width = "1920"
-    @Published var height = "1200"
     @Published var customFps = false
     @Published var fps = "60"
 
@@ -442,8 +439,7 @@ final class LauncherModel: ObservableObject {
     // 새 버전
     @Published var newVersion: String?
     @Published var newVersionURL: URL?
-    /// 새 버전 릴리스의 제목, 바뀐 점(릴리스 노트의 "바뀐 점" 부분), 업데이트 zip 크기(바이트)
-    @Published var newVersionTitle = ""
+    /// 새 버전 릴리스의 바뀐 점(릴리스 노트의 "바뀐 점" 부분), 업데이트 zip 크기(바이트)
     @Published var newVersionNotes = ""
     @Published var newVersionBytes: Double = 0
     /// 업데이트 화면 (무엇이 바뀌는지, 무엇을 받는지 보여 주고 업데이트를 눌러야 시작)
@@ -750,7 +746,6 @@ final class LauncherModel: ObservableObject {
             if isNewer(v, than: appVersion) {
                 newVersion = v
                 newVersionURL = URL(string: rel["html_url"] as? String ?? "")
-                newVersionTitle = rel["name"] as? String ?? "v\(v)"
                 newVersionNotes = Self.changesSection(rel["body"] as? String ?? "")
                 let assets = rel["assets"] as? [[String: Any]] ?? []
                 newVersionBytes = (assets.first { ($0["name"] as? String) == "Azur-Promilia-Launcher.zip" }?["size"] as? NSNumber)?.doubleValue ?? 0
@@ -925,10 +920,7 @@ final class LauncherModel: ObservableObject {
         screenshotKey = kv["screenshot_key"] != "0"
         quitKey = kv["quit_key"] != "0"
         autoPlay = kv["auto_play"] == "1"
-        customResolution = kv["custom_resolution"] == "1"
         customFps = kv["custom_fps"] == "1"
-        width = kv["width"] ?? "1920"
-        height = kv["height"] ?? "1200"
         fps = kv["fps"] ?? "60"
     }
 
@@ -936,8 +928,6 @@ final class LauncherModel: ObservableObject {
         guard !loading else { return }
         // 숫자는 저장하기 전에 여기서 먼저 확인해요 (잘못된 값으로 스크립트를 부르지 않게).
         let limits: [String: (ClosedRange<Int>, String)] = [
-            "width": (640...16384, "가로 해상도는 640에서 16384 사이 숫자로 넣어 주세요."),
-            "height": (480...16384, "세로 해상도는 480에서 16384 사이 숫자로 넣어 주세요."),
             "fps": (30...360, "주사율은 30에서 360 사이 숫자로 넣어 주세요."),
         ]
         if let (range, message) = limits[key] {
@@ -1259,25 +1249,8 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    /// 이 맥 화면에 맞는 권장 값: Retina는 끄고, 게임 해상도는 화면 크기(포인트)로.
-    var recommendedResolution: (width: Int, height: Int, scale: CGFloat) {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let size = screen?.frame.size ?? CGSize(width: 1920, height: 1200)
-        return (Int(size.width) / 2 * 2, Int(size.height) / 2 * 2, screen?.backingScaleFactor ?? 2)
-    }
-
-    func applyRecommendedResolution() {
-        let r = recommendedResolution
-        retina = false
-        customResolution = true
-        width = String(r.width)
-        height = String(r.height)
-        save("retina", false)
-        save("custom_resolution", true)
-        save("width", width)
-        save("height", height)
-        notice = "Retina를 끄고 게임 해상도를 \(r.width)×\(r.height)로 맞췄어요. 넥슨 플러그를 다시 켜면 적용돼요."
-    }
+    /// 이 맥 화면의 배율 (Retina는 2: 포인트 하나가 가로세로 2픽셀)
+    var screenScale: CGFloat { (NSScreen.main ?? NSScreen.screens.first)?.backingScaleFactor ?? 2 }
 
     /// 게임 화면을 ~/Pictures/Azur Promilia에 PNG로 저장해요 (macOS screencapture로 게임 창만 찍어요).
     func takeScreenshot(fromHotKey: Bool = false) {
@@ -2734,7 +2707,7 @@ struct SettingsPanel: View {
             // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
             row("Retina 모드", m.upscale != "0"
                     ? "업스케일을 켜 둬서 꺼져 있어요. 게임은 화면 크기(포인트)로 그리고 업스케일이 키워서 내보내요."
-                    : "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.recommendedResolution.scale * m.recommendedResolution.scale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
+                    : "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.screenScale * m.screenScale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
                 Binding(get: { m.retina && m.upscale == "0" }, set: { m.retina = $0 }), restart: true) { m.save("retina", $0) }
                 .disabled(m.upscale != "0")
             line
@@ -3082,37 +3055,6 @@ struct SettingsPanel: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
-    var resolutionRow: some View {
-        let r = m.recommendedResolution
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .center, spacing: 12) {
-                label("해상도 직접 정하기", "넥슨 플러그를 켤 때마다 게임 해상도를 이 값으로 맞춰요.", restart: true)
-                Spacer(minLength: 8)
-                toggle($m.customResolution) { m.save("custom_resolution", $0) }
-            }
-            HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    numberField("width", "가로", $m.width)
-                    Text("×").foregroundStyle(Self.sub)
-                    numberField("height", "세로", $m.height)
-                }
-                .disabled(!m.customResolution)
-                .opacity(m.customResolution ? 1 : 0.45)
-                Spacer(minLength: 8)
-            }
-            HStack(spacing: 6) {
-                PanelButton(title: "가볍게 \(r.width)×\(r.height)", compact: true) {
-                    edited.subtract(["width", "height"])
-                    m.applyRecommendedResolution()
-                }
-                .help("Retina를 끄고 맥 화면 크기(포인트)로 그려요. 가볍지만 덜 선명해요.")
-                .fixedSize()
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-    }
-
     /// 이 맥 화면이 HDR(EDR)을 낼 수 있는지 (XDR 디스플레이, HDR 외장 모니터)
     var screenSupportsHDR: Bool {
         (NSScreen.screens.map { $0.maximumPotentialExtendedDynamicRangeColorComponentValue }.max() ?? 1) > 1
@@ -3201,12 +3143,7 @@ struct SettingsPanel: View {
 
     func commitNumbers() {
         for key in edited.sorted() {
-            switch key {
-            case "width": commit(key, m.width)
-            case "height": commit(key, m.height)
-            case "fps": commit(key, m.fps)
-            default: break
-            }
+            if key == "fps" { commit(key, m.fps) }
         }
     }
 }

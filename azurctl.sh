@@ -7,13 +7,13 @@
 #   ./azurctl.sh status           설치 상태를 보여줘요
 #   ./azurctl.sh settings         설정 보기 / set <이름> <값> 으로 바꾸기
 #     metal_hud(0/1) retina(0/1) left_cmd_ctrl(0/1) minimize_plug(0/1) after_game(restore/quit/none) avx2(0/1)
-#     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_resolution(0/1) width height custom_fps(0/1) fps
+#     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_fps(0/1) fps
 #     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
 #     cpu_limit(0 전체 / 2 이상: 게임에 알릴 CPU 코어 수, 실험) engine(default 기본 / lite 저사양 / test 시험 / dxmt DXMT 개발판 / d3dmetal 받아 둔 GPTK의 D3DMetal)
 #     upscale(0 끔 / 1.5 / 2: 게임이 그린 화면을 MetalFX로 그 배수만큼 키워서 내보내요. 켜면 Retina 모드는 꺼요)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
-#           configure, link-game, import-crossover, game-direct, winecfg, shell,
+#           configure, link-game, import-crossover, game-direct, winecfg,
 #           open-url <ngm://... | nexonplug://...> (브라우저 로그인 결과를 넥슨 플러그에 넘겨요. 런처 앱이 불러요)
 #           minimize-plug (넥슨 플러그 창 최소화. 게임이 켜지면 런처가 알아서 해요),
 #           play (넥슨 플러그를 켜고 로그인되면 바로 게임 실행), live (지금 상태 한 줄),
@@ -720,7 +720,7 @@ for im in info.get("images", []):
 ' "$1"
 }
 cmd_gptk_import() { # [디스크 이미지(.dmg) | 연결된 볼륨 | redist가 든 폴더]
-  local src="${1:-}" mnt="" lib="" tmp ver rev pkg rc=0
+  local src="${1:-}" mnt="" tmp rc=0
   [ -n "$src" ] || src="$(gptk_find)"
   [ -n "$src" ] && [ -e "$src" ] || die "GPTK를 찾지 못했어요. Apple 개발자 사이트에서 Evaluation environment for Windows games 를 받아 주세요."
   tmp="$(mktemp -d)" || die "임시 폴더를 만들지 못했어요."
@@ -1021,9 +1021,9 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_resolution width height custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale"
 setting_default() {
-  case "$1" in width) echo 1920 ;; height) echo 1200 ;; fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse) echo 1 ;; after_game) echo restore ;; engine) echo default ;; *) echo 0 ;; esac
+  case "$1" in fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse) echo 1 ;; after_game) echo restore ;; engine) echo default ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -1035,9 +1035,8 @@ cmd_set() { # key value
   local k="${1:?설정 이름}" v="${2:?값}"
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_resolution|custom_fps|hdr|sem_reuse|quit_key) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_fps|hdr|sem_reuse|quit_key) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
-    width|height) [[ "$v" =~ ^[0-9]{3,5}$ ]] && [ "$v" -ge 640 ] || die "$k 는 640 이상의 숫자예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
     cpu_limit) [[ "$v" =~ ^[0-9]{1,2}$ ]] && { [ "$v" = 0 ] || [ "$v" -ge 2 ]; } || die "cpu_limit 은 0(전체) 또는 2 이상의 숫자예요." ;;
     upscale) [[ "$v" =~ ^(0|1\.5|2)$ ]] || die "upscale 은 0(끔), 1.5, 2 중 하나예요." ;;
@@ -1155,8 +1154,6 @@ apply_settings() { # 넥슨 플러그를 켜기 직전에 적용해요 (게임�
   vals+=("HKLM|$proto|@|sz|URL:ngm protocol")
   vals+=("HKLM|$proto|URL Protocol|sz|")
   vals+=("HKLM|$proto\shell\open\command|@|sz|\"$NGM_EXE\" \"%1\"")
-  # custom_resolution(width, height)은 0.4.7부터 넣지 않아요. 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
-  # 다시 맞춰서 적용되지 않았어요. 예전 설정 파일을 읽을 수 있게 설정 이름만 남겨 둬요.
   if [ "$(setting custom_fps)" = 1 ]; then
     vals+=("HKCU|$k|Screenmanager RefreshRate Numerator_h3473131500|dword|$(setting fps)")
     vals+=("HKCU|$k|Screenmanager RefreshRate Denominator_h3597814599|dword|1")
@@ -1190,11 +1187,6 @@ if new != block:
     open(tmp, "w", encoding="utf-8", errors="surrogateescape").write(text[:m.end()] + new + text[end:])
     import os; os.replace(tmp, path)
 PY
-}
-
-# 예전 이름을 쓰는 곳이 있어서 남겨 둬요.
-disable_nexon_launcher_service() {
-  reg_sync "?HKLM|System\CurrentControlSet\Services\Nexon Launcher|Start|dword|4" >/dev/null
 }
 
 cmd_plug() {
@@ -1783,8 +1775,6 @@ game_watch_loop() {
 }
 # 런처의 "넥슨 플러그 보기": 최소화된 넥슨 플러그를 다시 띄워요 (앞으로 꺼내는 건 앱이 해요).
 cmd_show_plug() { need_prefix; rm -f "$PLAY_REQUEST"; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
-# 로그인 안내 띠를 닫아요.
-cmd_login_dismiss() { rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"; echo "닫았어요."; }
 
 # 게임 강제 종료 (런처의 ⌃⌥⌘G, "게임 끄기"): 멈춘 게임 때문에 맥을 다시 켜지 않게. 아직 진단이 없으면 먼저 남겨요.
 cmd_force_quit() {
@@ -2012,7 +2002,6 @@ cmd_stop() {
   echo "종료했어요."
 }
 cmd_winecfg() { need_prefix; w winecfg; }
-cmd_shell()   { need_prefix; echo "WINEPREFIX=$PREFIX  wine=$WINE_DIR/bin/wine"; }
 
 # ---- 다운로드 상태 ----
 # 게임 다운로드는 NGM이 해요. Wine에서는 가끔 중간에 멈추고 NGM이 꺼져서, 넥슨 플러그에서
@@ -2467,7 +2456,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|shell|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|force-quit|show-plug|login-dismiss|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|force-quit|show-plug|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import)
     "cmd_${sub//-/_}" "$@" ;;
   *) sed -n '2,25p' "$0"; exit 1 ;;
 esac
