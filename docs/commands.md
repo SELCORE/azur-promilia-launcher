@@ -1,0 +1,25 @@
+# 터미널 명령어
+
+| 명령어 | 하는 일 |
+|---|---|
+| `./azurctl.sh setup` | 모두 준비해요. 옵션: `--runtime-from <tar.xz>`, `--webview2-from <폴더>`, `--import-crossover <보틀>` |
+| `./azurctl.sh detect-sources` | CrossOver 보틀에서 재사용할 수 있는 WebView2와 게임을 찾아 setup 옵션으로 출력해요 |
+| `./azurctl.sh plug` | 넥슨 플러그를 켜요 |
+| `./azurctl.sh stop` | 이 런처의 Wine 프로세스를 모두 종료해요 |
+| `./azurctl.sh status` | 설치 상태를 보여줘요 |
+| `./azurctl.sh import-crossover [보틀]` | CrossOver 보틀에 받아 둔 게임을 APFS 복제로 가져와요 |
+| `./azurctl.sh game-direct` | 넥슨 플러그 없이 게임 실행 파일만 켜 봐요 (그래픽·보안 모듈 확인용) |
+| `./azurctl.sh download-status` | 게임 다운로드 상태 (받는 중, 멈춤, 끝남) |
+| `./azurctl.sh report` | 문제 보고 내용을 출력해요 (토큰, 이메일, 사용자 이름은 가려요) |
+| `./azurctl.sh play` | 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요 |
+| `./azurctl.sh verify-runtime` / `repair-runtime` | 런타임 파일 검사 / 다르거나 없는 파일만 고치기 |
+| `./azurctl.sh engine [default\|lite\|test\|dxmt]` | 엔진 보기 / 바꾸기 (기본 / 저사양 / 시험 / DXMT 개발판). 꾸러미를 `engine-packages` 폴더에 직접 넣어 두면 받지 않고 그걸 써요 |
+| `./azurctl.sh check-files` | 런타임, 넥슨 플러그, 게임 파일 검사 (설정의 **게임 파일 검사**) |
+| `./azurctl.sh recommend [--apply]` | 이 맥에 맞는 권장 설정 보기 / 바꾸기 |
+| `./azurctl.sh wine-terminal` | Wine 환경이 잡힌 터미널을 열어요 |
+| `./azurctl.sh move-home <폴더>` / `--internal` | 설치 위치를 다른 디스크로 옮기기 / 내장 디스크로 되돌리기 |
+| `./azurctl.sh self-update --app <런처 .app>` | GitHub 릴리스의 새 런처로 바꿔요 (런처의 **업데이트** 버튼이 써요) |
+| `./azurctl.sh live` | 지금 상태 한 줄 (넥슨 플러그, 게임, 게임 CPU·메모리, 배터리) |
+| `./azurctl.sh playtime` | 게임을 켜 둔 시간 한 줄 (전체, 오늘, 최근 7일, 판 수) |
+| `./azurctl.sh open-url <ngm://... \| nexonplug://...>` | 브라우저 로그인 결과 링크를 넥슨 플러그에 넘겨요. 보통은 런처 앱이 Safari에서 받아 알아서 불러요 |
+| `./azurctl.sh uninstall --keep-game` / `--all` | 런처를 지워요. `--keep-game`은 받은 게임을 남겨서 다시 준비할 때 그대로 써요 |
