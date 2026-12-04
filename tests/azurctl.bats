@@ -11,6 +11,7 @@ setup() {
   export AZUR_HOME="$TMP/Azur Promilia Launcher"
   export AZUR_NO_DETACH=1
   export AZUR_DISPLAY_HZ=0   # 화면 주사율은 모르는 것으로 (테스트하는 맥의 화면에 따라 결과가 달라지지 않게)
+  export AZUR_DISPLAY_SCALE=0   # 화면 배율도 모르는 것으로
   mkdir -p "$AZUR_HOME"
 }
 
@@ -733,6 +734,66 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [ "$status" -ne 0 ]
   run "$AZ" set upscale 1.25
   [ "$status" -ne 0 ]
+}
+
+@test "업스케일: 주 화면이 1배면 켜 둬도 쓰지 않고 Retina 설정도 그대로 둬요 (2배 화면이나 모를 때는 설정대로)" {
+  env_wine
+  "$AZ" set battery_fps 0; "$AZ" set upscale 2; "$AZ" set retina 1
+  # 4K 모니터를 원래 해상도로 쓰면 창이 이미 3840×2160이라 2배는 7680×4320이 돼요
+  AZUR_DISPLAY_SCALE=1 run launch_env
+  [[ "$output" != *"DXMT_METALFX_SPATIAL_SWAPCHAIN"* ]] || false
+  [[ "$output" != *"metalSpatialUpscaleFactor"* ]] || false
+  AZUR_DISPLAY_SCALE=1 run lib eval 'reg_sync() { printf "%s\n" "$@" >&2; }; apply_settings'
+  [[ "$output" == *"RetinaMode|sz|y"* ]] || false
+  AZUR_DISPLAY_SCALE=2 run launch_env
+  [[ "$output" == *"DXMT_CONFIG=d3d11.metalSpatialUpscaleFactor=2;"* ]] || false
+  AZUR_DISPLAY_SCALE=2 run lib eval 'reg_sync() { printf "%s\n" "$@" >&2; }; apply_settings'
+  [[ "$output" == *"RetinaMode|sz|n"* ]] || false
+  [ "$(AZUR_DISPLAY_SCALE=1 lib upscale_factor)" = 0 ]
+  [ "$(AZUR_DISPLAY_SCALE=2 lib upscale_factor)" = 2 ]
+  [ "$(AZUR_DISPLAY_SCALE=0 lib upscale_factor)" = 2 ]
+  [ "$(AZUR_DISPLAY_SCALE=abc lib display_scale)" = 0 ]
+  [ "$(AZUR_DISPLAY_SCALE=2 lib display_scale)" = 2 ]
+  "$AZ" set upscale 0
+  [ "$(AZUR_DISPLAY_SCALE=2 lib upscale_factor)" = 0 ]
+}
+
+@test "지난 실행 찌꺼기: 넥슨 플러그가 돌던 wineserver만 남았으면 켜기 전에 정리하고, 다른 wineserver는 건드리지 않아요" {
+  fake_wine
+  # wineserver가 떠 있는 것처럼 보이게 해요 (복사한 시스템 실행 파일은 macOS가 바로 꺼서 가짜 ps를 써요)
+  mkdir -p "$TMP/bin"
+  cat > "$TMP/bin/ps" <<'SH'
+#!/bin/sh
+case "$*" in
+  "-axo pid=,comm=") echo " 4242 $AZUR_HOME/wine/bin/wineserver" ;;
+  "-axo command=") echo "$AZUR_HOME/wine/bin/wineserver" ;;
+  *) exec /bin/ps "$@" ;;
+esac
+SH
+  chmod +x "$TMP/bin/ps"
+  PATH="$TMP/bin:$PATH"
+  [ "$(lib wineserver_pid)" = 4242 ]
+  [ "$("$AZ" running)" = yes ]
+  # plug_prepare는 cmd_stop의 출력을 버려서, 불렸는지는 파일로 봐요
+  local prep='cmd_stop() { : > "$AZUR_HOME/stopped"; }; plug_prepare'
+  # 넥슨 플러그가 돈 적이 없는 wineserver (설치 프로그램, winecfg): 찌꺼기로 보지 않아요
+  run lib plug_session_leftover
+  [ "$status" -ne 0 ]
+  echo 1 > "$AZUR_HOME/.plug-server"
+  run lib plug_session_leftover
+  [ "$status" -ne 0 ]
+  run lib eval "$prep"
+  [ ! -e "$AZUR_HOME/stopped" ]
+  # 게임 감시가 적어 둔 wineserver인데 넥슨 플러그도 게임도 NGM도 없어요: 찌꺼기라서 켜기 전에 꺼요
+  echo 4242 > "$AZUR_HOME/.plug-server"
+  run lib plug_session_leftover
+  [ "$status" -eq 0 ]
+  run lib eval "$prep"
+  [ -e "$AZUR_HOME/stopped" ]
+  # 종료하면 표시도 지워요
+  run "$AZ" stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$AZUR_HOME/.plug-server" ]
 }
 
 @test "engine dxmt: 직접 넣어 둔 꾸러미(engine-packages)가 맞으면 받지 않고 그걸 깔고, default로 원래대로 돌아와요" {

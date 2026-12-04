@@ -10,7 +10,8 @@
 #     battery_fps(0/1) menu_bar(0/1) screenshot_key(0/1) auto_play(0/1) custom_fps(0/1) fps
 #     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
 #     cpu_limit(0 전체 / 2 이상: 게임에 알릴 CPU 코어 수, 실험) engine(default 기본 / lite 저사양 / test 시험 / dxmt DXMT 개발판 / d3dmetal 받아 둔 GPTK의 D3DMetal)
-#     upscale(0 끔 / 1.5 / 2: 게임이 그린 화면을 MetalFX로 그 배수만큼 키워서 내보내요. 켜면 Retina 모드는 꺼요)
+#     upscale(0 끔 / 1.5 / 2: 게임 창 크기에 그 배수를 곱한 크기로 MetalFX가 키워서 내보내요. 켜면 Retina 모드는 꺼요.
+#             주 화면의 배율이 1배(일반 외장 모니터)면 켜 둬도 쓰지 않아요)
 #
 # 개별 단계: install-runtime, init-prefix, install-webview2, install-plug, install-ngm,
 #           configure, link-game, import-crossover, game-direct, winecfg,
@@ -1136,7 +1137,7 @@ apply_settings() { # 넥슨 플러그를 켜기 직전에 적용해요 (게임�
   # 업스케일(upscale)을 켜면 Retina 모드는 꺼요: 게임은 화면 크기(포인트)로 그리고 DXMT가 MetalFX로 키워서 내보내요.
   # 둘 다 켜면 이미 화면의 원래 해상도로 그린 것을 화면보다 크게 키웠다가 다시 줄이느라 GPU만 더 써요.
   local retina; retina="$(setting retina)"
-  [ "$(setting upscale)" != 0 ] && retina=0
+  [ "$(upscale_factor)" != 0 ] && retina=0
   vals+=("HKCU|Software\Wine\Mac Driver|RetinaMode|sz|$(yn "$retina")")
   vals+=("HKCU|Software\Wine\Mac Driver|LeftCommandIsCtrl|sz|$(yn "$(setting left_cmd_ctrl)")")
   # 게임은 자기 창의 IME를 꺼 둬서 맥 한글 입력기가 조합을 못 해요. 런타임(p2 이상)의 ImeFallback이
@@ -1496,8 +1497,28 @@ cmd_wine_terminal() {
   open -a Terminal "$f"
 }
 
+# 넥슨 플러그가 돌던 wineserver가 아직 떠 있는데 넥슨 플러그도 게임도 NGM도 없으면 지난 실행이 남긴 찌꺼기예요.
+# 넥슨 플러그나 게임을 macOS의 "강제 종료"로 끄면 그 프로세스만 죽고 같은 Wine의 나머지는 계속 돌아요.
+# 강제로 죽은 프로세스의 메뉴 막대 아이콘은 Wine이 스스로 지워요. 남는 아이콘은 아직 살아 있는 프로세스 것이에요.
+# (2026-12-04 모래상자에서 확인: 가짜 넥슨 플러그 + 도우미를 켜고 플러그만 kill -9 하면 아이콘 2개 중 1개만 없어져요.)
+# (설치 프로그램이나 winecfg만 띄운 wineserver는 넥슨 플러그가 돈 적이 없어서 건드리지 않아요.)
+PLUG_SERVER="$APP_HOME/.plug-server"   # 넥슨 플러그가 돌던 wineserver의 pid (게임 감시가 적어요)
+wineserver_pid() { ps -axo pid=,comm= | awk -v d="$WINE_DIR/" 'index($0, d) && /wineserver$/ && !p { p = $1 } END { if (p) print p }'; }
+plug_session_leftover() {
+  local srv; srv="$(wineserver_pid)"
+  [ -n "$srv" ] && [ "$(cat "$PLUG_SERVER" 2>/dev/null)" = "$srv" ] || return 1
+  our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null && return 1
+  our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null && return 1
+  our_pgrep "$NGM_PATTERN" >/dev/null && return 1
+  return 0
+}
+
 plug_prepare() { # 넥슨 플러그를 켜기 전에 글꼴, Mono, 설정을 맞춰요
   need_prefix
+  # 지난 실행의 찌꺼기 위에 새로 켜면 남은 프로세스의 아이콘 옆에 새 아이콘이 또 생기고(2026-12-04 베타 제보.
+  # 모래상자에서 0.6.0.1은 아이콘 2개, 정리하고 켜면 1개), 엔진도 못 바꿔요. 먼저 모두 끄고 깨끗한 Wine에서 켜요.
+  # 넥슨 플러그가 살아 있는 채로 남은 경우는 여기서 다루지 않아요 (런처의 종료나 ⌃⌥⌘G로 꺼요).
+  if [ "$(cmd_running)" = yes ] && plug_session_leftover; then cmd_stop >/dev/null 2>&1 || true; fi
   [ "$(cmd_running)" = no ] && disable_nexon_launcher_service_offline
   plug_restore_missing
   [ -f "$DRIVE_C/Nexon/NexonPlug/NexonPlug.exe" ] || die "넥슨 플러그가 없어요. 먼저 ./azurctl.sh setup"
@@ -1675,7 +1696,10 @@ game_watch_loop() {
   bg_self
   play_close   # 지난번 감시가 갑자기 끝나서 남은 판이 있으면 마지막으로 본 때로 닫아요
   sleep 4   # 넥슨 플러그 프로세스가 뜰 때까지
+  local noted=""
   while our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null; do
+    # 넥슨 플러그가 이 wineserver에서 돌았다고 적어 둬요 (plug_session_leftover가 봐요)
+    if [ -z "$noted" ]; then wineserver_pid > "$PLUG_SERVER" 2>/dev/null || true; noted=1; fi
     g="$(our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)"
     now=$(date +%s)
     # 게임 바로 시작: 게임이 켜질 때까지 넥슨 플러그를 숨겨 둬요. 1분이 지나도 안 켜지면 다시 띄워요.
@@ -1812,6 +1836,38 @@ print(int(round(cg.CGDisplayModeGetRefreshRate(mode))) if mode else 0)' 2>/dev/n
   fi
   if [[ "$hz" =~ ^[0-9]{2,3}$ ]] && [ "$hz" -ge 30 ] && [ "$hz" -le 480 ]; then echo "$hz"; else echo 0; fi
 }
+# 주 화면(메뉴 막대가 있는 화면)의 배율: Retina는 2, 일반 외장 모니터는 1. 런처 앱이 AZUR_DISPLAY_SCALE로 알려 주고,
+# 터미널에서 돌 때는 직접 물어봐요 (화면 모드의 픽셀 너비 / 포인트 너비). 모르면 0
+display_scale() {
+  local s
+  if [ -n "${AZUR_DISPLAY_SCALE+x}" ]; then s="$AZUR_DISPLAY_SCALE"
+  else
+    s="$(python3 -I -c '
+import ctypes, ctypes.util
+cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+cg.CGMainDisplayID.restype = ctypes.c_uint32
+cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+cg.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+for f in ("CGDisplayModeGetPixelWidth", "CGDisplayModeGetWidth"):
+    getattr(cg, f).restype = ctypes.c_size_t
+    getattr(cg, f).argtypes = [ctypes.c_void_p]
+mode = cg.CGDisplayCopyDisplayMode(cg.CGMainDisplayID())
+w = cg.CGDisplayModeGetWidth(mode) if mode else 0
+print(int(round(cg.CGDisplayModeGetPixelWidth(mode) / w)) if w else 0)' 2>/dev/null || true)"
+  fi
+  if [[ "$s" =~ ^[1-4]$ ]]; then echo "$s"; else echo 0; fi
+}
+# 실제로 쓸 업스케일 배수 (안 쓰면 0). 업스케일은 게임 안 해상도가 아니라 게임 창 크기(포인트)에 배수를 곱해서 내보내요.
+# 배율이 1배인 화면(일반 외장 모니터)은 창 크기가 곧 화면 픽셀이라, 켜면 화면보다 크게 그렸다가 다시 줄이기만 해요.
+# 2026-12-04 베타 제보: Mac mini M4 + 4K 모니터(1배)에서 2배를 켜니 3840×2160을 7680×4320으로 키워서 프레임당 GPU 36ms,
+# 36 FPS였어요. 1배 가상 모니터(1920×1080)에서도 2배가 3840×2160으로 나가는 걸 재현했어요.
+# 그래서 주 화면이 1배면 설정이 켜져 있어도 쓰지 않아요. 배율을 모르면(0) 설정대로 해요.
+upscale_factor() {
+  local u; u="$(setting upscale)"
+  case "$u" in 1.5|2) ;; *) echo 0; return 0 ;; esac
+  [ "$(display_scale)" = 1 ] && u=0
+  echo "$u"
+}
 # fit_fps <목표 FPS> <화면 주사율>  목표를 넘지 않으면서 화면 갱신을 고르게 나누는 FPS.
 # 60Hz 화면에서 40 FPS로 묶으면 한 프레임이 16ms, 33ms로 번갈아 보여서 끊겨 보여요. 그래서 60Hz에서는 30, 120Hz에서는 40을 써요.
 # 주사율을 모르면 목표 그대로예요.
@@ -1844,10 +1900,14 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # M5 Pro에서 빈 시험 창(1280×720)으로 재니 프레임당 GPU 시간이 끔 0.2ms, 1.5배 1.3ms, 2배 3.4ms였어요 (2026-12-03,
   # 런타임 p9의 DXMT 0.80, 자동 HDR·주사율 상한과 함께 켜도 돌아요). 실제 게임과 GPU가 약한 맥에서는 아직 못 쟀어요.
   # DXMT는 환경 변수 DXMT_METALFX_SPATIAL_SWAPCHAIN=1 이 있어야 이 값을 읽어요. Retina 모드는 apply_settings가 꺼요.
-  local upscale=""
-  case "$(setting upscale)" in 1.5|2) upscale=1; dxmt_config="${dxmt_config}d3d11.metalSpatialUpscaleFactor=$(setting upscale);" ;; esac
+  # 주 화면이 1배면 쓰지 않아요 (upscale_factor).
+  local upscale="" factor; factor="$(upscale_factor)"
+  case "$factor" in 1.5|2) upscale=1; dxmt_config="${dxmt_config}d3d11.metalSpatialUpscaleFactor=$factor;" ;; esac
   # 런타임 p4부터 Windows 프로그램을 각자 작은 앱 번들(게임 분류)로 실행해서 macOS 게임 모드를 받을 수 있어요.
   # 설정에서 끄면 예전처럼 실행해요.
+  # 2026-12-04 시험 창으로 확인 (M5 Pro, macOS 27.0, gamepolicyctl 정책 auto): 전체 화면이고 맨 앞 창일 때만 켜져요.
+  # 창 모드, 다른 앱이 앞 창일 때(HUD에 Composited), 앱 번들을 끈 경우에는 꺼져요. 보조 모니터가 있거나 업스케일로
+  # 화면보다 크게 그리는 것은 상관없어요. (개발용 맥은 정책이 "항상 켜짐"이면 HUD가 늘 On으로 나오니 주의.)
   local no_bundle=""
   [ "$(setting game_mode)" = 1 ] || no_bundle=1
   # Rosetta가 CPU에 AVX/AVX2/FMA가 있다고 알려요. 게임의 Unity Burst 코드가 SSE2 대신 AVX2 버전으로 돌아서,
@@ -1863,6 +1923,11 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # 게임에 알릴 CPU 코어 수 (CrossOver 소스의 WINENCPU: 실제보다 적게만 알릴 수 있어요). Unity와 PhysX는
   # 코어 수만큼 작업 스레드를 만드는데(M5 Pro에서 15개), 고성능 코어가 적은 맥에서는 스레드가 저효율 코어로
   # 밀려 메인 스레드가 기다릴 수 있어요. 0이면 건드리지 않아요. WINENCPU를 직접 주면 그 값이 이겨요.
+  # 주의 (2026-12-04 확인): WINENCPU는 코어 수(NumberOfProcessors, 친화도 마스크, 코어 정보 표)만 줄이고,
+  # "지금 도는 CPU 번호"(NtGetCurrentProcessorNumber, macOS에서는 pthread_cpu_number_np)는 실제 번호를 그대로 돌려줘요.
+  # M5 Pro(15코어)에서 4로 줄이면 CPU 4개라고 알리면서 번호는 0~14가 나와요 (표본의 74%가 범위 밖).
+  # 게임 엔진(UnityPlayer.dll)이 GetCurrentProcessorNumber를 쓰고, Mac mini M4에서 4개로 줄이면 높은 확률로 꺼진다는
+  # 제보가 있어요. 런타임(ntdll)에서 번호도 맞춰 줄이기 전까지는 실험 기능이에요.
   local ncpu="${WINENCPU:-}"
   [ -z "$ncpu" ] && [ "$(setting cpu_limit)" -ge 2 ] && ncpu="$(setting cpu_limit)"
   # HDR (런타임 p8의 DXMT): 게임은 SDR로 그리고, DXMT가 맥의 HDR(EDR) 화면에 맞게 넓혀요.
@@ -1999,6 +2064,7 @@ cmd_stop() {
   for i in 1 2 3; do pids="$(our_wine_pids)"; [ -z "$pids" ] && break; sleep 1; done
   # shellcheck disable=SC2086
   [ -n "$pids" ] && kill -9 $pids 2>/dev/null
+  rm -f "$PLUG_SERVER"
   echo "종료했어요."
 }
 cmd_winecfg() { need_prefix; w winecfg; }
@@ -2408,7 +2474,7 @@ import os, plistlib, sys
 plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
-          "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ",
+          "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ", "AZUR_DISPLAY_SCALE",
           "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS"):
     if os.environ.get(k):
         env[k] = os.environ[k]

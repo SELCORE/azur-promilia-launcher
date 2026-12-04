@@ -140,7 +140,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 주 화면의 주사율(MacBook Air는 60, ProMotion은 120). azurctl.sh가 AZUR_DISPLAY_HZ로 받아서,
     /// 저사양 엔진의 프레임 상한과 권장 설정의 FPS 고정값을 화면에 맞춰요. 모니터를 바꾸면 다시 알려 줘요.
     static var displayHz: Int { (NSScreen.main ?? NSScreen.screens.first)?.maximumFramesPerSecond ?? 0 }
-    static func publishDisplayHz() { setenv("AZUR_DISPLAY_HZ", String(displayHz), 1) }
+    /// 주 화면(메뉴 막대가 있는 화면, 게임이 뜨는 곳)의 배율: Retina는 2, 일반 외장 모니터는 1. 모르면 0.
+    /// azurctl.sh가 AZUR_DISPLAY_SCALE로 받아서, 1배 화면에서는 업스케일을 쓰지 않아요.
+    static var displayScale: Int { Int(((NSScreen.screens.first ?? NSScreen.main)?.backingScaleFactor ?? 0).rounded()) }
+    static func publishDisplayHz() {
+        setenv("AZUR_DISPLAY_HZ", String(displayHz), 1)
+        setenv("AZUR_DISPLAY_SCALE", String(displayScale), 1)
+    }
 
     /// ⌘⇧9(스크린샷)와 ⌃⌥⌘G(게임 강제 종료)를 전역 단축키로 등록해요. 게임이 앞에 있어도 받아요.
     /// (Carbon 단축키라 손쉬운 사용 권한이 필요 없어요. ⌥⇧⌘Q는 macOS의 "바로 로그아웃"이라 피했어요.)
@@ -1250,7 +1256,9 @@ final class LauncherModel: ObservableObject {
     }
 
     /// 이 맥 화면의 배율 (Retina는 2: 포인트 하나가 가로세로 2픽셀)
-    var screenScale: CGFloat { (NSScreen.main ?? NSScreen.screens.first)?.backingScaleFactor ?? 2 }
+    var screenScale: CGFloat { (NSScreen.screens.first ?? NSScreen.main)?.backingScaleFactor ?? 2 }
+    /// 업스케일이 실제로 쓰이는지: 켜 뒀고 주 화면이 Retina(2배)일 때만이에요. 1배 화면에서는 azurctl.sh가 넘기지 않아요.
+    var upscaleActive: Bool { upscale != "0" && screenScale >= 2 }
 
     /// 게임 화면을 ~/Pictures/Azur Promilia에 PNG로 저장해요 (macOS screencapture로 게임 창만 찍어요).
     func takeScreenshot(fromHotKey: Bool = false) {
@@ -2705,11 +2713,11 @@ struct SettingsPanel: View {
         section("화면") {
             // 해상도 직접 정하기는 뺐어요: 게임이 켜질 때마다 게임 안 해상도(16:9 목록 중 하나)로
             // 다시 맞춰서 런처가 넣은 값이 적용되지 않아요. 해상도는 게임 설정 → 그래픽에서 골라요.
-            row("Retina 모드", m.upscale != "0"
+            row("Retina 모드", m.upscaleActive
                     ? "업스케일을 켜 둬서 꺼져 있어요. 게임은 화면 크기(포인트)로 그리고 업스케일이 키워서 내보내요."
                     : "맥 화면의 원래 해상도로 그려요. 선명하지만 픽셀이 \(Int(m.screenScale * m.screenScale))배라 훨씬 무거워요. 게임 해상도는 게임 설정 → 그래픽에서 골라요.",
-                Binding(get: { m.retina && m.upscale == "0" }, set: { m.retina = $0 }), restart: true) { m.save("retina", $0) }
-                .disabled(m.upscale != "0")
+                Binding(get: { m.retina && !m.upscaleActive }, set: { m.retina = $0 }), restart: true) { m.save("retina", $0) }
+                .disabled(m.upscaleActive)
             line
             upscaleRow
             line
@@ -2861,7 +2869,7 @@ struct SettingsPanel: View {
         let total = ProcessInfo.processInfo.processorCount, fast = LauncherModel.fastCores
         return VStack(alignment: .leading, spacing: 8) {
             label("게임에 알릴 CPU 코어 수",
-                  "게임은 코어 수만큼 작업 스레드를 만들어요(이 맥은 \(total)개). 빠른 코어가 적은 맥에서는 줄이면 덜 끊길 수 있는데, 효과는 맥마다 달라요. Metal HUD로 FPS를 비교해 보고 정하세요.",
+                  "게임은 코어 수만큼 작업 스레드를 만들어요(이 맥은 \(total)개). 빠른 코어가 적은 맥에서는 줄이면 덜 끊길 수 있는데, 지금 런타임은 줄였을 때 게임이 받는 CPU 번호가 알려 준 코어 수를 넘어서 게임이 꺼질 수 있어요(Mac mini M4에서 4개로 줄였을 때 제보). 꺼지면 전체로 되돌려 주세요.",
                   restart: true)
             Picker("", selection: Binding(get: { m.cpuLimit }, set: { m.cpuLimit = $0; m.save("cpu_limit", String($0)) })) {
                 Text("전체 \(total)개").tag(0)
@@ -3088,7 +3096,7 @@ struct SettingsPanel: View {
     var upscaleRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             label("업스케일 (MetalFX, 베타)",
-                  "게임이 그린 화면을 고른 배수만큼 또렷하게 키워서 내보내요. 게임이 그리는 양은 그대로고, 키우는 일만큼 GPU를 조금 더 써요 (2배가 1.5배보다 더 써요). Retina 화면에서는 2배가 화면의 원래 해상도와 맞아요. 가볍게 하려면 게임 설정 → 그래픽에서 해상도를 낮추고 이걸 켜세요.",
+                  "게임 창 크기에 고른 배수를 곱한 크기로 또렷하게 키워서 내보내요. Retina 화면에서는 2배가 화면의 원래 해상도와 맞아요. 게임 안 해상도 설정과는 따로예요: 게임이 그리는 양은 그대로고, 키우는 일만큼 GPU를 더 써요 (2배가 1.5배보다 더 써요).",
                   restart: true)
             Picker("", selection: Binding(get: { m.upscale }, set: { m.upscale = $0; m.save("upscale", $0) })) {
                 Text("끔").tag("0")
@@ -3097,8 +3105,19 @@ struct SettingsPanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            if m.screenScale < 2 {
+                // 1배 화면은 창 크기가 곧 화면 픽셀이라, 켜면 화면보다 크게(4K면 8K) 그렸다가 줄이기만 해요.
+                Text(m.upscale != "0"
+                     ? "지금 주 화면은 배율이 1배(일반 모니터)라, 켜 둬도 쓰지 않아요. 이런 화면에서는 화면보다 크게 그렸다가 다시 줄이느라 느려지기만 해요. 쓰려면 시스템 설정 → 디스플레이에서 글자가 크게 보이는 해상도(4K 모니터면 1920×1080)를 고르세요."
+                     : "지금 주 화면은 배율이 1배(일반 모니터)라 켜도 쓰지 않아요. Retina 화면이나, 글자가 크게 보이는 해상도(4K 모니터의 1920×1080 등)로 맞춘 모니터에서 써요.")
+                    .font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+        // 모니터를 바꾸거나 해상도를 바꾸면 위 안내를 다시 그려요
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            m.objectWillChange.send()
+        }
     }
 
     var fpsRow: some View {
