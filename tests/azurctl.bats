@@ -12,6 +12,7 @@ setup() {
   export AZUR_NO_DETACH=1
   export AZUR_DISPLAY_HZ=0   # 화면 주사율은 모르는 것으로 (테스트하는 맥의 화면에 따라 결과가 달라지지 않게)
   export AZUR_DISPLAY_SCALE=0   # 화면 배율도 모르는 것으로
+  export AZUR_GAMEPOLICYCTL="$TMP/no-gamepolicyctl"   # 진짜 맥의 게임 모드 정책은 절대 건드리지 않아요
   mkdir -p "$AZUR_HOME"
 }
 
@@ -894,4 +895,661 @@ fake_d3dmetal() { # [링크 대상]
   [ ! -e "$AZUR_HOME/engine-packages/d3dmetal.info" ]
   run "$AZ" gptk-import "$TMP/no-such"
   [ "$status" -ne 0 ]
+}
+
+# 가짜 gamepolicyctl: 정책을 파일에 적고, status는 진짜와 같은 문장으로 답해요
+fake_gamepolicyctl() { # <처음 정책>
+  export AZUR_GAMEPOLICYCTL="$TMP/gamepolicyctl"
+  export GM_POLICY_FILE="$TMP/policy"
+  echo "$1" > "$GM_POLICY_FILE"
+  {
+    echo '#!/bin/sh'
+    echo 'if [ "$2" = set ]; then echo "$3" > "$GM_POLICY_FILE"; echo "$3" >> "$GM_POLICY_FILE-calls"; exit 0; fi'
+    echo 'case "$(cat "$GM_POLICY_FILE")" in'
+    echo '  on) echo "Game mode is on."; echo "Game mode enablement policy is currently disabled. Game mode is forced always on." ;;'
+    echo '  off) echo "Game mode is off."; echo "Game mode enablement policy is currently disabled. Game mode is forced always off." ;;'
+    echo '  *) echo "Game mode is off."; echo "Game mode enablement policy is currently automatic." ;;'
+    echo 'esac'
+  } > "$AZUR_GAMEPOLICYCTL"
+  chmod +x "$AZUR_GAMEPOLICYCTL"
+}
+
+@test "게임 모드 강제: 자동일 때만 켜고, 우리가 켰을 때만 자동으로 되돌려요" {
+  fake_gamepolicyctl auto
+  run lib game_mode_policy; [ "$output" = auto ]
+  # 설정이 꺼져 있으면 아무것도 안 해요
+  lib game_mode_force_begin
+  [ "$(cat "$TMP/policy")" = auto ]; [ ! -f "$TMP/policy-calls" ]
+  "$AZ" set game_mode_force 1
+  lib game_mode_force_begin
+  [ "$(cat "$TMP/policy")" = on ]; [ -f "$AZUR_HOME/.game-mode-forced" ]
+  run lib game_mode_policy; [ "$output" = on ]
+  lib game_mode_force_end
+  [ "$(cat "$TMP/policy")" = auto ]; [ ! -f "$AZUR_HOME/.game-mode-forced" ]
+}
+
+@test "게임 모드 강제: 사용자가 이미 켜 두거나 꺼 둔 정책은 건드리지 않아요" {
+  fake_gamepolicyctl on
+  "$AZ" set game_mode_force 1
+  lib game_mode_force_begin; lib game_mode_force_end
+  [ "$(cat "$TMP/policy")" = on ]; [ ! -f "$TMP/policy-calls" ]
+  echo off > "$TMP/policy"
+  run lib game_mode_policy; [ "$output" = off ]
+  lib game_mode_force_begin; lib game_mode_force_end
+  [ "$(cat "$TMP/policy")" = off ]; [ ! -f "$TMP/policy-calls" ]
+}
+
+@test "게임 모드 강제: 설정을 끄면 바로 되돌리고, 도구가 없으면 조용히 넘어가요" {
+  fake_gamepolicyctl auto
+  "$AZ" set game_mode_force 1
+  lib game_mode_force_begin
+  [ "$(cat "$TMP/policy")" = on ]
+  "$AZ" set game_mode_force 0
+  [ "$(cat "$TMP/policy")" = auto ]; [ ! -f "$AZUR_HOME/.game-mode-forced" ]
+  run "$AZ" settings; [[ "$output" == *"game_mode_tool=1"* ]] || false
+  export AZUR_GAMEPOLICYCTL="$TMP/no-gamepolicyctl"
+  "$AZ" set game_mode_force 1
+  run lib game_mode_policy; [ "$output" = none ]
+  run lib game_mode_force_begin; [ "$status" -eq 0 ]
+  run "$AZ" settings; [[ "$output" == *"game_mode_tool=0"* ]] || false
+}
+
+@test "굳은 채 꺼진 게임: 남은 것까지 모두 끄고, 평소처럼 꺼진 게임은 건드리지 않아요" {
+  mkdir -p "$AZUR_HOME/logs"
+  local fake='cmd_stop() { : > "$AZUR_HOME/stopped"; }; game_ended_cleanup'
+  run lib eval "$fake 0"
+  [ "$status" -ne 0 ]
+  [ ! -e "$AZUR_HOME/stopped" ]
+  run lib eval "$fake 1"
+  [ "$status" -eq 0 ]
+  [ -e "$AZUR_HOME/stopped" ]
+  grep -q "멈춘 채 꺼져서" "$AZUR_HOME/logs/stalls.log"
+}
+
+@test "굳은 채 꺼짐: 기록이 조용했어도 꺼지면서 기록을 남긴 판은 평소처럼 끈 판으로 봐요" {
+  local pl now
+  pl="$(lib eval 'echo "$PLAYER_LOG"')"
+  mkdir -p "$(dirname "$pl")"; : > "$pl"
+  now=$(date +%s)
+  run lib ended_frozen 0 "$now"; [ "$status" -ne 0 ]
+  touch -t "$(date -r $((now - 4)) +%Y%m%d%H%M.%S)" "$pl"    # 꺼지기 4초 전에 썼어요 (창 포커스 줄)
+  run lib ended_frozen 1 "$now"; [ "$status" -ne 0 ]
+  touch -t "$(date -r $((now - 40)) +%Y%m%d%H%M.%S)" "$pl"   # 40초째 그대로인 채 꺼졌어요
+  run lib ended_frozen 1 "$now"; [ "$status" -eq 0 ]
+}
+
+# sample 출력 모양 그대로 (2026-12-04 진단에서 줄여 옮김): 깊이 d인 줄은 앞에 4+2d칸을 써요
+sample_fixture() {
+  printf '%s\n' 'Analysis of sampling AzurPromilia.exe (pid 1) every 1 millisecond' '' 'Call graph:' \
+    '    66 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)' \
+    '    + 66 start  (in dyld) + 3253  [0x1]' \
+    '    +   66 __wine_main  (in ntdll.so) + 463  [0x2]' \
+    '    +     59 run  (in AppKit) + 522  [0x3]' \
+    '    +     ! 59 nextEvent  (in AppKit) + 1  [0x4]' \
+    '    +     7 idle  (in AppKit) + 2  [0x5]' \
+    '    66 Thread_2' \
+    '    + 66 thread_start  (in libsystem_pthread.dylib) + 8  [0x6]' '' \
+    'Total number in stack (recursive counted multiple, when >=5):' \
+    '        66       start  (in dyld) + 3253  [0x1]' '' \
+    'Sort by top of stack, same collapsed (when >= 5):' \
+    '        nextEvent  (in AppKit)        59' \
+    'Binary Images:' \
+    '       0x1 - 0x2 +dyld (1) <ABC> /usr/lib/dyld'
+}
+
+@test "굳음 진단: sample의 들여쓰기를 깊이 숫자로 줄이고, 진단 파일은 최근 것만 남겨요" {
+  local out
+  out="$(sample_fixture | lib sample_compact)"
+  [[ "$out" == *"Call graph: (줄 앞 숫자는 함수 깊이예요)"* ]] || false
+  [[ "$out" == *$'\n    66 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)\n   1 66 start  (in dyld) + 3253  [0x1]\n   2 66 __wine_main'* ]] || false
+  [[ "$out" == *$'\n   3 59 run  (in AppKit)'*$'\n   4 59 nextEvent'*$'\n   3 7 idle'*$'\n    66 Thread_2\n   1 66 thread_start'* ]] || false
+  [[ "$out" == *$'\n        66       start  (in dyld) + 3253  [0x1]'* ]] || false   # 다른 부분은 그대로
+  [[ "$out" == *"        nextEvent  (in AppKit)        59" ]] || false
+  [[ "$out" != *"Binary Images"* ]] || false
+
+  # 진단을 새로 남기면 굳음 진단은 최근 5개만 남고, 충돌 진단은 건드리지 않아요
+  mkdir -p "$AZUR_HOME/logs" "$TMP/bin"
+  local i
+  for i in 1 2 3 4 5 6; do
+    : > "$AZUR_HOME/logs/hang-20261201-00000$i.txt"; touch -t "20261201000$i" "$AZUR_HOME/logs/hang-20261201-00000$i.txt"
+  done
+  : > "$AZUR_HOME/logs/crash-20261201-000000.txt"; touch -t 202612010000 "$AZUR_HOME/logs/crash-20261201-000000.txt"
+  { echo '#!/bin/sh'; echo 'cat "$SAMPLE_FIXTURE"'; } > "$TMP/bin/sample"; chmod +x "$TMP/bin/sample"
+  sample_fixture > "$TMP/sample.txt"
+  # 강제 종료와 감시처럼 $(...) 안에서 불러요 (없는 프로세스라 ps가 실패해도 진단은 끝까지 남겨요)
+  run env PATH="$TMP/bin:$PATH" SAMPLE_FIXTURE="$TMP/sample.txt" bash -c 'AZUR_LIB_ONLY=1 source "$1"; f="$(hang_diagnose 999999 시험)"; echo "$f"' _ "$AZ"
+  [ "$status" -eq 0 ]
+  [ -f "$output" ]
+  grep -q '^   4 59 nextEvent' "$output"
+  if grep -q 'Binary Images' "$output"; then false; fi
+  [ "$(ls "$AZUR_HOME/logs" | grep -c '^hang-')" -eq 5 ]
+  [ ! -e "$AZUR_HOME/logs/hang-20261201-000001.txt" ] && [ ! -e "$AZUR_HOME/logs/hang-20261201-000002.txt" ]
+  [ -e "$AZUR_HOME/logs/crash-20261201-000000.txt" ]
+}
+
+@test "auto_quit: 기본은 켜짐이고 0과 1만 받아요" {
+  [ "$("$AZ" get auto_quit)" = 1 ]
+  "$AZ" set auto_quit 0
+  [ "$("$AZ" get auto_quit)" = 0 ]
+  run "$AZ" set auto_quit 2
+  [ "$status" -ne 0 ]
+}
+
+# ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
+
+# Wine 디버거가 남기는 모양 그대로: 64비트 게임 충돌 하나, 그 뒤에 32비트 NGM 충돌 하나
+crash_fixture() {
+  local d="$AZUR_HOME/prefix/drive_c/windows/temp"
+  mkdir -p "$d"
+  cat > "$d/azur-crash.txt" <<'EOF'
+WineDbg attached to pid 0120
+Unhandled exception: page fault on read access to 0x0000000000000010 in 64-bit code (0x00000180a1b2c3).
+Register dump:
+ rip:00000180a1b2c3 rsp:000000000031fe40 rbp:000000000031fea0 eflags:00010246 (  R- --  I  Z- -P- )
+Stack dump:
+0x0000000031fe40:  0000000000000001 0000000000000000
+Backtrace:
+=>0 0x00000180a1b2c3 in unityplayer (+0x1b2c3) (0x0000000031fea0)
+  1 0x00000180a10010 in unityplayer (+0x10010) (0x0000000031ff00)
+  2 0x006fffff9d14a9 in kernel32 (+0x114a9) (0000000000000000)
+  3 0x006fffffbc0da3 in ntdll (+0x10da3) (0000000000000000)
+0x00000180a1b2c3 unityplayer+0x1b2c3: movq 0x10(%rax), %rcx
+Modules:
+Module	Address					Debug info	Name (25 modules)
+PE	        140000000-       141000000	Deferred        azurpromilia
+Threads:
+process  tid      prio    name (all IDs are in hex)
+00000120 (D) C:\Nexon\AzurPromilia\AzurPromilia.exe
+	00000124    0 main
+System information:
+    Wine build: wine-11.0
+    Platform: x86_64 (guest: i386)
+    Version: Windows 10
+    Host system: Darwin
+    Host version: 27.0.0
+EOF
+  wc -c < "$d/azur-crash.txt" | tr -d ' ' > "$TMP/first-size"
+  cat >> "$d/azur-crash.txt" <<'EOF'
+WineDbg attached to pid 0200
+Unhandled exception: page fault on write access to 0x00000000 in wow64 32-bit code (0x00401234).
+Backtrace:
+=>0 0x00401234 in ngm (+0x1234) (0x0062fe80)
+  1 0x0040abcd in ngm (+0xabcd) (0x0062fea0)
+Modules:
+Threads:
+00000200 (D) C:\ProgramData\Nexon\NGM\NGM.exe
+System information:
+    Wine build: wine-11.0
+EOF
+}
+
+# 버전 정보만 든 가짜 실행 파일: fake_pe <파일> <a.b.c.d>
+fake_pe() {
+  mkdir -p "$(dirname "$1")"
+  python3 - "$1" "$2" <<'PY'
+import struct, sys
+a, b, c, d = (int(x) for x in sys.argv[2].split("."))
+open(sys.argv[1], "wb").write(b"MZ" + b"\0" * 200 + b"\xbd\x04\xef\xfe"
+                              + struct.pack("<IIII", 0x10000, (a << 16) | b, (c << 16) | d, 0) + b"\0" * 64)
+PY
+}
+
+@test "충돌 기록: 프로그램, 예외, 위치를 읽고, 시작 위치 뒤에 덧붙은 것만 봐요" {
+  crash_fixture
+  run lib crash_read summary 0
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[0]}" = "$(printf 'AzurPromilia.exe\tpage fault on read access to 0x0000000000000010\tunityplayer+0x1b2c3 < unityplayer+0x10010 < kernel32+0x114a9 < ntdll+0x10da3')" ]
+  [ "${lines[1]}" = "$(printf 'NGM.exe\tpage fault on write access to 0x00000000\tngm+0x1234 < ngm+0xabcd')" ]
+  run lib crash_read summary "$(cat "$TMP/first-size")"
+  [ "${#lines[@]}" -eq 1 ]
+  [[ "${lines[0]}" == "NGM.exe"* ]] || false
+  # 파일이 새로 만들어졌으면(시작 위치가 크기보다 크면) 처음부터 봐요
+  run lib crash_read summary 999999
+  [ "${#lines[@]}" -eq 2 ]
+  # 진단에 넣는 글: 레지스터, 스택 값, 모듈 목록은 빼요
+  run lib crash_read text 0 AzurPromilia.exe
+  [[ "$output" == *"충돌한 프로그램: AzurPromilia.exe"* ]] || false
+  [[ "$output" == *"=>0 0x00000180a1b2c3 in unityplayer (+0x1b2c3)"* ]] || false
+  [[ "$output" == *"unityplayer+0x1b2c3: movq"* ]] || false
+  [[ "$output" == *"Host version: 27.0.0"* ]] || false
+  [[ "$output" != *"rip:"* ]] || false
+  [[ "$output" != *"Stack dump"* ]] || false
+  [[ "$output" != *"Deferred"* ]] || false
+  [[ "$output" != *"ngm (+0x1234)"* ]] || false
+}
+
+@test "구성 요소 버전: 실행 파일의 버전을 읽고, 바뀌면 versions.log에 적어요" {
+  local c="$AZUR_HOME/prefix/drive_c"
+  fake_pe "$c/Nexon/NexonPlug/NexonPlug.exe" 4.1.0.76
+  fake_pe "$c/ProgramData/Nexon/NGM/NGM.exe" 1.2026.1125.1928
+  run lib component_versions
+  [[ "$output" == *"plug=4.1.0.76"* ]] || false
+  [[ "$output" == *"ngm=1.2026.1125.1928"* ]] || false
+  [[ "$output" == *"game=없음"* ]] || false
+  [[ "$output" == *"engine=default"* ]] || false
+  lib versions_note "시험"
+  grep -q "처음 기록 (시험)" "$AZUR_HOME/logs/versions.log"
+  lib versions_note "시험"
+  [ "$(wc -l < "$AZUR_HOME/logs/versions.log")" -eq 1 ]   # 그대로면 적지 않아요
+  fake_pe "$c/ProgramData/Nexon/NGM/NGM.exe" 1.2026.1203.1000
+  lib versions_note "게임 시작"
+  grep -q "바뀜 (게임 시작): ngm 1.2026.1125.1928 → 1.2026.1203.1000$" "$AZUR_HOME/logs/versions.log"
+  run "$AZ" versions
+  [[ "$output" == *"ngm=1.2026.1203.1000"* ]] || false
+  [[ "$output" == *"바뀜 (게임 시작)"* ]] || false
+}
+
+@test "실행 기록: 두 판 연달아 꺼지면 알리고, 잘 끝난 판 뒤로 바뀐 것과 켜 둔 실험 설정을 짚어요" {
+  mkdir -p "$AZUR_HOME/cache" "$AZUR_HOME/logs"
+  printf 'game=1-1\nngm=1.0.0.1\nplug=4.1.0.76\n' > "$AZUR_HOME/cache/versions.tsv"
+  lib launch_note ok 1200
+  cmp "$AZUR_HOME/cache/versions.tsv" "$AZUR_HOME/cache/versions-ok.tsv"   # 잘 끝난 판의 버전이 기준이에요
+  run lib launch_trouble; [ -z "$output" ]
+  lib launch_note crash 30 "page fault"
+  run lib launch_trouble; [ -z "$output" ]   # 한 번은 아직 몰라요
+  lib launch_note early 12
+  run lib launch_trouble
+  [[ "$output" == "crash none none "* ]] || false
+  # 넥슨 업데이트 뒤로 꺼지면 무엇이 바뀌었는지, 켜 둔 실험 설정은 무엇인지
+  printf 'game=1-1\nngm=1.0.0.2\nplug=4.1.0.76\n' > "$AZUR_HOME/cache/versions.tsv"
+  "$AZ" set cpu_limit 4
+  "$AZ" set hdr 1
+  run lib launch_trouble
+  [[ "$output" == "update ngm cpu_limit,hdr "* ]] || false
+  # 안전하게 켜도 꺼졌어요
+  lib launch_note crash 20 "page fault [안전하게 켬]"
+  run lib launch_trouble
+  [[ "$output" == "safe ngm "* ]] || false
+  # 그 뒤로 잘 끝나면 알림은 사라지고, 기준 버전도 새로 잡아요
+  lib launch_note ok 900
+  run lib launch_trouble; [ -z "$output" ]
+  cmp "$AZUR_HOME/cache/versions.tsv" "$AZUR_HOME/cache/versions-ok.tsv"
+  run lib launch_recent 2
+  [[ "${lines[0]}" == *"충돌  20초  page fault [안전하게 켬]" ]] || false
+  [[ "${lines[1]}" == *"잘 끝남  900초" ]] || false
+}
+
+@test "판의 결과: 충돌, 런처로 끔, 강제 종료, 금방 꺼짐, 잘 끝남을 가려 적어요" {
+  crash_fixture
+  mkdir -p "$AZUR_HOME/logs"
+  local now q='osascript() { :; };'   # 맥 알림은 띄우지 않아요
+  now=$(date +%s)
+  # 게임이 충돌했어요: 진단을 남기고 런처가 물어볼 표시를 해요
+  lib eval "$q game_ended_note $((now - 300)) $now 0 0"
+  grep -q " crash 300 page fault on read access to 0x0000000000000010 unityplayer+0x1b2c3" "$AZUR_HOME/logs/launches.log"
+  read -r _ diag exe < "$AZUR_HOME/.game-crashed"
+  [ "$exe" = AzurPromilia.exe ]
+  grep -q "충돌한 프로그램: AzurPromilia.exe" "$AZUR_HOME/logs/$diag"
+  grep -q "in unityplayer (+0x1b2c3)" "$AZUR_HOME/logs/$diag"
+  grep -q "## 넥슨·게임 버전" "$AZUR_HOME/logs/$diag"
+  # 충돌 기록에 새로 덧붙은 게 없으면 충돌이 아니에요
+  local end n
+  end="$(wc -c < "$AZUR_HOME/prefix/drive_c/windows/temp/azur-crash.txt" | tr -d ' ')"
+  lib eval "$q game_ended_note $((now - 20)) $now 0 $end"
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " early 20$"
+  lib eval "$q game_ended_note $((now - 2000)) $now 0 $end"
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " ok 2000$"
+  lib eval "$q game_ended_note $((now - 2000)) $now 1 $end"
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " hang 2000$"
+  # 런처의 종료로 꺼졌으면 quit, 강제 종료면 여기서는 적지 않아요 (cmd_force_quit이 적어요)
+  echo "$now stop" > "$AZUR_HOME/.stopped"
+  lib eval "$q game_ended_note $((now - 20)) $now 0 $end"
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " quit 20$"
+  echo "$now force" > "$AZUR_HOME/.stopped"
+  n="$(wc -l < "$AZUR_HOME/logs/launches.log")"
+  lib eval "$q game_ended_note $((now - 20)) $now 0 $end"
+  [ "$(wc -l < "$AZUR_HOME/logs/launches.log")" -eq "$n" ]
+  # 런처로 끈 지 오래됐으면 상관없어요
+  echo "$((now - 600)) stop" > "$AZUR_HOME/.stopped"
+  lib eval "$q game_ended_note $((now - 20)) $now 0 $end"
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " early 20$"
+}
+
+@test "판의 결과: 게임 엔진(Unity)이 스스로 처리한 충돌도 충돌로 적어요" {
+  mkdir -p "$AZUR_HOME/logs"
+  local pl="$AZUR_HOME/prefix/drive_c/users/crossover/AppData/LocalLow/manjuu/AzurPromilia"
+  mkdir -p "$pl"
+  printf 'Loading...\nCrash!!!\nSymInit: Symbol-SearchPath: x\n========== OUTPUTTING STACK TRACE ==================\n0x00007FF6A0001234 (UnityPlayer) Foo\n========== END OF STACKTRACE ===========\n' > "$pl/Player.log"
+  local now; now=$(date +%s)
+  lib eval "osascript() { :; }; game_ended_note $((now - 100)) $now 0 0"
+  grep -q " crash 100 Unity 충돌 처리 (Player.log)" "$AZUR_HOME/logs/launches.log"
+  read -r _ diag _ < "$AZUR_HOME/.game-crashed"
+  grep -q "0x00007FF6A0001234 (UnityPlayer) Foo" "$AZUR_HOME/logs/$diag"
+  run grep -q "SymInit" "$AZUR_HOME/logs/$diag"   # 기호 경로 줄은 빼요
+  [ "$status" -ne 0 ]
+}
+
+@test "게임이 안 켜짐: NGM이 충돌했으면 충돌로, 아니면 안 켜짐으로 적어요" {
+  crash_fixture
+  mkdir -p "$AZUR_HOME/logs"
+  local now end; now=$(date +%s)
+  run lib play_failed_note $((now - 150)) "$now" "$(cat "$TMP/first-size")"
+  [ "$status" -eq 0 ]
+  grep -q " crash 150 NGM.exe page fault on write access to 0x00000000 ngm+0x1234" "$AZUR_HOME/logs/launches.log"
+  read -r _ diag exe < "$AZUR_HOME/.game-crashed"
+  [ "$exe" = NGM.exe ]
+  grep -q "충돌한 프로그램: NGM.exe" "$AZUR_HOME/logs/$diag"
+  "$AZ" crash-seen
+  [ ! -f "$AZUR_HOME/.game-crashed" ]
+  end="$(wc -c < "$AZUR_HOME/prefix/drive_c/windows/temp/azur-crash.txt" | tr -d ' ')"
+  run lib play_failed_note $((now - 150)) "$now" "$end"
+  [ "$status" -eq 1 ]
+  tail -1 "$AZUR_HOME/logs/launches.log" | grep -q " nostart 150 로그인이나 점검 대기$"
+}
+
+@test "설정 적용: Wine 오류 창을 끄고, 충돌 위치를 기록 파일에 덧붙이게 해요 (64·32비트)" {
+  lib eval 'reg_sync() { printf "%s\n" "$@" > "$AZUR_HOME/reg.txt"; }; apply_settings'
+  grep -qxF 'HKCU|Software\Wine\WineDbg|ShowCrashDialog|dword|0' "$AZUR_HOME/reg.txt"
+  grep -qxF 'HKLM|Software\Microsoft\Windows NT\CurrentVersion\AeDebug|Debugger|sz|C:\windows\system32\cmd.exe /c C:\windows\system32\winedbg.exe --auto %ld %ld >> C:\windows\temp\azur-crash.txt 2>&1' "$AZUR_HOME/reg.txt"
+  grep -qxF 'HKLM|Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug|Debugger|sz|C:\windows\system32\cmd.exe /c C:\windows\system32\winedbg.exe --auto %ld %ld >> C:\windows\temp\azur-crash.txt 2>&1' "$AZUR_HOME/reg.txt"
+  grep -qxF 'HKLM|Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug|Auto|sz|1' "$AZUR_HOME/reg.txt"
+  # 레지스트리 파일에는 역슬래시를 두 번 써서 들어가요
+  fake_wine
+  lib eval 'w() { cp "$DRIVE_C/windows/temp/azur-settings.reg" "$AZUR_HOME/out.reg"; }; reg_sync "HKLM|Software\Microsoft\Windows NT\CurrentVersion\AeDebug|Debugger|sz|$CRASH_DEBUGGER" >/dev/null'
+  grep -qxF '"Debugger"="C:\\windows\\system32\\cmd.exe /c C:\\windows\\system32\\winedbg.exe --auto %ld %ld >> C:\\windows\\temp\\azur-crash.txt 2>&1"' "$AZUR_HOME/out.reg"
+}
+
+@test "안전하게 켜기: 실험 설정(AVX2, 세마포어 재사용, 코어 수, HDR, 업스케일)을 이번만 빼요" {
+  env_wine
+  unset WINENCPU WINE_AZUR_SEMAPHORE_REUSE
+  "$AZ" set cpu_limit 4; "$AZ" set hdr 1; "$AZ" set avx2 1; "$AZ" set sem_reuse 1; "$AZ" set upscale 2
+  run launch_env
+  [[ "$output" == *"WINENCPU=4"* ]] || false
+  [[ "$output" == *"ROSETTA_ADVERTISE_AVX=1"* ]] || false
+  [[ "$output" == *"WINE_AZUR_SEMAPHORE_REUSE=1"* ]] || false
+  [[ "$output" == *"DXMT_AUTO_HDR=1"* ]] || false
+  [[ "$output" == *"DXMT_METALFX_SPATIAL_SWAPCHAIN=1"* ]] || false
+  export AZUR_SAFE=1
+  run launch_env
+  [[ "$output" != *"WINENCPU="* ]] || false
+  [[ "$output" != *"ROSETTA_ADVERTISE_AVX"* ]] || false
+  [[ "$output" == *"WINE_AZUR_SEMAPHORE_REUSE=0"* ]] || false
+  [[ "$output" != *"DXMT_AUTO_HDR"* ]] || false
+  [[ "$output" != *"METALFX"* ]] || false
+  [[ "$output" != *"metalSpatialUpscaleFactor"* ]] || false
+  [ "$("$AZ" get cpu_limit)" = 4 ]   # 저장된 설정은 그대로예요
+}
+
+@test "live: 보낼 충돌 진단과 연달아 꺼짐을 알려요" {
+  mkdir -p "$AZUR_HOME/logs"
+  run "$AZ" live
+  [[ "$output" == *"crash=none crash_exe=none trouble=none trouble_what=none risky=none trouble_at=0 safe=no"* ]] || false
+  : > "$AZUR_HOME/logs/crash-20261204-120000.txt"
+  echo "1733300000 crash-20261204-120000.txt NGM.exe" > "$AZUR_HOME/.game-crashed"
+  lib launch_note crash 30 x
+  lib launch_note early 10
+  run "$AZ" live
+  [[ "$output" == *"crash=crash-20261204-120000.txt crash_exe=NGM.exe"* ]] || false
+  [[ "$output" == *"trouble=crash trouble_what=none risky=none trouble_at="* ]] || false
+  [[ "$output" != *"trouble_at=0 "* ]] || false
+  # 진단 파일이 지워졌으면 묻지 않아요
+  rm -f "$AZUR_HOME/logs/crash-20261204-120000.txt"
+  run "$AZ" live
+  [[ "$output" == *"crash=none crash_exe=none"* ]] || false
+}
+
+@test "문제 보고: 최근 실행, 구성 요소 버전, 최근 충돌을 넣고 다른 사용자 경로는 가려요" {
+  crash_fixture
+  mkdir -p "$AZUR_HOME/logs"
+  lib launch_note crash 30 "page fault"
+  run lib eval 'echo "/Users/someone/x Z:\Users\someone\y" | redact'
+  [ "$output" = '/Users/*/x Z:\Users\*\y' ]
+  run "$AZ" report
+  [[ "$output" == *"#### 최근 실행"*"충돌  30초  page fault"* ]] || false
+  [[ "$output" == *"#### 넥슨·게임 버전"*"plug=없음"* ]] || false
+  [[ "$output" == *"#### 최근 충돌"*"NGM.exe"* ]] || false
+}
+
+# ---- 프레임 기록 (frames) ----
+
+# 가짜 넥슨 플러그 기록: 이번 판 게임(AzurPromilia.exe) HUD 줄 100초(길이는 셋째 인자). 마지막 30초만 40FPS(GPU 15ms), 그 앞은 60FPS,
+# 10초마다 첫 프레임은 60ms로 튀고 40초째에 1.2초 멈춰요. 넥슨 플러그의 HUD 줄, libMTLHud 알림, Wine 줄이 섞여 있고
+# 기록 위치($TMP/hud-mark) 앞에는 지난 판 게임 줄이 있어요. 이름을 주면 모든 줄의 프로그램 이름을 그것으로 (Wine은 "wine")
+hud_fixture() { # <기록 파일> [프로그램 이름] [초]
+  python3 - "$1" "$TMP/hud-mark" "${2:-}" "${3:-100}" <<'PY'
+import sys, time
+path, markf, only, secs = sys.argv[1:]
+secs = int(secs)
+base = time.mktime((2026, 12, 4, 21, 0, 0, 0, 0, -1))
+def stamp(t): return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + '.%03d' % int((t % 1) * 1000)
+def hud(t, name, pid, frame, pairs):
+    name = only or name
+    return f"{stamp(t)} {name}[{pid}:777] metal-HUD: {frame},5.33,150.05," + ",".join(f"{a:.2f},{b:.2f}" for a, b in pairs) + "\n"
+with open(path, 'w') as f:
+    for s in range(5):
+        f.write(hud(base - 100 + s, 'AzurPromilia.exe', 111, s * 30, [(33.33, 20.0)] * 30))
+    f.write('err:   something from wine\n')
+    mark = f.tell()
+    t, frame = base, 0
+    for s in range(secs):
+        heavy = s >= secs - 30
+        pairs = []
+        for k in range(40 if heavy else 60):
+            if s % 10 == 0 and k == 0: pairs.append((60.0, 4.0))
+            elif s == 40 and k == 30: pairs.append((1200.0, 3.0))
+            else: pairs.append((25.0, 15.0) if heavy else (16.67, 6.0))
+        t += sum(a for a, _ in pairs) / 1000.0; frame += len(pairs)
+        f.write(hud(t, 'AzurPromilia.exe', 222, frame, pairs))
+        if s % 7 == 0: f.write(hud(t, 'NexonPlug.exe', 333, frame, [(16.67, 1.0)] * 60))
+        if s % 5 == 0: f.write(stamp(t) + ' AzurPromilia.exe[222:777] [libMTLHud] Metric com.apple.hud-stat.fps already exist\n')
+open(markf, 'w').write(str(mark))
+PY
+}
+
+@test "frames: 이번 판 게임의 HUD 줄만 골라 끊김, GPU, 알맞은 FPS 상한을 정리해요" {
+  mkdir -p "$AZUR_HOME/logs"
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  printf 'engine=default\ncap=\nhz=0\nsem=1\npower=ac\n' > "$AZUR_HOME/.plug-env"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" frames
+  [[ "$output" == *"프레임 5,400개"* ]] || false
+  [[ "$output" == *"설정: 엔진 default · FPS 상한 없음"* ]] || false
+  [[ "$output" == *"튄 프레임"*": 10번"* ]] || false
+  [[ "$output" == *"0.25초 넘게 멈춘 프레임: 1번"* ]] || false
+  [[ "$output" == *"GPU에 여유가 있어요"* ]] || false
+  [[ "$output" == *"## 가장 무거운 1분"* ]] || false
+  grep -qE '^  40: +0\.2% / +0\.2%  ← 가장 무거운 1분에도' <<< "$output"
+  grep -E '^  60: ' <<< "$output" | grep -vq '←'
+  # 원본 줄은 이번 판 게임 것만 (지난 판, 넥슨 플러그, libMTLHud 알림은 빼요)
+  gz="$(ls "$AZUR_HOME"/logs/frames-*.hud.gz)"
+  run bash -c "gzip -dc '$gz'"
+  [[ "$output" == *"AzurPromilia.exe[222:777] metal-HUD:"* ]] || false
+  [[ "$output" == *"# env: engine=default"* ]] || false
+  [[ "$output" != *"NexonPlug.exe"* ]] || false
+  [[ "$output" != *"[111:"* ]] || false
+  [[ "$output" != *"libMTLHud"* ]] || false
+  # 원본을 다시 분석해도 같은 요약이 나와요
+  run "$AZ" frames "$(basename "$gz")"
+  [[ "$output" == *"프레임 5,400개"*"  40:   0.2% /   0.2%  ←"* ]] || false
+  # 1분 반보다 짧은 기록은 가장 무거운 1분을 따로 보지 않아요
+  rm -f "$AZUR_HOME"/logs/frames-*
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log" "" 40
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" frames
+  [[ "$output" == *"프레임 1,800개"* ]] || false
+  [[ "$output" != *"가장 무거운 1분"* ]] || false
+  grep -qE '^  40: +0\.2%  ← 99% 넘게 지켜요$' <<< "$output"
+}
+
+@test "frames: 이름이 wine으로 찍혀도 게임의 프로세스 번호로 골라요" {
+  mkdir -p "$AZUR_HOME/logs"
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log" wine
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run bash -c "ls '$AZUR_HOME'/logs/frames-* 2>/dev/null | wc -l"
+  [ "$(echo "$output" | tr -d ' ')" = 0 ]
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")" 222
+  run "$AZ" frames
+  [[ "$output" == *"· AzurPromilia.exe"*"프레임 5,400개"* ]] || false
+  run bash -c "gzip -dc '$AZUR_HOME'/logs/frames-*.hud.gz"
+  [[ "$output" == *"wine[222:777] metal-HUD:"* ]] || false
+  [[ "$output" != *"[333:"* ]] || false
+  [[ "$output" == *"# exe: AzurPromilia.exe"* ]] || false
+}
+
+@test "frames: 상한을 건 기록은 그보다 높은 상한을 따지지 않고, 기록이 없으면 아무것도 남기지 않아요" {
+  mkdir -p "$AZUR_HOME/logs"
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  printf 'cap=60\nhz=120\n' > "$AZUR_HOME/.plug-env"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" frames
+  [[ "$output" == *"FPS 상한 60 · 화면 120Hz"* ]] || false
+  [[ "$output" == *"상한 60을 건 기록이라"* ]] || false
+  [[ "$output" != *" 120: "* ]] || false
+  [[ "$output" == *"  60: "* ]] || false
+  # HUD 줄이 없는 기록 (프레임 기록을 켜지 않았어요)
+  rm -f "$AZUR_HOME"/logs/frames-*
+  echo "err:   nothing here" > "$AZUR_HOME/logs/nexonplug.log"
+  lib frames_save 1764849600 0
+  run bash -c "ls '$AZUR_HOME'/logs/frames-* 2>/dev/null | wc -l"
+  [ "$(echo "$output" | tr -d ' ')" = 0 ]
+  run "$AZ" frames
+  [[ "$output" == *"아직 프레임 기록이 없어요"* ]] || false
+}
+
+@test "frames: 최근 기록 5개만 남겨요" {
+  mkdir -p "$AZUR_HOME/logs"
+  for i in 1 2 3 4 5 6; do
+    : > "$AZUR_HOME/logs/frames-2026120${i}-000000.txt"; : > "$AZUR_HOME/logs/frames-2026120${i}-000000.hud.gz"
+    touch -t "20261201000${i}" "$AZUR_HOME/logs/frames-2026120${i}-000000.txt"
+  done
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run bash -c "ls '$AZUR_HOME'/logs/frames-*.txt | wc -l"
+  [ "$(echo "$output" | tr -d ' ')" = 5 ]
+  [ ! -f "$AZUR_HOME/logs/frames-20261201-000000.txt" ]
+  [ ! -f "$AZUR_HOME/logs/frames-20261201-000000.hud.gz" ]
+  [ -f "$AZUR_HOME/logs/frames-20261206-000000.txt" ]
+}
+
+@test "frames on/off: HUD와 기록 환경 변수를 넘기고, 실행 값을 적어 둬요" {
+  env_wine
+  run launch_env
+  [[ "$output" != *"MTL_HUD_LOG_ENABLED"* ]] || false
+  [[ "$output" == *"MTL_HUD_ENABLED=0"* ]] || false
+  [ ! -f "$AZUR_HOME/.plug-env" ]
+  run "$AZ" frames on
+  [[ "$output" == *"프레임 기록을 켰어요"* ]] || false
+  [ "$("$AZ" get frame_log)" = 1 ]
+  "$AZ" set custom_fps 1
+  "$AZ" set fps 60
+  run launch_env
+  [[ "$output" == *"MTL_HUD_ENABLED=1"* ]] || false
+  [[ "$output" == *"MTL_HUD_LOG_ENABLED=1"* ]] || false
+  [[ "$output" == *"DXMT_PACING_LOG=1"* ]] || false
+  grep -qx 'cap=60' "$AZUR_HOME/.plug-env"
+  grep -qx 'engine=default' "$AZUR_HOME/.plug-env"
+  run "$AZ" frames off
+  [ "$("$AZ" get frame_log)" = 0 ]
+  run launch_env
+  [[ "$output" != *"MTL_HUD_LOG_ENABLED"* ]] || false
+  [ ! -f "$AZUR_HOME/.plug-env" ]
+}
+
+@test "문제 보고: 프레임 요약을 넣고, 넥슨 플러그 기록의 HUD 줄은 빼요" {
+  mkdir -p "$AZUR_HOME/logs"
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  echo "err:   last real plug line" >> "$AZUR_HOME/logs/nexonplug.log"
+  python3 -c "import sys; open(sys.argv[1],'a').write(''.join('2026-12-04 21:02:%02d.000 NexonPlug.exe[333:777] metal-HUD: 1,1,1,16.67,5.0\n' % i for i in range(40)))" "$AZUR_HOME/logs/nexonplug.log"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" report
+  [[ "$output" == *"#### 프레임 기록 (가장 최근"*"프레임 5,400개"* ]] || false
+  [[ "$output" != *"## 10초마다"* ]] || false
+  [[ "$output" == *"#### nexonplug.log (마지막 30줄)"*"last real plug line"* ]] || false
+  [[ "$output" != *"metal-HUD:"* ]] || false
+}
+
+@test "frames: 가변 주사율 화면이면 나누어떨어지지 않는 상한(80, 48)도 보고, GPU는 사용률로 판단해요" {
+  mkdir -p "$AZUR_HOME/logs"
+  # 120Hz ProMotion 전체 화면처럼 12.5ms, 20.8ms 간격이 섞인 100초 (GPU는 간격의 90%)
+  python3 - "$AZUR_HOME/logs/nexonplug.log" <<'PY'
+import sys, time
+base = time.mktime((2026, 12, 4, 21, 0, 0, 0, 0, -1))
+cyc = [12.5, 20.83, 16.67]
+with open(sys.argv[1], 'w') as f:
+    t = base
+    for s in range(100):
+        pairs = [(cyc[k % 3], cyc[k % 3] * 0.9) for k in range(60)]
+        t += sum(a for a, _ in pairs) / 1000.0
+        st = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + '.%03d' % int((t % 1) * 1000)
+        f.write(f"{st} AzurPromilia.exe[222:7] metal-HUD: {s},1,1," + ",".join(f"{a:.2f},{b:.2f}" for a, b in pairs) + "\n")
+PY
+  printf 'cap=\nhz=120\n' > "$AZUR_HOME/.plug-env"
+  lib frames_save 1764849600 0 222
+  run "$AZ" frames
+  [[ "$output" == *"가변 주사율"* ]] || false
+  grep -qE '^  80: ' <<< "$output"
+  grep -qE '^  48: ' <<< "$output"
+  [[ "$output" == *"사용률 90%. GPU가 거의 쉬지 않아요"* ]] || false
+  # 고정 주사율 기록(간격이 8.3ms의 배수)에는 나누어떨어지는 값만 나와요
+  rm -f "$AZUR_HOME"/logs/frames-*
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" frames
+  [[ "$output" == *"화면 120Hz를 고르게 나누는 값만 봐요"* ]] || false
+  run grep -qE '^  (80|48): ' <<< "$output"
+  [ "$status" -ne 0 ]
+}
+
+@test "frames: HUD가 GPU 시간을 재지 못한 줄과 강제 종료를 시작한 뒤는 빼요 (원본 줄은 남기고 다시 분석해도 같아요)" {
+  mkdir -p "$AZUR_HOME/logs"
+  hud_fixture "$AZUR_HOME/logs/nexonplug.log"
+  # 10~19초째 게임 줄은 GPU가 모두 0.00 (HUD가 못 잼), 강제 종료는 95초째 줄의 시각에 시작했어요
+  python3 - "$AZUR_HOME/logs/nexonplug.log" "$AZUR_HOME/.frames-cut" <<'PY'
+import sys, time
+path, cutf = sys.argv[1:]
+lines = open(path).read().split('\n')
+game = [i for i, l in enumerate(lines) if 'AzurPromilia.exe[222:' in l and 'metal-HUD:' in l]
+for i in game[10:20]:
+    head, _, vals = lines[i].partition('metal-HUD: ')
+    v = vals.split(',')
+    v[4::2] = ['0.00'] * len(v[4::2])
+    lines[i] = head + 'metal-HUD: ' + ','.join(v)
+open(path, 'w').write('\n'.join(lines))
+open(cutf, 'w').write(str(int(time.mktime(time.strptime(lines[game[95]][:19], '%Y-%m-%d %H:%M:%S')))))
+PY
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  [ ! -f "$AZUR_HOME/.frames-cut" ]
+  run "$AZ" frames
+  [[ "$output" == *"프레임 4,600개"* ]] || false
+  [[ "$output" == *"HUD가 GPU 시간을 재지 못한 10초"* ]] || false
+  [[ "$output" == *"에 강제 종료를 시작해서 그 뒤는 뺐어요"* ]] || false
+  gz="$(ls "$AZUR_HOME"/logs/frames-*.hud.gz)"
+  [ "$(gzip -dc "$gz" | grep -c 'metal-HUD:')" = 100 ]
+  run "$AZ" frames "$(basename "$gz")"
+  [[ "$output" == *"프레임 4,600개"*"강제 종료를 시작해서"* ]] || false
+  # 지난 판에 남은 강제 종료 시각(이번 판보다 앞)은 쓰지 않아요
+  rm -f "$AZUR_HOME"/logs/frames-*
+  echo 1700000000 > "$AZUR_HOME/.frames-cut"
+  lib frames_save 1764849600 "$(cat "$TMP/hud-mark")"
+  run "$AZ" frames
+  [[ "$output" == *"프레임 4,800개"* ]] || false
+  [[ "$output" != *"강제 종료"* ]] || false
+}
+
+@test "frames: 가장 무거운 1분은 GPU가 한가한 로딩보다 전투에서 고르고, 99%를 지키는 상한이 없으면 95%를 알려 줘요" {
+  mkdir -p "$AZUR_HOME/logs"
+  # 상한 48 · 120Hz: 로딩 60초(30 FPS, GPU 3ms) → 필드 80초(48 FPS, GPU 7ms) → 전투 60초(1초에 20.8ms 34개, 29.2ms 7개, 41.7ms 1개, GPU 15ms)
+  python3 - "$AZUR_HOME/logs/nexonplug.log" <<'PY'
+import sys, time
+base = time.mktime((2026, 12, 4, 21, 0, 0, 0, 0, -1))
+with open(sys.argv[1], 'w') as f:
+    t = base
+    for s in range(200):
+        if s < 60: pairs = [(33.33, 3.0)] * 30
+        elif s < 140: pairs = [(20.83, 7.0)] * 48
+        else: pairs = [(20.83, 15.0)] * 34 + [(29.17, 15.0)] * 7 + [(41.67, 15.0)]
+        t += sum(a for a, _ in pairs) / 1000.0
+        st = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + '.%03d' % int((t % 1) * 1000)
+        f.write(f"{st} AzurPromilia.exe[222:7] metal-HUD: {s + 1},1,1," + ",".join(f"{a:.2f},{b:.2f}" for a, b in pairs) + "\n")
+PY
+  printf 'cap=48\nhz=120\n' > "$AZUR_HOME/.plug-env"
+  lib frames_save 1764849600 0 222
+  run "$AZ" frames
+  grep -A2 '^## 가장 무거운 1분' <<< "$output" | grep -q 'GPU 시간: 중간 15.0ms'
+  # 상한 시간 안에 나온 프레임이 90%가 안 되면 "상한에 붙어 있다"고 하지 않아요
+  [[ "$output" != *"붙어 있어서"* ]] || false
+  grep -qE '^  30: +[0-9.]+% / +2\.4%  ← 가장 무거운 1분에도 95% 넘게 지켜요$' <<< "$output"
+  [[ "$output" == *"99% 넘게 지키는 상한은 없어요."* ]] || false
+  grep -E '^  40: ' <<< "$output" | grep -vq '←'
 }

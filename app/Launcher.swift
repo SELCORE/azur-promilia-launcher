@@ -5,10 +5,222 @@ import Carbon.HIToolbox
 import SwiftUI
 import AVFoundation
 
+/// 굳음 확인 창과 진단 보내기 창. 런처 창이 닫혀 있어도, 굳은 게임이 전체 화면이어도 보이게 따로 띄워요.
+@MainActor
+final class HangPanel {
+    static let shared = HangPanel()
+    private var panel: NSPanel?
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show(model: LauncherModel) {
+        if panel == nil {
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 200),
+                            styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            p.title = "아주르 프로밀리아 런처"
+            p.isReleasedWhenClosed = false
+            p.hidesOnDeactivate = false
+            p.isFloatingPanel = true
+            // 굳은 전체 화면 게임 위에도 보여야 해요
+            p.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.contentViewController = NSHostingController(rootView: HangPromptView().environmentObject(model))
+            panel = p
+        }
+        guard let p = panel, !p.isVisible else { return }
+        p.center()
+        NSApp.activate(ignoringOtherApps: true)
+        p.makeKeyAndOrderFront(nil)
+    }
+
+    func close() { panel?.orderOut(nil) }
+}
+
+struct HangPromptView: View {
+    @EnvironmentObject var m: LauncherModel
+
+    @MainActor static func renderSamples(to dir: URL) {
+        let m = LauncherModel()
+        func save<V: View>(_ v: V, _ name: String) {
+            let r = ImageRenderer(content: v.environmentObject(m).background(Color(nsColor: .windowBackgroundColor)))
+            r.scale = 2
+            if let tiff = r.nsImage?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: dir.appendingPathComponent(name))
+            }
+        }
+        func shot(_ name: String) { save(HangPromptView(), name) }
+        m.hangAskOpen = true; m.hangCountdown = 42; shot("hang-ask.png")
+        m.hangCountdown = nil; shot("hang-ask-noauto.png")
+        m.hangAskOpen = false; m.hangReport = URL(fileURLWithPath: "/tmp/hang-20261204-170946.txt"); shot("hang-report.png")
+        if let u = LauncherModel.hangIssueURL(file: URL(fileURLWithPath: "/nonexistent/hang-20261204-170946.txt"), appVersion: m.appVersion) {
+            try? u.absoluteString.write(to: dir.appendingPathComponent("issue-url.txt"), atomically: true, encoding: .utf8)
+        }
+        // 충돌 진단을 보낼지 묻는 창 (게임, NGM)
+        m.reportIsCrash = true; m.crashExe = "AzurPromilia.exe"
+        m.hangReport = URL(fileURLWithPath: "/tmp/crash-20261204-180000.txt"); shot("crash-report.png")
+        m.crashExe = "NGM.exe"; shot("crash-report-ngm.png")
+        let sample = dir.appendingPathComponent("crash-sample.txt")
+        try? """
+        ### 충돌 진단 (게임이 켜진 지 300초에 충돌) 2026-12-04 18:00:00
+        런처 0.6.2.0, 런타임 p9, 엔진 default
+        설정: cpu_limit=0 avx2=1 sem_reuse=1 hdr=0 upscale=0 retina=1 game_mode=1
+
+        ## 충돌 (Wine 디버거)
+        충돌한 프로그램: AzurPromilia.exe
+        Unhandled exception: page fault on read access to 0x0000000000000010 in 64-bit code (0x00000180a1b2c3).
+        Backtrace:
+        =>0 0x00000180a1b2c3 in unityplayer (+0x1b2c3) (0x0000000031fea0)
+          1 0x00000180a10010 in unityplayer (+0x10010) (0x0000000031ff00)
+          2 0x006fffff9d14a9 in kernel32 (+0x114a9) (0000000000000000)
+          3 0x006fffffbc0da3 in ntdll (+0x10da3) (0000000000000000)
+        """.write(to: sample, atomically: true, encoding: .utf8)
+        if let u = LauncherModel.hangIssueURL(file: sample, appVersion: m.appVersion, crash: "AzurPromilia.exe") {
+            try? u.absoluteString.write(to: dir.appendingPathComponent("issue-url-crash.txt"), atomically: true, encoding: .utf8)
+        }
+        // 연달아 꺼졌을 때 런처 창에 뜨는 띠
+        let troubles: [(Trouble, String)] = [
+            (Trouble(kind: "crash", what: [], risky: ["cpu_limit", "hdr"], at: 1), "trouble-crash.png"),
+            (Trouble(kind: "update", what: ["game", "unity", "ngm"], risky: ["engine"], at: 1), "trouble-update.png"),
+            (Trouble(kind: "safe", what: ["ngm"], risky: [], at: 1), "trouble-safe.png"),
+        ]
+        for (t, name) in troubles {
+            save(TroubleNotice(t: t).padding(12).frame(width: 680).background(Color(white: 0.3)), name)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if m.hangAskOpen {
+                Text("게임이 굳은 것 같아요").font(.system(size: 15, weight: .bold))
+                Text("게임이 한동안 아무 반응이 없어요. 끄면 게임, 넥슨 플러그, Wine이 모두 꺼지고 저장하지 않은 진행은 사라져요. 진단은 기록 폴더에 남겨 뒀어요.")
+                    .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                if let left = m.hangCountdown {
+                    Text("답이 없으면 \(left)초 뒤에 자동으로 꺼요.")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange)
+                }
+                HStack {
+                    Spacer()
+                    Button("기다리기") { m.stopHangAsk(waited: true) }
+                    Button("게임 끄기") { m.forceQuitGame() }.keyboardShortcut(.defaultAction)
+                }
+            } else if let f = m.hangReport {
+                Text(m.reportIsCrash ? LauncherModel.crashTitle(m.crashExe) : "진단을 개발자에게 보낼까요?")
+                    .font(.system(size: 15, weight: .bold))
+                if m.reportIsCrash {
+                    Text("충돌한 곳을 진단 파일에 적어 뒀어요. 개발자에게 보낼까요? 넥슨 업데이트 뒤에 생긴 충돌이면 고치는 데 특히 도움이 돼요.")
+                        .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                }
+                Text("보내기를 누르면 브라우저에 GitHub 이슈 작성 화면이 열리고, 진단 파일(\(f.lastPathComponent))이 Finder에 보여요. 그 파일을 이슈 창에 끌어다 놓고 등록하면 돼요. GitHub 계정이 필요하고, 이슈는 누구나 볼 수 있어요.")
+                    .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                Text((m.reportIsCrash
+                      ? "진단에는 런처·런타임 버전, 몇몇 설정, 넥슨·게임 구성 요소 버전, 최근 실행 결과, 충돌한 위치(모듈 이름과 주소), 게임 기록의 오류 줄이 들어 있어요."
+                      : "진단에는 런처·런타임 버전, 몇몇 설정, 넥슨·게임 구성 요소 버전, 최근 실행 결과, 굳은 순간의 스레드 상태가 들어 있어요.")
+                     + " 맥 사용자 이름과 경로는 가려져 있고, 계정 정보는 들어 있지 않아요. 누르기 전에는 아무것도 보내지 않아요.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("내용 보기") { m.viewHangReport() }
+                    Spacer()
+                    Button("보내지 않기") { m.dismissHangReport() }
+                    Button("보내기") { m.sendHangReport() }.keyboardShortcut(.defaultAction)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("게임을 끄는 중이에요…").font(.system(size: 13))
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440, alignment: .leading)
+    }
+}
+
+/// 최근 두 판이 연달아 꺼졌어요 (azurctl.sh live의 trouble, trouble_what, risky, trouble_at)
+struct Trouble: Equatable {
+    /// update: 마지막으로 잘 끝난 판 뒤로 구성 요소가 바뀌었어요, crash: 바뀐 건 없어요, safe: 안전하게 켜도 꺼졌어요
+    let kind: String
+    /// 바뀐 구성 요소 (game, unity, ngm, plug, …)
+    let what: [String]
+    /// 켜 둔 실험 설정 (cpu_limit, hdr, upscale, engine)
+    let risky: [String]
+    /// 마지막 판 시각. 닫은 알림을 기억할 때 써요
+    let at: Int
+}
+
+/// 최근 두 판이 연달아 꺼졌을 때 런처 창에 뜨는 띠: 원인을 짚고 "안전하게 켜기"나 "문제 보고"를 권해요.
+struct TroubleNotice: View {
+    @EnvironmentObject var m: LauncherModel
+    let t: Trouble
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(Self.text(t)).font(.callout).lineLimit(6).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .trailing, spacing: 5) {
+                if t.kind != "safe" {
+                    Button("안전하게 켜기") { m.playSafe() }
+                        .controlSize(.small)
+                        .disabled(m.acting || m.gameRunning)
+                        .help("AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일을 이번 한 번만 빼고 넥슨 플러그부터 새로 켜요. 저장된 설정은 그대로예요.")
+                }
+                Button("문제 보고") { m.report(); m.dismissTrouble() }.controlSize(.small)
+                Button("닫기") { m.dismissTrouble() }.controlSize(.small)
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        .foregroundStyle(.white)
+        .frame(maxWidth: 640, alignment: .leading)
+    }
+
+    static let componentNames: [String: String] = [
+        "game": "게임", "unity": "게임 엔진", "game_nugu": "게임 보안 모듈", "game_grap": "게임 보조 모듈",
+        "plug": "넥슨 플러그", "plug_grap": "넥슨 플러그 보조 모듈", "ngm": "NGM", "ngm_sig": "NGM 보안(SIG)",
+        "ngm_nugu": "NGM 보안 모듈", "runtime": "런타임", "engine": "엔진", "launcher": "런처",
+    ]
+    static let riskyNames: [String: String] = ["cpu_limit": "CPU 코어 수 제한", "hdr": "HDR", "upscale": "업스케일"]
+
+    static func text(_ t: Trouble) -> String {
+        var changed: [String] = []
+        for w in t.what { let n = componentNames[w] ?? w; if !changed.contains(n) { changed.append(n) } }
+        let fixable = t.risky.filter { $0 != "engine" }.map { riskyNames[$0] ?? $0 }
+        let changedNote = changed.isEmpty ? "" : " 마지막으로 잘 끝난 판과 비교해 바뀐 것: \(changed.joined(separator: ", "))."
+        let engineNote = t.risky.contains("engine") ? " 엔진은 안전하게 켜기로 바뀌지 않으니, 설정에서 기본 엔진으로 바꿔 보세요." : ""
+        switch t.kind {
+        case "safe":
+            return "안전하게 켜도 게임이 연달아 꺼졌어요. 실험 설정 때문은 아닌 것 같아요.\(changedNote) 문제 보고로 알려 주세요."
+        case "update":
+            return "게임이 연달아 꺼졌어요.\(changedNote) 넥슨 업데이트와 맞지 않는 거라면 런처를 고쳐야 해요. 문제 보고로 알려 주세요."
+                + (fixable.isEmpty ? "" : " 켜 둔 실험 설정(\(fixable.joined(separator: ", ")))을 이번만 빼고 켜 볼 수도 있어요.")
+                + engineNote
+        default:
+            return "게임이 연달아 꺼졌어요. "
+                + (fixable.isEmpty
+                   ? "안전하게 켜기는 실험 설정(AVX2, 세마포어 재사용 등)을 이번만 빼고 켜요."
+                   : "켜 둔 실험 설정(\(fixable.joined(separator: ", "))) 때문일 수 있어요. 안전하게 켜기는 실험 설정을 이번만 빼고 켜요.")
+                + engineNote
+        }
+    }
+}
+
+/// ⌃⌥⌘G 등록이 실패했는지 (AppDelegate가 적고 설정 창이 읽어요)
+var quitHotKeyFailed = false
+
 @main
 struct AzurLauncherApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = LauncherModel()
+
+    init() {
+        // 개발용: 굳음 창의 세 가지 모습을 그림 파일로 뽑고 끝내요 (화면에는 아무것도 띄우지 않아요).
+        //   AZUR_RENDER_HANG=<폴더> "…/Azur Promilia Launcher.app/Contents/MacOS/…"
+        if let dir = ProcessInfo.processInfo.environment["AZUR_RENDER_HANG"] {
+            HangPromptView.renderSamples(to: URL(fileURLWithPath: dir))
+            exit(0)
+        }
+    }
+
     var body: some Scene {
         WindowGroup("아주르 프로밀리아 런처", id: "main") {
             ContentView()
@@ -167,7 +379,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let id = EventHotKeyID(signature: OSType(0x415A_5552), id: 1)   // 'AZUR'
         RegisterEventHotKey(UInt32(kVK_ANSI_9), UInt32(cmdKey | shiftKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
         let quitID = EventHotKeyID(signature: OSType(0x415A_5552), id: 2)
-        RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey | cmdKey), quitID, GetApplicationEventTarget(), 0, &quitKeyRef)
+        let quitStatus = RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(controlKey | optionKey | cmdKey), quitID, GetApplicationEventTarget(), 0, &quitKeyRef)
+        // 다른 앱이 같은 키를 먼저 잡았으면 등록이 안 돼요. 설정 창에서 알려 줘요.
+        quitHotKeyFailed = quitStatus != noErr
     }
 
     @objc func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
@@ -270,6 +484,8 @@ final class LauncherModel: ObservableObject {
     @Published var errorText: String?
 
     @Published var metalHud = false
+    /// 프레임 기록 (frames): 게임 한 판의 프레임 시간과 GPU 시간을 남겨요. 켜면 Metal HUD도 함께 보여요.
+    @Published var frameLog = false
     @Published var retina = false
     /// 업스케일 (DXMT의 MetalFX Spatial): "0" 끔, "1.5", "2". 켜면 Retina 모드는 스크립트가 꺼요.
     @Published var upscale = "0"
@@ -279,6 +495,9 @@ final class LauncherModel: ObservableObject {
     @Published var leftCmdCtrl = false
     @Published var gameHangul = true
     @Published var gameMode = true
+    @Published var gameModeForce = false
+    /// 게임 모드를 강제로 켜는 도구(Xcode의 gamepolicyctl)가 이 맥에 있는지
+    @Published var gameModeTool = false
     @Published var minimizePlug = true
     @Published var avx2 = true
     /// 세마포어 재사용 (런타임 p9). 0.5.2부터 기본 켜짐, 켠 채 굳으면 자동으로 꺼져요.
@@ -337,6 +556,26 @@ final class LauncherModel: ObservableObject {
     @Published var gameHung = false
     /// 강제 종료 결과 띠
     @Published var forceQuitNote: String?
+    @Published private(set) var forceQuitting = false
+    /// 굳은 게임을 60초 뒤 자동으로 끌지 (설정 auto_quit)
+    @Published var autoQuit = true
+    /// 굳음 확인 창이 떠 있는지, 자동 종료까지 남은 초(자동 종료를 껐으면 nil)
+    @Published var hangAskOpen = false
+    @Published var hangCountdown: Int?
+    /// 보낼지 물어볼 진단 파일
+    @Published var hangReport: URL?
+    /// 보낼지 물어볼 진단이 충돌 진단인지 (아니면 굳음 진단). 충돌 진단은 게임 감시가 남겨요 (live의 crash)
+    @Published var reportIsCrash = false
+    /// 충돌한 프로그램 (live의 crash_exe)
+    @Published var crashExe = ""
+    /// 이미 물어본 충돌 진단 (같은 걸 또 묻지 않게)
+    private var crashAsked = ""
+    /// 최근 두 판이 연달아 꺼졌어요 (live의 trouble). 닫으면 그 판에는 다시 띄우지 않아요.
+    @Published var trouble: Trouble?
+    /// 지금 넥슨 플러그를 "안전하게 켜기"로 켰어요 (live의 safe=yes)
+    @Published var safeSession = false
+    private var hangTimer: Timer?
+    private var hangWaited = false
     /// 넥슨 플러그 파일을 되살렸다는 띠 (azurctl.sh가 "되살렸어요"를 알리면)
     @Published var plugFixNote: String?
     @Published var autoPlay = false
@@ -702,8 +941,28 @@ final class LauncherModel: ObservableObject {
         plugRunning = kv["plug"] == "yes"
         gameRunning = kv["game"] == "yes"
         gameHung = gameRunning && kv["hang"] == "yes"
+        if gameHung {
+            if !hangAskOpen && !hangWaited && !forceQuitting { startHangAsk() }
+        } else {
+            hangWaited = false
+            if hangAskOpen { stopHangAsk() }   // 다시 움직이거나 꺼졌어요
+        }
         firstRun = kv["first"] == "yes"
         semReuseAutoOff = kv["semoff"] == "yes"
+        safeSession = kv["safe"] == "yes"
+        // 충돌: 감시가 진단을 남겼으면 보낼지 물어요. 답하면 crash-seen으로 표시를 지워요.
+        if let name = kv["crash"], name != "none", name != crashAsked, hangReport == nil, !hangAskOpen, !forceQuitting, !gameRunning {
+            let f = appHome.appendingPathComponent("logs").appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: f.path) {
+                crashAsked = name
+                crashExe = kv["crash_exe"] ?? ""
+                reportIsCrash = true
+                hangReport = f
+                syncHangPanel()
+            }
+        }
+        let t = Self.parseTrouble(kv)
+        if t != trouble { trouble = t }
         compilingShaders = gameRunning && kv["shaders"] == "yes"
         gameCPU = Int(kv["game_cpu"] ?? "0") ?? 0
         gameMem = Int(kv["game_mem"] ?? "0") ?? 0
@@ -769,6 +1028,10 @@ final class LauncherModel: ObservableObject {
     func forceQuitGame(fromHotKey: Bool = false) {
         if fromHotKey && !quitKey { return }
         guard gameRunning || running else { return }
+        // 버튼과 단축키를 연달아 눌러도 한 번만 꺼요 (두 번 돌면 진단도 두 개 남아요)
+        guard !forceQuitting else { return }
+        forceQuitting = true
+        stopHangAsk()
         forceQuitNote = "게임을 끄는 중이에요…"
         NSApp.activate(ignoringOtherApps: true)
         Task {
@@ -776,8 +1039,170 @@ final class LauncherModel: ObservableObject {
             let line = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
             forceQuitNote = line.isEmpty ? "게임을 껐어요." : line + " (기록 폴더)"
             gameHung = false
+            forceQuitting = false
+            // 진단이 남았으면 개발자에게 보낼지 물어요
+            if let r = line.range(of: #"hang-[0-9]+-[0-9]+\.txt"#, options: .regularExpression) {
+                let f = appHome.appendingPathComponent("logs").appendingPathComponent(String(line[r]))
+                if FileManager.default.fileExists(atPath: f.path) { reportIsCrash = false; hangReport = f }
+            }
+            syncHangPanel()
             await refreshRunning()
         }
+    }
+
+    // ---- 게임이 굳었을 때: 끌지 묻고, 답이 없으면 60초 뒤 자동으로 끄고, 진단을 보낼지 물어요 ----
+
+    /// 굳음 확인 창을 띄워요. 자동 종료가 켜져 있으면 60초를 세요.
+    func startHangAsk() {
+        guard !hangAskOpen, !forceQuitting else { return }
+        hangAskOpen = true
+        hangCountdown = autoQuit ? Self.hangAutoQuitSeconds : nil
+        hangTimer?.invalidate()
+        hangTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.hangTick() }
+        }
+        HangPanel.shared.show(model: self)
+    }
+
+    private func hangTick() {
+        guard hangAskOpen, let left = hangCountdown else { return }
+        if left <= 1 {
+            forceQuitGame()   // 답이 없고 여전히 굳어 있어요
+        } else {
+            hangCountdown = left - 1
+        }
+    }
+
+    /// 굳음 확인 창을 닫아요. waited: "기다리기"를 눌렀으면 같은 굳음에는 다시 묻지 않아요.
+    func stopHangAsk(waited: Bool = false) {
+        hangTimer?.invalidate(); hangTimer = nil
+        hangAskOpen = false
+        hangCountdown = nil
+        if waited { hangWaited = true }
+        syncHangPanel()
+    }
+
+    func syncHangPanel() {
+        if hangAskOpen || hangReport != nil || (forceQuitting && HangPanel.shared.isVisible) {
+            HangPanel.shared.show(model: self)
+        } else {
+            HangPanel.shared.close()
+        }
+    }
+
+    /// 진단 파일 내용을 그대로 보여 줘요 (보내기 전에 확인하라고)
+    func viewHangReport() {
+        if let f = hangReport { NSWorkspace.shared.open(f) }
+    }
+
+    func dismissHangReport() {
+        finishReport()
+    }
+
+    /// 허용했을 때만: GitHub 이슈 작성 화면을 채워서 열고, 끌어다 놓을 진단 파일을 Finder에 보여 줘요.
+    /// 런처가 직접 올리지는 않아요. 등록 버튼은 사용자가 눌러요.
+    func sendHangReport() {
+        guard let f = hangReport else { return }
+        if let url = Self.hangIssueURL(file: f, appVersion: appVersion, crash: reportIsCrash ? crashExe : nil) {
+            NSWorkspace.shared.open(url)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([f])
+        forceQuitNote = "이슈 창에 \(f.lastPathComponent) 파일을 끌어다 놓고 등록해 주세요."
+        finishReport()
+    }
+
+    /// 진단을 보냈거나 보내지 않기로 했어요. 충돌 진단이면 감시가 남긴 표시도 지워요 (다시 묻지 않게).
+    private func finishReport() {
+        if reportIsCrash { Task { _ = await ctlRun("crash-seen") } }
+        hangReport = nil
+        reportIsCrash = false
+        syncHangPanel()
+    }
+
+    static let hangAutoQuitSeconds = 60
+
+    /// 충돌한 프로그램에 맞는 제목
+    static func crashTitle(_ exe: String) -> String {
+        let e = exe.lowercased()
+        if e.hasPrefix("azurpromilia") { return "게임이 충돌해서 꺼졌어요" }
+        if e.hasPrefix("ngm") || e.hasPrefix("sig") { return "게임을 켜는 NGM이 충돌했어요" }
+        if e.hasPrefix("nexonplug") { return "넥슨 플러그가 충돌했어요" }
+        return exe.isEmpty || exe == "none" ? "넥슨 프로그램이 충돌했어요" : "넥슨 프로그램이 충돌했어요 (\(exe))"
+    }
+
+    /// live의 trouble 묶음. 없거나 사용자가 닫은 판(trouble_at)이면 nil
+    static func parseTrouble(_ kv: [String: String]) -> Trouble? {
+        guard let k = kv["trouble"], k != "none", let at = Int(kv["trouble_at"] ?? ""), at > 0,
+              at != UserDefaults.standard.integer(forKey: "troubleDismissedAt") else { return nil }
+        func list(_ s: String?) -> [String] {
+            guard let s, s != "none" else { return [] }
+            return s.split(separator: ",").map(String.init)
+        }
+        return Trouble(kind: k, what: list(kv["trouble_what"]), risky: list(kv["risky"]), at: at)
+    }
+
+    func dismissTrouble() {
+        if let t = trouble { UserDefaults.standard.set(t.at, forKey: "troubleDismissedAt") }
+        trouble = nil
+    }
+
+    /// 안전하게 켜기: 실험 설정을 이번 한 번만 빼고 넥슨 플러그부터 새로 켜요 (azurctl.sh play --safe)
+    func playSafe() {
+        guard !acting else { return }
+        dismissTrouble()
+        acting = true
+        Task {
+            let (status, out) = await ctlRun("play", "--safe", timeout: 150)
+            errorText = status == 0 ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
+            notePlugFix(out)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            acting = false
+            await refreshRunning()
+        }
+    }
+
+    static func hangIssueURL(file: URL, appVersion: String, crash: String? = nil) -> URL? {
+        // 진단 파일의 머리말 세 줄(시각, 런처·런타임 버전, 설정)만 본문에 넣어요. 나머지는 파일로 붙여요.
+        // 충돌이면 충돌한 프로그램, 예외, 맨 위 세 단계의 위치도 넣어요 (같은 충돌끼리 찾기 쉽게).
+        let lines = ((try? String(contentsOf: file, encoding: .utf8)) ?? "")
+            .split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        var headLines = Array(lines.prefix(3))
+        if crash != nil {
+            headLines += lines.filter { $0.hasPrefix("충돌한 프로그램:") || $0.hasPrefix("Unhandled exception:") }.prefix(2)
+            headLines += lines.filter { $0.range(of: #"^(=>| +)[0-2] 0x"#, options: .regularExpression) != nil }.prefix(3)
+        }
+        let head = headLines.joined(separator: "\n")
+        let what = crash.map { crashTitle($0) }
+        var model = [CChar](repeating: 0, count: 64)
+        var size = model.count
+        sysctlbyname("hw.model", &model, &size, nil, 0)
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let body = """
+        \(what.map { "\($0). 런처가 남긴 충돌 진단이에요." } ?? "게임이 굳어서 런처가 남긴 진단이에요.")
+
+        - 런처: \(appVersion)
+        - macOS: \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)
+        - 맥: \(String(cString: model)), 메모리 \(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)GB
+
+        ```
+        \(head)
+        ```
+
+        **진단 파일**: `\(file.lastPathComponent)` ← Finder에 보이는 이 파일을 여기에 끌어다 놓아 주세요.
+
+        \(what == nil ? "**굳기 전에 하던 일** (알면 적어 주세요):" : "**충돌하기 전에 하던 일** (알면 적어 주세요. 넥슨 업데이트 직후였는지도요):")
+
+        """
+        var c = URLComponents(string: "https://github.com/SELCORE/azur-promilia-launcher/issues/new")
+        c?.queryItems = [
+            URLQueryItem(name: "title", value: what.map { "[충돌] \($0) (런처 \(appVersion))" } ?? "[굳음] 게임이 멈췄어요 (런처 \(appVersion))"),
+            URLQueryItem(name: "labels", value: "bug"),
+            URLQueryItem(name: "body", value: body),
+        ]
+        // URLComponents는 +를 그대로 두는데, GitHub은 주소의 +를 빈칸으로 읽어요 (충돌 위치 "(+0x1b2c3)"가 깨져요)
+        let query = c?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        c?.percentEncodedQuery = query
+        return c?.url
     }
 
     /// 릴리스 노트에서 "## 바뀐 점" 부분만 (다음 "## " 제목 전까지). 없으면 앞부분.
@@ -896,6 +1321,7 @@ final class LauncherModel: ObservableObject {
             if parts.count == 2 { kv[parts[0]] = parts[1] }
         }
         metalHud = kv["metal_hud"] == "1"
+        frameLog = kv["frame_log"] == "1"
         retina = kv["retina"] == "1"
         upscale = ["1.5", "2"].contains(kv["upscale"] ?? "") ? kv["upscale"]! : "0"
         hdr = kv["hdr"] == "1"
@@ -903,6 +1329,8 @@ final class LauncherModel: ObservableObject {
         leftCmdCtrl = kv["left_cmd_ctrl"] == "1"
         gameHangul = kv["game_hangul"] != "0"
         gameMode = kv["game_mode"] != "0"
+        gameModeForce = kv["game_mode_force"] == "1"
+        gameModeTool = kv["game_mode_tool"] == "1"
         minimizePlug = kv["minimize_plug"] != "0"
         avx2 = kv["avx2"] != "0"
         semReuse = kv["sem_reuse"] != "0"
@@ -925,6 +1353,7 @@ final class LauncherModel: ObservableObject {
         menuBar = kv["menu_bar"] != "0"
         screenshotKey = kv["screenshot_key"] != "0"
         quitKey = kv["quit_key"] != "0"
+        autoQuit = kv["auto_quit"] != "0"
         autoPlay = kv["auto_play"] == "1"
         customFps = kv["custom_fps"] == "1"
         fps = kv["fps"] ?? "60"
@@ -1621,6 +2050,16 @@ struct ContentView: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(.black.opacity(0.45), in: Capsule())
                 .foregroundStyle(.white)
+                // 게임이 켜져 있는 동안 늘 보이는 강제 종료 (YAAGL의 Force Close와 같은 자리). 멈춤을 알아채기 전에도 누를 수 있어요.
+                if m.gameRunning {
+                    Button("강제 종료") { m.forceQuitGame() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.red.opacity(0.85), in: Capsule())
+                        .foregroundStyle(.white)
+                        .help("게임이 굳었을 때 게임, 넥슨 플러그, Wine을 모두 꺼요 (⌃⌥⌘G). 저장하지 않은 진행은 사라져요.")
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -1643,6 +2082,12 @@ struct ContentView: View {
                     ? "게임이 켜지지 않았어요. 넥슨 플러그 창에서 직접 로그인하거나 게임시작을 눌러 주세요. 넥슨 플러그가 반응하지 않으면 종료를 누르고 다시 게임시작을 눌러 주세요. 오류가 떠 있으면 설정 → 일반 → 문제 보고를 눌러 주세요."
                     : "넥슨 플러그가 꺼져서 로그인이 끝나지 않았어요. 다시 켜서 로그인해 주세요.",
                  button: m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그 켜기") { m.showPlugForLogin() }
+        }
+        if let t = m.trouble, !m.gameRunning {
+            TroubleNotice(t: t)
+        }
+        if m.safeSession {
+            pill(text: "안전하게 켰어요: 실험 설정을 이번만 뺐어요. 넥슨 플러그를 끄면 다음부터는 원래 설정으로 켜져요.")
         }
         if m.gameHung {
             pill(text: "게임이 멈춘 것 같아요. 진단을 기록 폴더에 남겼어요. 끄면 Wine도 같이 꺼져요 (⌃⌥⌘G).", button: "게임 끄기") {
@@ -2706,8 +3151,22 @@ struct SettingsPanel: View {
             row("macOS 게임 모드", "전체 화면일 때 CPU·GPU를 게임에 먼저 줘요.",
                 $m.gameMode, restart: true) { m.save("game_mode", $0) }
             line
-            row("게임 강제 종료 ⌃⌥⌘G", "게임이 굳으면 이 키로 게임과 Wine만 꺼요. 맥을 다시 켤 필요 없어요. 끄기 전에 진단을 기록 폴더에 남겨요.",
+            row("게임 모드 강제로 켜기",
+                m.gameModeTool
+                    ? "게임이 켜져 있는 동안 창 모드거나 다른 창이 앞에 있어도 게임 모드를 켜 둬요. 전체 화면인데도 게임 모드가 안 켜질 때 써요. 게임이 꺼지면 자동으로 되돌려요."
+                    : "Xcode가 깔려 있어야 쓸 수 있어요 (App Store에서 무료). 깔고 한 번 연 뒤 런처를 다시 켜 주세요.",
+                $m.gameModeForce) { m.save("game_mode_force", $0) }
+                .disabled(!m.gameModeTool || !m.gameMode)
+            line
+            row("게임 강제 종료 ⌃⌥⌘G",
+                quitHotKeyFailed
+                    ? "이 키를 등록하지 못했어요 (다른 앱이 같은 키를 쓰고 있을 수 있어요). 게임이 굳으면 런처 창이나 메뉴 막대의 강제 종료를 눌러 주세요."
+                    : "게임이 굳으면 이 키로 게임과 Wine만 꺼요. 런처가 켜져 있어야 해요. 키가 안 먹으면 런처 창이나 메뉴 막대의 강제 종료를 눌러 주세요. 끄기 전에 진단을 기록 폴더에 남겨요.",
                 $m.quitKey) { m.save("quit_key", $0) }
+            line
+            row("굳은 게임 자동으로 끄기",
+                "게임이 굳으면 끌지 묻는 창이 떠요. 켜 두면 60초 동안 답이 없고 여전히 굳어 있을 때 자동으로 꺼요. 끈 뒤에는 진단을 개발자에게 보낼지 물어요.",
+                $m.autoQuit) { m.save("auto_quit", $0) }
         }
 
         section("화면") {
@@ -2728,8 +3187,13 @@ struct SettingsPanel: View {
             row("배터리일 때 60 FPS", "충전기를 빼고 켜면 발열과 배터리 소모를 줄여요.",
                 $m.batteryFps, restart: true) { m.save("battery_fps", $0) }
             line
-            row("Metal HUD", "게임 화면 위에 FPS와 GPU 정보를 보여 줘요.",
-                $m.metalHud, restart: true) { m.save("metal_hud", $0) }
+            row("Metal HUD", m.frameLog ? "프레임 기록을 켜 둬서 함께 보여요." : "게임 화면 위에 FPS와 GPU 정보를 보여 줘요.",
+                Binding(get: { m.metalHud || m.frameLog }, set: { m.metalHud = $0 }), restart: true) { m.save("metal_hud", $0) }
+                .disabled(m.frameLog)
+            line
+            row("프레임 기록", "게임 한 판 동안 프레임마다 걸린 시간과 GPU 시간을 남겨서 끊김과 알맞은 FPS 상한을 알려 줘요. "
+                    + "기록하는 동안 Metal HUD가 보여요. 게임이 끝나면 기록 폴더에 frames로 시작하는 파일로 정리하고, 문제 보고에도 넣어요.",
+                $m.frameLog, restart: true) { m.save("frame_log", $0) }
         }
 
         section("입력") {
@@ -3256,6 +3720,8 @@ struct MenuBarContent: View {
         }
         .disabled(m.acting || m.state != .ready)
         Button("스크린샷 (⌘⇧9)") { m.takeScreenshot() }
+            .disabled(!m.gameRunning)
+        Button("게임 강제 종료 (⌃⌥⌘G)") { m.forceQuitGame() }
             .disabled(!m.gameRunning)
         Button("모두 종료") { m.stop() }
             .disabled(m.acting || !(m.running || m.stale))
