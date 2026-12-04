@@ -1027,6 +1027,69 @@ sample_fixture() {
   [ -e "$AZUR_HOME/logs/crash-20261201-000000.txt" ]
 }
 
+# ---- 게임시작 뒤 넥슨 플러그 숨기기 (로그인 창을 계속 내리던 문제) ----
+
+# plugmin.exe 대신: /list는 $AZUR_HOME/list.txt를 그대로 내놓고(Wine처럼 줄 끝에 \r), 최소화는 횟수만 세요
+fake_plugmin='plugmin_run() { if [ "${1:-}" = /list ]; then while IFS= read -r l; do printf "%s\r\n" "$l"; done < "$AZUR_HOME/list.txt" > "$PLUGMIN_OUT"; return 0; fi; echo "$*" >> "$AZUR_HOME/plugmin.calls"; }; '
+
+@test "넥슨 플러그 숨기기: 새로 뜬 창만 내리고, 이번 게임시작에서 내렸던 창이 다시 보이면 2를 돌려줘요" {
+  : > "$AZUR_HOME/list.txt"
+  run lib eval "$fake_plugmin plug_hide_tick ''"
+  [ "$status" -eq 1 ]; [ ! -e "$AZUR_HOME/plugmin.calls" ]          # 보이는 창이 없어요
+
+  printf '%s\n' 'wine: 창이 아닌 줄' > "$AZUR_HOME/list.txt"
+  run lib eval "$fake_plugmin plug_hide_tick ''"
+  [ "$status" -eq 1 ]; [ ! -e "$AZUR_HOME/plugmin.calls" ]          # Wine이 섞은 말은 창이 아니에요
+
+  printf '%s\n' '0000000000010076 class=Chrome_WidgetWin_1 style=16cf0000' 'wine: 창이 아닌 줄' > "$AZUR_HOME/list.txt"
+  run lib eval "$fake_plugmin plug_hide_tick ''"
+  [ "$status" -eq 0 ]; [ "$(echo $output)" = 0000000000010076 ]      # 새로 뜬 창: 내리고 알려 줘요
+  [ "$(wc -l < "$AZUR_HOME/plugmin.calls" | tr -d ' ')" = 1 ]
+
+  run lib eval "$fake_plugmin plug_hide_tick ' 0000000000010076'"
+  [ "$status" -eq 2 ]                                               # 내렸던 창이 다시 보여요: 내리지 않아요
+  [ "$(wc -l < "$AZUR_HOME/plugmin.calls" | tr -d ' ')" = 1 ]
+
+  printf '%s\n' '00000000000200A4 class=Chrome_WidgetWin_1 style=16cf0000' >> "$AZUR_HOME/list.txt"
+  run lib eval "$fake_plugmin plug_hide_tick ' 00000000000200A4'"
+  [ "$status" -eq 2 ]                                               # 둘 중 하나라도 내렸던 창이면 2
+
+  printf '%s\n' '00000000000300B8 class=Chrome_WidgetWin_1 style=16cf0000' > "$AZUR_HOME/list.txt"
+  run lib eval "$fake_plugmin plug_hide_tick ' 0000000000010076 00000000000200A4'"
+  [ "$status" -eq 0 ]; [ "$(echo $output)" = 00000000000300B8 ]      # 로그인 뒤 새로 뜬 창은 내려요
+  [ ! -e "$AZUR_HOME/.plug-shown" ]
+}
+
+@test "넥슨 플러그 보기와 브라우저 로그인: 게임시작 기다림은 두고 이번에는 더 숨기지 않아요" {
+  echo "1796380000 150 1" > "$AZUR_HOME/.play-requested"
+  lib play_request_nohide
+  [ "$(cat "$AZUR_HOME/.play-requested")" = "1796380000 150 0" ]
+  # 넥슨 플러그 보기(show-plug)는 요청을 지우지 않고 숨기기만 멈춘 뒤 창을 되살려요
+  echo "1796380000 60 1" > "$AZUR_HOME/.play-requested"
+  run lib eval "need_prefix() { :; }; $fake_plugmin cmd_show_plug"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$AZUR_HOME/.play-requested")" = "1796380000 60 0" ]
+  [ "$(cat "$AZUR_HOME/plugmin.calls")" = /restore ]
+  # 기다리는 중이 아니면 아무것도 만들지 않아요. 모양이 이상한 요청은 건드리지 않아요
+  rm -f "$AZUR_HOME/.play-requested"
+  lib play_request_nohide
+  [ ! -e "$AZUR_HOME/.play-requested" ]
+  echo "abc 150 1" > "$AZUR_HOME/.play-requested"
+  lib play_request_nohide
+  [ "$(cat "$AZUR_HOME/.play-requested")" = "abc 150 1" ]
+}
+
+@test "게임시작: 게임시작으로 게임까지 켜진 적이 있을 때만 넥슨 플러그를 숨겨요 (게임 기록만으로는 숨기지 않아요)" {
+  local pl
+  pl="$(lib eval 'echo "$PLAYER_LOG"')"
+  mkdir -p "$(dirname "$pl")"; : > "$pl"      # 이 맥에서 게임이 켜진 적은 있어요
+  run lib play_hide_ok; [ "$status" -ne 0 ]  # 로그인을 기다리다 시간이 지나 PLAY_OK가 지워진 상태
+  touch "$AZUR_HOME/.play-ok"
+  run lib play_hide_ok; [ "$status" -eq 0 ]
+  "$AZ" set minimize_plug 0
+  run lib play_hide_ok; [ "$status" -ne 0 ]  # 설정을 끄면 숨기지 않아요
+}
+
 @test "auto_quit: 기본은 켜짐이고 0과 1만 받아요" {
   [ "$("$AZ" get auto_quit)" = 1 ]
   "$AZ" set auto_quit 0

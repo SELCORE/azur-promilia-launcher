@@ -1947,6 +1947,10 @@ LOGIN_NEEDED="$APP_HOME/.login-needed"
 # 숨기면 직접 로그인해야 하는 사람이 로그인 창을 볼 수 없어요.
 PLAY_OK="$APP_HOME/.play-ok"
 NGM_PATTERN='\\NGM\\NGM(64)?\.exe'           # 게임을 켜는 NGM (명령줄은 읽지 않고 있는지만 봐요)
+# 게임시작 뒤 넥슨 플러그를 숨겨도 되는 때: 게임시작으로 게임까지 켜진 적이 있어요(PLAY_OK). 로그인을 기다리다 시간이
+# 지나면 감시가 PLAY_OK를 지워서 다음 게임시작은 숨기지 않아요 (직접 로그인해야 할 수 있어요).
+# 0.6.2.0까지는 이 맥에 게임 기록만 있어도 숨겨서, 로그인이 풀린 뒤에도 게임시작마다 로그인 창을 내렸어요.
+play_hide_ok() { [ "$(setting minimize_plug)" = 1 ] && [ -f "$PLAY_OK" ]; }
 cmd_play() {
   need_prefix
   if [ "${1:-}" = --safe ]; then
@@ -1962,8 +1966,7 @@ cmd_play() {
   # (로그인이 필요하거나 점검 중) 넥슨 플러그를 다시 띄워요. 처음 켤 때는 Wine과 넥슨 플러그가 뜨고 로그인하는 데
   # 1분 넘게 걸려서 150초, 넥슨 플러그가 이미 켜져 있으면 60초를 기다려요. NGM이 게임을 켜는 중이면 더 기다려요.
   local hide=0 limit=150 warm=0
-  # 숨겨도 되는 때: 숨긴 채 게임까지 켜진 적이 있거나(PLAY_OK), 이 맥에서 게임이 켜진 적이 있을 때(게임 기록이 있어요)
-  if [ "$(setting minimize_plug)" = 1 ] && { [ -f "$PLAY_OK" ] || [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log" ]; }; then hide=1; fi
+  if play_hide_ok; then hide=1; fi
   rm -f "$LOGIN_NEEDED"
   [ -z "${AZUR_SAFE:-}" ] && [ "$(cmd_running)" = yes ] && running_in_prefix 'NexonPlug' && warm=1 && limit=60
   # 이 맥에서 게임이 처음 켜지는 거면 넥슨 플러그 첫 화면, NGM 파일 받기, 게임 첫 준비까지 몇 분 걸려요
@@ -2366,13 +2369,41 @@ bg_self() { sh -c 'taskpolicy -b -p "$PPID"' >/dev/null 2>&1 || true; }
 # shellcheck disable=SC2016
 fg_self() { sh -c 'taskpolicy -B -p "$PPID"' >/dev/null 2>&1 || true; }
 
-plugmin_run() { # [인자...]
+plugmin_run() { # [인자...]  plugmin.exe가 출력한 것은 PLUGMIN_OUT에 준 파일에 남겨요 (안 주면 버려요)
   [ -f "$PLUGMIN" ] || return 1
   # Wine 프로그램은 보통 우선순위로 띄워요 (감시가 백그라운드로 돌아도, 여기서 뜨는 Wine과 wineserver는 느려지면 안 돼요).
-  ( fg_self; w "$PLUGMIN" "$@" ) >/dev/null 2>&1 &
+  ( fg_self; w "$PLUGMIN" "$@" ) >"${PLUGMIN_OUT:-/dev/null}" 2>/dev/null &
   local p=$! i
   for i in $(seq 1 30); do kill -0 "$p" 2>/dev/null || { wait "$p"; return $?; }; sleep 0.5; done
   kill "$p" 2>/dev/null; return 124
+}
+# 게임시작 뒤 게임이 켜질 때까지 넥슨 플러그 창을 내려 둬요 (런처에서 게임으로 곧장 넘어가게). 그런데 로그인이 풀리면
+# 넥슨 플러그가 로그인 창을 띄우고 사용자도 로그인하려고 창을 꺼내는데, 3초마다 다시 내려서 로그인할 수 없었어요
+# (2026-12-04 제보). 그래서 이번 게임시작에서 한 번 내린 창이 다시 보이면 감시가 이번에는 더 숨기지 않아요.
+# 새로 뜬 창(처음 뜬 창, 로그인 뒤 바뀐 창)은 내려요.
+PLUG_SHOWN="$APP_HOME/.plug-shown"   # plugmin /list가 적은 넥슨 플러그 창 (감시가 잠깐 써요)
+plug_hide_tick() { # <이번 게임시작에서 내린 창들(빈칸으로 나눔)>
+  # 돌려주는 값: 0 새로 보인 창을 내렸어요 (내린 창을 출력해요), 1 보이는 창이 없어요, 2 내렸던 창이 다시 보여요
+  local shown h
+  rm -f "$PLUG_SHOWN"
+  PLUGMIN_OUT="$PLUG_SHOWN" plugmin_run /list || true
+  # 창 번호(16진수)로 시작하는 줄만 봐요 (Wine이 다른 말을 섞어도 창으로 세지 않게)
+  shown="$(tr -d '\r' < "$PLUG_SHOWN" 2>/dev/null | awk '$1 ~ /^[0-9A-Fa-f]+$/ { print $1 }' | tr '\n' ' ')"
+  rm -f "$PLUG_SHOWN"
+  [ -n "${shown// /}" ] || return 1
+  for h in $shown; do
+    case " $1 " in *" $h "*) return 2 ;; esac
+  done
+  plugmin_run || return 1
+  echo "$shown"
+}
+play_request_nohide() { # 지금 게임시작 요청은 넥슨 플러그를 더 숨기지 않아요 (기다리는 시간은 그대로)
+  local req="" limit=""
+  [ -f "$PLAY_REQUEST" ] || return 0
+  read -r req limit _ < "$PLAY_REQUEST" 2>/dev/null || true
+  [[ "$req" =~ ^[0-9]+$ ]] || return 0
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
+  echo "$req $limit 0" > "$PLAY_REQUEST"
 }
 # ---- 플레이 시간 ----
 # 게임이 켜져 있던 시간을 이 맥에만 적어 둬요 (한 줄에 "<켠 시각> <끈 시각>", 어디에도 보내지 않아요).
@@ -2473,6 +2504,7 @@ ended_frozen() { # <감시가 기록이 멈춘 걸 봤으면 1> <꺼진 시각> 
 game_watch_loop() {
   set +e +o pipefail
   local g last="" started=0 done_at="" stalled=0 now age t req limit hide low=0 hung=0 cpu diag front focused=""
+  local plug_req="" plug_hidden="" shown=""   # 게임시작마다 내린 넥슨 플러그 창 (plug_hide_tick)
   local pl="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
   mkdir -p "$LOG_DIR"
   # 감시는 급하지 않아요. 3초마다 프로세스 목록을 훑는 일(코어의 2%쯤)을 효율 코어로 보내요.
@@ -2512,7 +2544,15 @@ game_watch_loop() {
           osascript -e 'display notification "넥슨 플러그 창에서 직접 로그인해 주세요. 로그인하면 게임이 켜져요." with title "아주르 프로밀리아: 로그인이 필요해요"' >/dev/null 2>&1
         fi
         crash_mark="$(crash_size)"
-      elif [ "$hide" = 1 ] && [ -f "$PLUGMIN" ]; then plugmin_run
+      elif [ "$hide" = 1 ] && [ -f "$PLUGMIN" ]; then
+        [ "$req" = "$plug_req" ] || { plug_req="$req"; plug_hidden=""; }
+        shown="$(plug_hide_tick "$plug_hidden")"
+        case $? in
+          0) plug_hidden="$plug_hidden $shown" ;;
+          # 내렸던 창이 다시 보여요. NGM이 게임을 켜는 중이면 로그인 창이 아니니 내리고,
+          # 아니면 로그인 창을 띄웠거나 사용자가 꺼낸 거라서 이번 게임시작에서는 더 숨기지 않아요.
+          2) if our_pgrep "$NGM_PATTERN" >/dev/null; then plugmin_run; else play_request_nohide; fi ;;
+        esac
       fi
     fi
     if [ -n "$g" ]; then
@@ -2609,7 +2649,8 @@ game_watch_loop() {
   rm -f "$GAME_WATCH_PID" "$LOGIN_NEEDED" "$SAFE_SESSION"   # 넥슨 플러그가 꺼졌어요
 }
 # 런처의 "넥슨 플러그 보기": 최소화된 넥슨 플러그를 다시 띄워요 (앞으로 꺼내는 건 앱이 해요).
-cmd_show_plug() { need_prefix; rm -f "$PLAY_REQUEST"; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
+# 게임시작을 기다리는 중이면 이번에는 더 숨기지 않아요 (기다림과 "로그인이 필요해요" 안내는 그대로).
+cmd_show_plug() { need_prefix; play_request_nohide; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
 
 # 게임 강제 종료 (런처의 ⌃⌥⌘G, "게임 끄기"): 멈춘 게임 때문에 맥을 다시 켜지 않게. 아직 진단이 없으면 먼저 남겨요.
 cmd_force_quit() {
@@ -2805,6 +2846,10 @@ cmd_open_url() { # <ngm://... | nexonplug://...>
   # Windows 명령줄로 넘어가니 공백, 따옴표, 줄바꿈이 든 링크는 넘기지 않아요.
   [[ ${#url} -le 16384 && $url =~ $ok ]] || die "넥슨 링크가 아니거나 모양이 이상해서 넘기지 않았어요."
   need_prefix
+  # 브라우저로 로그인하는 중이에요: 게임시작을 기다리며 넥슨 플러그를 숨겨 뒀으면 더 숨기지 않고, 결과를 넘긴 뒤 다시 띄워요.
+  local waiting=""
+  [ -f "$PLAY_REQUEST" ] && waiting=1
+  play_request_nohide
   local to_ngm=""
   case "$url" in [Nn][Gg][Mm]:*) to_ngm=1 ;; esac
   # 로그인 결과는 켜져 있는 넥슨 플러그가 받아야 해요. 꺼져 있으면 먼저 켜요.
@@ -2822,6 +2867,7 @@ cmd_open_url() { # <ngm://... | nexonplug://...>
     wine_launch /dev/null "$NGM_EXE" "$url"
   else
     plug_launch /dev/null "$url"
+    if [ -n "$waiting" ]; then plugmin_run /restore || true; fi
   fi
   echo "넥슨 플러그에 로그인 결과를 넘겼어요."
 }

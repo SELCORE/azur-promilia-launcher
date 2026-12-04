@@ -1569,8 +1569,10 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    /// 로그인이 안 끝났을 때: 넥슨 플러그를 다시 띄우고 앞으로 꺼내요. 꺼져 있으면 다시 켜요.
-    func showPlugForLogin() {
+    /// "넥슨 플러그 보기"와 "넥슨 플러그에서 로그인": 최소화된 넥슨 플러그를 다시 띄우고 앞으로 꺼내요. 꺼져 있으면 켜요.
+    /// 게임시작을 기다리는 중이면 감시가 이번에는 더 숨기지 않아요 (show-plug). 앱을 앞으로 꺼내기만 하면
+    /// 감시가 3초 안에 다시 내려서 로그인할 수 없었어요.
+    func showPlug() {
         guard !acting else { return }
         if !plugRunning { launchPlug(); Task { await bringPlugForward() }; return }
         acting = true
@@ -2081,7 +2083,7 @@ struct ContentView: View {
             pill(text: m.plugRunning
                     ? "게임이 켜지지 않았어요. 넥슨 플러그 창에서 직접 로그인하거나 게임시작을 눌러 주세요. 넥슨 플러그가 반응하지 않으면 종료를 누르고 다시 게임시작을 눌러 주세요. 오류가 떠 있으면 설정 → 일반 → 문제 보고를 눌러 주세요."
                     : "넥슨 플러그가 꺼져서 로그인이 끝나지 않았어요. 다시 켜서 로그인해 주세요.",
-                 button: m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그 켜기") { m.showPlugForLogin() }
+                 button: m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그 켜기") { m.showPlug() }
         }
         if let t = m.trouble, !m.gameRunning {
             TroubleNotice(t: t)
@@ -2693,7 +2695,7 @@ struct ContentView: View {
                 if m.state == .ready {
                     HStack(spacing: 12) {
                         Button(m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그만 열기") {
-                            if m.plugRunning { Task { await m.bringPlugForward() } } else { m.launchPlug() }
+                            m.showPlug()
                         }
                         .disabled(m.acting)
                         Button("종료") { m.stop() }.disabled(m.acting || !(m.running || m.stale))
@@ -2808,7 +2810,7 @@ struct ContentView: View {
             if m.gameRunning {
                 BigButton(title: "게임 실행 중", enabled: false) {}
             } else if m.stage == "needlogin" {
-                BigButton(title: m.acting ? "여는 중…" : "넥슨 플러그에서 로그인", enabled: !m.acting) { m.showPlugForLogin() }
+                BigButton(title: m.acting ? "여는 중…" : "넥슨 플러그에서 로그인", enabled: !m.acting) { m.showPlug() }
             } else if m.stage != "none" && !m.acting {
                 BigButton(title: m.stage == "ngm" ? "게임 켜는 중…" : "로그인 중…", enabled: false) {}
             } else {
@@ -3716,7 +3718,7 @@ struct MenuBarContent: View {
         Button("게임 바로 시작") { m.play() }
             .disabled(m.acting || m.gameRunning || m.state != .ready)
         Button(m.plugRunning ? "넥슨 플러그 앞으로" : "넥슨 플러그만 실행") {
-            if m.plugRunning { Task { await m.bringPlugForward() } } else { m.launchPlug() }
+            m.showPlug()
         }
         .disabled(m.acting || m.state != .ready)
         Button("스크린샷 (⌘⇧9)") { m.takeScreenshot() }
