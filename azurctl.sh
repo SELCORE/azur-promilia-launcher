@@ -42,11 +42,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
-RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p13"
-RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p13"
+RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p13r2"
+RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
-RUNTIME_SHA256="66d4f63e0d78528e619150dcf155ad3d6eb0807cfdbb0b1b22b2ab0c7cfc56f1"
-RUNTIME_BYTES=296119572
+RUNTIME_SHA256="772ffeda4cd3d18400a38a81d1c454bc5d44e3750f7579064623f1a518ab55a1"
+RUNTIME_BYTES=295934228
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
@@ -352,17 +352,17 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 #                  p12까지 켜던 두 가지(장치 읽기 때 메모리 잠금, 화면 색 정보 캐시)는 게임에서 효과가 없어서 뺐어요.
 # 꾸러미는 정해진 기본 런타임(ENGINE_BASE)에 맞춰 만든 것이라, RUNTIME_NAME을 올리면 꾸러미도 새로 만들어야 해요.
 # 맞는 꾸러미가 없으면(체크섬을 비우면) 그 엔진은 고를 수 없고, 골라 둔 설정이 있어도 기본 엔진으로 돌아요.
-ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13"
-ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13-engines"
+ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
+ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13r2-engines"
 ENGINE_NAMES="lite test dxmt d3dmetal"
 # 저사양 꾸러미 p14-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와 d3d11.dll이
 # 들어 있어요. 기본 런타임 p13은 그 패치 없이 빌드한 것이라서요 (기본 런타임을 그 패치로 다시 빌드하면 다시 2KB가 돼요).
 ENGINE_LITE_REV="p14-lite"
 ENGINE_LITE_SHA256="eea7edd37a0bded549b9423f05ad1deeeeceefae89d0a7a3e7e6edeab9117e3a"
 ENGINE_LITE_BYTES=9586220
-ENGINE_TEST_REV="p13-test"
-ENGINE_TEST_SHA256="0dd7ced52191c8150c68938a5f2e820c4822040693be9f327ecedf82e37e898f"
-ENGINE_TEST_BYTES=1372
+ENGINE_TEST_REV="p13r2-test"
+ENGINE_TEST_SHA256="6a2e084c625fe2a0493ed5258e9a556eb77c610824c5b4b2ea83523e7781bff8"
+ENGINE_TEST_BYTES=1128
 # DXMT 개발판 (dxmt): 그래픽 변환기 DXMT만 정식판 0.80 대신 개발 중인 최신 소스(main, 2026-12-02의 41cb137)로 바꿔요.
 #   Wine 쪽은 기본 엔진과 같아요. 0.80 뒤로 셰이더 변환과 D3D11 쪽 고침이 들어가 있어서 맥에 따라 더 잘 돌 수도,
 #   새 문제가 생길 수도 있어요. 우리 수정(자동 HDR, GPU 멈춤 방지 등)은 runtime/patches/dxmt-main-apply.py로 옮겨 얹었어요.
@@ -370,10 +370,10 @@ ENGINE_TEST_BYTES=1372
 #   실제 게임은 M5 Pro 한 대에서 2026-12-03부터 써 봤어요. 꾸러미가 받는 곳이 달라서 주소를 따로 둬요.
 #   p13 런타임용 꾸러미는 41cb137에 늦은 프레임 추적(dxmt-main-apply.py 9)과 0.80 쪽 패치 9·10(기록 바로 쓰기,
 #   업로드 나눠 보내기, 기본 꺼짐)을 더한 거예요. 프레임 기록을 켜면 늦은 프레임마다 "azur spike" 줄을 남겨요.
-ENGINE_DXMT_REV="dxmt-main-41cb137-p13"
-ENGINE_DXMT_SHA256="6747d91d2c8ffadd52c076e951949a54e0b46c44f122e201a92c0798a8ae414d"
-ENGINE_DXMT_BYTES=11484120
-ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p13"
+ENGINE_DXMT_REV="dxmt-main-41cb137-p13r2"
+ENGINE_DXMT_SHA256="b79111765cb3b2665ee18517d65ea93822da5a0c029d82012b5144392123a873"
+ENGINE_DXMT_BYTES=11486256
+ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p13r2"
 # 직접 받아 둔 꾸러미를 두는 폴더: 여기에 체크섬이 맞는 꾸러미가 있으면 받지 않고 그걸 써요 (인터넷 없이 깔 때, 올리기 전에 써 볼 때).
 ENGINE_LOCAL_DIR="$APP_HOME/engine-packages"
 # D3DMetal (d3dmetal): 그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요 (64비트 D3D10/11/12).

@@ -37,7 +37,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p14}"   # bump when runtime/patches changes (p14: dxmt-apply.py 11; the standard runtime is still p13)
+PATCH_REV="${PATCH_REV:-p14}"   # bump when runtime/patches changes (p14: dxmt-apply.py 11; the standard runtime is p13r2: p13 packed again)
 VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
