@@ -16,19 +16,22 @@
 #        runtime/build-runtime.sh fetch && runtime/build-runtime.sh configure \
 #          && runtime/build-runtime.sh repack-server <runtime .tar.xz>   (only wineserver changed)
 #        runtime/build-runtime.sh repack-files <runtime .tar.xz> <file>...  (only these files changed)
-#        VARIANT=lite runtime/build-runtime.sh overlay <runtime .tar.xz> <file>...
-#          (an engine for the launcher's engine picker: only the files that differ from that runtime)
+#        VARIANT=lite runtime/build-runtime.sh overlay <runtime .tar.xz> [<file>...]
+#          (an engine for the launcher's engine picker: only the files that differ from that runtime.
+#           From p13 the standard runtime has every switch, so name no files: the package is the defaults file)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
 #        VARIANT (default none): another engine from the same binaries. The package gets
 #        share/wine/azur-engine.env (runtime/patches/apply.py 12) and "-<variant>" at the end of its name.
-#          lite  low-spec engine: fewer controller reports, plus the two switches of "test"
-#          test  test engine: device reads without the memory lock, display description cache
+#          lite  low-spec engine: fewer controller reports, texture uploads sent every 16 MB
+#                (dxmt-apply.py 10, in the standard d3d11.dll from p13), device reads without the memory
+#                lock, display description cache
+#          test  test engine: the next experiments (p13: QueryPerformanceCounter without a system call)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p11}"   # bump when runtime/patches changes
+PATCH_REV="${PATCH_REV:-p13}"   # bump when runtime/patches changes
 VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -285,7 +288,8 @@ cmd_repack_server() {
   rm -f "$BLD"/server/*.o "$BLD/server/wineserver"   # always recompile with this deployment target
   (cd "$BLD" && make -j"$JOBS" server/wineserver) > "$WORK/server-build.log" 2>&1 \
     || { tail -30 "$WORK/server-build.log"; die "wineserver build failed"; }
-  minos="$(otool -l "$BLD/server/wineserver" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  # awk reads otool's whole output (no early exit): with pipefail an early exit can kill otool and fail the script.
+  minos="$(otool -l "$BLD/server/wineserver" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/&&!done{print $2; done=1}')"
   [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || die "wineserver targets macOS $minos, expected $MACOSX_DEPLOYMENT_TARGET"
   say "Unpacking $base"
   rm -rf "$WORK/dist"; mkdir -p "$WORK/dist"
@@ -301,7 +305,7 @@ cmd_repack_server() {
 #   dlls/<dir>/<file>   Wine module built from the patched source (run 'fetch' and 'configure' first)
 cmd_repack_files() {
   local base="${1:?usage: repack-files <runtime .tar.xz> <file>...}" f src dst minos wine_mod="" replaced=(); shift
-  [ $# -gt 0 ] || die "name the files to replace"
+  [ $# -gt 0 ] || [ -n "${OVERLAY_ONLY:-}" ] || die "name the files to replace"
   for f in "$@"; do
     case "$f" in dlls/*) wine_mod=1 ;; dxmt/*) ;; *) die "unknown file $f (dxmt/<arch>/<file> or dlls/<dir>/<file>)" ;; esac
   done
@@ -324,7 +328,7 @@ cmd_repack_files() {
         case "$f" in
           *.so)
             dst="$DIST/lib/wine/x86_64-unix/${f##*/}"
-            minos="$(otool -l "$src" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+            minos="$(otool -l "$src" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/&&!done{print $2; done=1}')"
             [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || die "$f targets macOS $minos, expected $MACOSX_DEPLOYMENT_TARGET" ;;
           *) dst="$DIST/lib/wine/x86_64-windows/${f##*/}" ;;
         esac ;;
@@ -338,15 +342,17 @@ cmd_repack_files() {
   if [ -n "${OVERLAY_ONLY:-}" ]; then
     [ -n "$VARIANT" ] || die "overlay needs VARIANT (lite or test)"
     write_engine_defaults; write_sources
-    pack_overlay "${replaced[@]}"
+    pack_overlay ${replaced[@]+"${replaced[@]}"}   # bash 3.2 with set -u: an empty array must not be expanded
   else
     cmd_package
   fi
 }
 
-# overlay <runtime .tar.xz> <file>...: like repack-files, but packs only what differs from that
+# overlay <runtime .tar.xz> [<file>...]: like repack-files, but packs only what differs from that
 # runtime (the replaced files, share/wine/azur-engine.env and SOURCES.txt). The launcher's engine
 # picker puts these on top of the standard runtime. Packing again changes the checksum (file times).
+# With no files (p13 and later, where the standard runtime already has every switch) the package is
+# only the defaults file and SOURCES.txt, a few KB instead of 9 MB.
 cmd_overlay() { OVERLAY_ONLY=1 cmd_repack_files "$@"; }
 
 pack_overlay() { # <path under dist>...
@@ -366,21 +372,27 @@ write_engine_defaults() {
     lite) cat > "$f" <<'EOF'
 # Azur Promilia Launcher: defaults of the low-spec engine (runtime/build-runtime.sh, VARIANT=lite).
 # Every Wine process sets these at startup unless the variable is already set.
-# Controller input: pass on at most 100 reports a second (a DualSense sends 250).
-WINE_AZUR_HID_MAX_HZ=100
+# Controller input: pass on at most 60 reports a second (a DualSense sends 250). The game's main thread
+# reads every report itself, 0.2 ms each, so this is main thread time as well as helper process time.
+# The launcher may set WINE_AZUR_HID_MAX_HZ to the display's refresh rate on faster displays.
+WINE_AZUR_HID_MAX_HZ=60
 # Device reads do not hold the memory lock across the round trip to wineserver.
 WINE_AZUR_VIRTUAL_BOUNCE=1
 # Keep the display's colour description for 2 s instead of asking macOS every time.
 DXMT_DISPLAY_DESC_CACHE_MS=2000
+# Texture data given at creation goes to the GPU every 16 MB instead of only at the next frame, so a
+# loading burst reuses three 32 MB staging blocks instead of growing by its own size (dxmt-apply.py 10).
+DXMT_STAGING_CAP_MB=16
 EOF
       ;;
     test) cat > "$f" <<'EOF'
 # Azur Promilia Launcher: defaults of the test engine (runtime/build-runtime.sh, VARIANT=test).
 # Every Wine process sets these at startup unless the variable is already set.
-# Device reads do not hold the memory lock across the round trip to wineserver.
-WINE_AZUR_VIRTUAL_BOUNCE=1
-# Keep the display's colour description for 2 s instead of asking macOS every time.
-DXMT_DISPLAY_DESC_CACHE_MS=2000
+# The launcher stops reading this file (AZUR_NO_ENGINE_DEFAULTS=1) after the game hangs or crashes with it.
+# The two switches it turned on up to p12 made no measurable difference in the game (runtime/patches/apply.py 10,
+# runtime/patches/dxmt-apply.py 7): WINE_AZUR_VIRTUAL_BOUNCE=1, DXMT_DISPLAY_DESC_CACHE_MS=2000.
+# QueryPerformanceCounter from rdtsc in user mode instead of a system call (runtime/patches/apply.py 15).
+WINE_AZUR_QPC_USER=1
 EOF
       ;;
   esac

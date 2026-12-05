@@ -11,6 +11,7 @@
 #     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
 #     auto_quit(0/1, 굳은 게임을 60초 뒤 자동으로 끄기) game_mode_force(0/1, 게임 중 게임 모드 강제로 켜기)
 #     frame_log(0/1, 프레임 기록. frames on/off와 같아요)
+#     vprot_fast(0/1, 실험, 런타임 p13부터: Wine의 메모리 장부를 한꺼번에 정리해요. 켠 채 굳거나 충돌하면 자동으로 꺼요)
 #     cpu_limit(0 전체 / 2 이상: 게임에 알릴 CPU 코어 수, 실험) engine(default 기본 / lite 저사양 / test 시험 / dxmt DXMT 개발판 / d3dmetal 받아 둔 GPTK의 D3DMetal)
 #     upscale(0 끔 / 1.5 / 2: 게임 창 크기에 그 배수를 곱한 크기로 MetalFX가 키워서 내보내요. 켜면 Retina 모드는 꺼요.
 #             주 화면의 배율이 1배(일반 외장 모니터)면 켜 둬도 쓰지 않아요)
@@ -19,7 +20,7 @@
 #           configure, link-game, import-crossover, game-direct, winecfg,
 #           open-url <ngm://... | nexonplug://...> (브라우저 로그인 결과를 넥슨 플러그에 넘겨요. 런처 앱이 불러요)
 #           minimize-plug (넥슨 플러그 창 최소화. 게임이 켜지면 런처가 알아서 해요),
-#           play [--safe] (넥슨 플러그를 켜고 로그인되면 바로 게임 실행. --safe는 실험 설정을 이번만 빼고 새로 켜요),
+#           play [--safe] (넥슨 플러그를 켜고 로그인되면 바로 게임 실행. --safe는 실험 설정을 이번만 빼고 기본 엔진으로 새로 켜요),
 #           live (지금 상태 한 줄),
 #           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기), engine [default|lite|test|dxmt|d3dmetal] (엔진 보기 / 바꾸기), gptk-import [dmg] (받아 둔 GPTK로 D3DMetal 엔진 만들기)
 #           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
@@ -41,11 +42,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
-RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p9"
-RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p9"
+RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p13"
+RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p13"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
-RUNTIME_SHA256="84f44a8cf32f74b707e03afa676a3c002d9fe5cf0fac0b49d79c524f9414c58c"
-RUNTIME_BYTES=296027976
+RUNTIME_SHA256="66d4f63e0d78528e619150dcf155ad3d6eb0807cfdbb0b1b22b2ab0c7cfc56f1"
+RUNTIME_BYTES=296119572
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
@@ -111,6 +112,8 @@ fetch_parallel() { # url dest 이름 전체바이트  조각을 동시에 받아
 
 # 다음 단계 파일 미리 받기: 처음 준비에서 런타임을 풀고 Wine을 준비하는 동안(네트워크가 노는 시간)
 # Wine Mono, 넥슨 플러그, NGM을 뒤에서 받아 둬요. 각 단계는 다 받아 둔 파일이 있으면 그걸 써요.
+# 이미 깔린 것은 받지 않아요. 조건은 cmd_setup이 그 단계를 건너뛰는 조건과 같아요
+# (전에는 런타임만 바뀐 업데이트에서도 쓰지 않을 플러그·NGM 약 190MB를 받았다가 버렸어요).
 PREFETCH_DIR="$APP_HOME/cache/prefetch"
 prefetch_start() {
   mkdir -p "$PREFETCH_DIR"
@@ -119,8 +122,8 @@ prefetch_start() {
            curl -fsSL --retry 3 -A "$UA" -o "$PREFETCH_DIR/$1.part" "$2" &&
              mv "$PREFETCH_DIR/$1.part" "$PREFETCH_DIR/$1" && touch "$PREFETCH_DIR/$1.ok"; }
     { mono_current || pf mono.tar.xz "$MONO_URL"; } &
-    pf plug.zip "$PLUG_URL" &
-    { for f in NGM.exe NGM64.exe SIG.exe; do pf "$f" "$NGM_URL/$f"; done; } &
+    { [ -f "$PLUG_DIR/NexonPlug.exe" ] || pf plug.zip "$PLUG_URL"; } &
+    { ngm_present || for f in NGM.exe NGM64.exe SIG.exe; do pf "$f" "$NGM_URL/$f"; done; } &
     wait
   ) </dev/null >/dev/null 2>&1 &
   echo $! > "$PREFETCH_DIR/.pid"
@@ -269,9 +272,10 @@ cmd_repair_runtime() { # 받아 둔(없으면 새로 받은) 런타임 압축에
   engine_sync || true   # 저사양 엔진을 골라 뒀으면 고친 런타임에 다시 깔아요
 }
 RUNTIME_TGZ="$APP_HOME/cache/$RUNTIME_NAME.tar.xz"   # 받아 둔 공식 런타임 압축 (고치기와 기본 엔진 깔기에 써요)
+runtime_tarball_have() { [ -f "$RUNTIME_TGZ" ] && [ "$(sha_of "$RUNTIME_TGZ")" = "$RUNTIME_SHA256" ]; }   # 받아 둔 공식 런타임 압축이 맞아요
 runtime_tarball() { # 공식 런타임 압축을 준비해요: 받아 둔 것이 맞으면 그대로, 아니면 새로 받아요 (약 296MB). 못 하면 1
   local part="$RUNTIME_TGZ.part"
-  if [ -f "$RUNTIME_TGZ" ] && [ "$(sha_of "$RUNTIME_TGZ")" = "$RUNTIME_SHA256" ]; then return 0; fi
+  if runtime_tarball_have; then return 0; fi
   mkdir -p "$APP_HOME/cache" || return 1
   rm -f "$APP_HOME"/cache/azur-runtime-*.tar.xz
   echo "런타임을 받아요 (약 296MB)…"
@@ -327,32 +331,42 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 # 바꾼 결과는 그 엔진의 런타임 전체를 새로 푼 것과 파일 하나하나가 같아요.
 # 저사양과 시험 엔진은 실행 파일은 같고, 꾸러미에 든 share/wine/azur-engine.env 가 켜는 기능이 달라요.
 # 런처가 같은 이름의 환경 변수를 넘기면 그 값이 이겨요.
-#   저사양 (lite): 컨트롤러 입력을 초당 100번까지만 전달 (DualSense는 250번 보내요. 입력이 최대 0.01초 늦어질 수 있어요)
-#                  + 아래 시험 엔진의 두 가지. M5 Pro 실제 게임에서 재니(DualSense 연결, 같은 자리 3분씩, 2026-12-03)
-#                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고, 코어가 적은 맥에서
-#                  FPS로 이어지는지는 아직 못 쟀어요. 그런 맥에 권하기만 하고(engine_recommended) 알아서 바꾸지는 않아요.
-#   시험 (test):   개발 중인 변경을 먼저 켜 보는 엔진. 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기,
-#                  화면 색 정보를 2초 동안 기억하기. 컨트롤러 제한은 없어요. FPS가 오른다는 측정은 없어요.
+#   저사양 (lite): 컨트롤러 입력을 화면 주사율만큼만 전달 (최소 60, hid_hz_once. DualSense는 초당 250번 보내요)
+#                  + 로딩 때 텍스처 업로드를 16MB씩 나눠 GPU로 보내기 (DXMT 10번 패치, DXMT_STAGING_CAP_MB=16).
+#                    시험 창에서 텍스처 341MB를 한 프레임에 만들 때 그래픽 메모리 최대 695→439MB, 다 쓴 뒤에도 남는
+#                    업로드용 메모리 353→97MB, 세 번 거듭 로딩하면 1079→439MB. 켠 채 게임이 굳으면 감시가 다음 실행부터
+#                    꺼요(STAGING_AUTO_OFF).
+#                  + 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기, 화면 색 정보를 2초 동안 기억하기.
+#                  M5 Pro 실제 게임에서 재니(DualSense 연결, 그때는 초당 100번 제한, 같은 자리 3분씩, 2026-12-03)
+#                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고,
+#                  코어나 메모리가 적은 맥에서 FPS나 로딩으로 이어지는지는 아직 못 쟀어요.
+#                  그런 맥에 권하기만 하고(engine_recommended) 알아서 바꾸지는 않아요.
+#   시험 (test):   개발 중인 변경을 먼저 켜 보는 엔진. p13: QueryPerformanceCounter를 시스템 콜 없이 계산하기
+#                  (WINE_AZUR_QPC_USER=1, runtime/patches/apply.py 15). 켠 채 게임이 굳거나 충돌하면 감시가 다음
+#                  실행부터 꾸러미의 기본값을 읽지 않게 해요(TEST_AUTO_OFF, 시험 엔진을 다시 고르면 다시 켜져요).
+#                  p12까지 켜던 두 가지(장치 읽기 때 메모리 잠금, 화면 색 정보 캐시)는 게임에서 효과가 없어서 뺐어요.
 # 꾸러미는 정해진 기본 런타임(ENGINE_BASE)에 맞춰 만든 것이라, RUNTIME_NAME을 올리면 꾸러미도 새로 만들어야 해요.
 # 맞는 꾸러미가 없으면(체크섬을 비우면) 그 엔진은 고를 수 없고, 골라 둔 설정이 있어도 기본 엔진으로 돌아요.
-ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p9"
-ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p11-engines"
+ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13"
+ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13-engines"
 ENGINE_NAMES="lite test dxmt d3dmetal"
-ENGINE_LITE_REV="p11-lite"
-ENGINE_LITE_SHA256="f33b52074fff695ed074bc8fb0d01a4ed2be41fd02af9b1d2f820f68de1ce603"
-ENGINE_LITE_BYTES=9297580
-ENGINE_TEST_REV="p11-test"
-ENGINE_TEST_SHA256="ee9089bdb1ab6c6660f12e8cb3e9f3da10747b9dfb83b8faee549d639c790277"
-ENGINE_TEST_BYTES=9297816
+ENGINE_LITE_REV="p13-lite"
+ENGINE_LITE_SHA256="a16d8bd75d9de13b108f71ba034ee8eef1ab347a492af2356b33fd0bebe18c02"
+ENGINE_LITE_BYTES=1556
+ENGINE_TEST_REV="p13-test"
+ENGINE_TEST_SHA256="0dd7ced52191c8150c68938a5f2e820c4822040693be9f327ecedf82e37e898f"
+ENGINE_TEST_BYTES=1372
 # DXMT 개발판 (dxmt): 그래픽 변환기 DXMT만 정식판 0.80 대신 개발 중인 최신 소스(main, 2026-12-02의 41cb137)로 바꿔요.
 #   Wine 쪽은 기본 엔진과 같아요. 0.80 뒤로 셰이더 변환과 D3D11 쪽 고침이 들어가 있어서 맥에 따라 더 잘 돌 수도,
 #   새 문제가 생길 수도 있어요. 우리 수정(자동 HDR, GPU 멈춤 방지 등)은 runtime/patches/dxmt-main-apply.py로 옮겨 얹었어요.
-#   시험 창(D3D11, 64비트·32비트)에서 화면 내보내기·업스케일·자동 HDR·주사율 상한이 도는 것까지만 확인했고,
-#   실제 게임에서는 아직 안 돌려 봤어요. 꾸러미가 받는 곳이 달라서 주소를 따로 둬요.
-ENGINE_DXMT_REV="dxmt-main-41cb137"
-ENGINE_DXMT_SHA256="68956b32c1a37c79ae52e3168eb566a77d05619cf28290b52a27592ca7bb43f3"
-ENGINE_DXMT_BYTES=11737440
-ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137"
+#   시험 창(D3D11, 64비트·32비트)에서 화면 내보내기·업스케일·자동 HDR·주사율 상한이 도는 것을 확인했고,
+#   실제 게임은 M5 Pro 한 대에서 2026-12-03부터 써 봤어요. 꾸러미가 받는 곳이 달라서 주소를 따로 둬요.
+#   p13 런타임용 꾸러미는 41cb137에 늦은 프레임 추적(dxmt-main-apply.py 9)과 0.80 쪽 패치 9·10(기록 바로 쓰기,
+#   업로드 나눠 보내기, 기본 꺼짐)을 더한 거예요. 프레임 기록을 켜면 늦은 프레임마다 "azur spike" 줄을 남겨요.
+ENGINE_DXMT_REV="dxmt-main-41cb137-p13"
+ENGINE_DXMT_SHA256="6747d91d2c8ffadd52c076e951949a54e0b46c44f122e201a92c0798a8ae414d"
+ENGINE_DXMT_BYTES=11484120
+ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p13"
 # 직접 받아 둔 꾸러미를 두는 폴더: 여기에 체크섬이 맞는 꾸러미가 있으면 받지 않고 그걸 써요 (인터넷 없이 깔 때, 올리기 전에 써 볼 때).
 ENGINE_LOCAL_DIR="$APP_HOME/engine-packages"
 # D3DMetal (d3dmetal): 그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요 (64비트 D3D10/11/12).
@@ -407,6 +421,11 @@ engine_installed() { # default | lite | test | stale (예전 꾸러미가 깔려
 }
 engine_wanted() { # 설정에서 고른 엔진. 그 엔진을 깔 수 없는 런타임이면 기본
   local e; e="$(setting engine)"
+  # 안전하게 켜기(play --safe)는 그 판만 기본 엔진으로 켜요. 엔진도 실험 설정이라, 엔진을 그대로 두면 또 꺼졌을 때
+  # "실험 설정 때문은 아니에요"라고 잘못 알렸어요. 기본 엔진의 파일은 받아 둔 공식 런타임 압축에서 꺼내요 (M5 Pro에서
+  # 10초쯤). 그게 없으면 한 번 누른 안전하게 켜기가 296MB를 받게 되니, 그때는 엔진을 그대로 두고 기록에 남겨요
+  # (safe_mark). 다음에 보통으로 켜면 engine_sync가 설정의 엔진으로 다시 깔아요 (꾸러미는 남겨 둬요).
+  if [ "${AZUR_SAFE:-}" = 1 ] && [ "$e" != default ] && runtime_tarball_have; then echo default; return 0; fi
   if [ "$e" != default ] && engine_spec "$e" && runtime_current && [ ! -f "$WINE_DIR/.azur-runtime-custom" ]; then
     echo "$e"
   else echo default; fi
@@ -636,6 +655,8 @@ engine_apply() { # <엔진>  기본 엔진의 파일을 지우고 그 엔진의 
     return 1
   fi
   printf '%s %s\n%s\n' "$1" "$E_REV" "$list" > "$ENGINE_MARK"
+  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기의 자동 끄기 기록을 지워서 다시 켜요 (또 굳으면 감시가 다시 꺼요).
+  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF"; fi
   echo "기본 엔진의 파일을 지우고 $E_TITLE 엔진($E_REV)을 깔았어요 (파일 $(printf '%s\n' "$list" | grep -c .)개)."
 }
 
@@ -651,8 +672,10 @@ engine_sync() {
     if [ "$have" != default ]; then engine_to_default || return 1; fi
     if [ "$want" != default ]; then engine_apply "$want" || return 1; fi
   fi
-  # 쓰지 않는 엔진의 꾸러미는 남겨 두지 않아요 (쓰는 엔진의 것은 고치기에 쓰려고 남겨요).
-  if [ "$want" != default ] && engine_spec "$want"; then keep="$(basename "$E_FILE")"; fi
+  # 쓰지 않는 엔진의 꾸러미는 남겨 두지 않아요 (설정에서 고른 엔진의 것은 고치기와 다시 깔기에 쓰려고 남겨요.
+  # 안전하게 켜기로 그 판만 기본 엔진을 깔았을 때도 남겨서, 다음에 보통으로 켤 때 다시 받지 않게 해요).
+  local conf; conf="$(setting engine)"
+  if [ "$conf" != default ] && engine_spec "$conf"; then keep="$(basename "$E_FILE")"; fi
   engine_files packages "$APP_HOME/cache" ${keep:+"$keep"} || true
   return 0
 }
@@ -673,6 +696,8 @@ cmd_engine() { # [default|lite|test|dxmt]  엔진 보기 / 바꾸기
   fi
   local before; before="$(setting engine)"
   cmd_set engine "$to" >/dev/null
+  # 시험 엔진을 (다시) 고르면 굳거나 충돌해서 꺼 둔 실험을 다시 켜요 (TEST_AUTO_OFF)
+  if [ "$to" = test ]; then rm -f "$TEST_AUTO_OFF"; fi
   if [ "$(engine_wanted)" != "$(engine_installed)" ] && [ "$(cmd_running)" != no ]; then
     echo "골라 뒀어요. 게임과 넥슨 플러그를 모두 끈 뒤 다음에 켤 때 바뀌어요."
     return 0
@@ -696,7 +721,7 @@ cmd_engine_plan() { # <default|lite|test|dxmt>
   fi
   # 저사양이나 시험 엔진에서 떠날 때는 기본 엔진의 파일을 공식 런타임 압축에서 꺼내요. 받아 둔 것이 없으면 그것도 받아요.
   if [ "$have" != default ] && [ "$have" != "$to" ] \
-     && ! { [ -f "$RUNTIME_TGZ" ] && [ "$(sha_of "$RUNTIME_TGZ")" = "$RUNTIME_SHA256" ]; }; then
+     && ! runtime_tarball_have; then
     rt="$RUNTIME_BYTES"
   fi
   echo "download=$((pkg + rt)) package=$pkg runtime=$rt"
@@ -1027,7 +1052,7 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale game_mode_force auto_quit frame_log"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale game_mode_force auto_quit frame_log vprot_fast"
 setting_default() {
   case "$1" in fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse|auto_quit) echo 1 ;; after_game) echo restore ;; engine) echo default ;; *) echo 0 ;; esac
 }
@@ -1045,7 +1070,7 @@ cmd_set() { # key value
   local k="${1:?설정 이름}" v="${2:?값}"
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_fps|hdr|sem_reuse|quit_key|game_mode_force|auto_quit|frame_log) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_fps|hdr|sem_reuse|quit_key|game_mode_force|auto_quit|frame_log|vprot_fast) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
     cpu_limit) [[ "$v" =~ ^[0-9]{1,2}$ ]] && { [ "$v" = 0 ] || [ "$v" -ge 2 ]; } || die "cpu_limit 은 0(전체) 또는 2 이상의 숫자예요." ;;
@@ -1707,7 +1732,7 @@ def env_read(path):
 def env_text(e):
     on = lambda k: '켬' if e.get(k, '0') not in ('', '0') else '끔'
     has = lambda k: e.get(k, '0') not in ('', '0')
-    parts = [f"엔진 {e.get('engine') or 'default'}",
+    parts = [f"엔진 {e.get('engine') or 'default'}" + (' (실험 끔)' if has('test_off') else ''),
              f"FPS 상한 {e['cap']}" if has('cap') else 'FPS 상한 없음']
     if has('hz'): parts.append(f"화면 {e['hz']}Hz")
     parts += [f"업스케일 {e['upscale']}배" if has('upscale') else '업스케일 끔', f"HDR {on('hdr')}", f"Retina {on('retina')}",
@@ -1954,7 +1979,8 @@ play_hide_ok() { [ "$(setting minimize_plug)" = 1 ] && [ -f "$PLAY_OK" ]; }
 cmd_play() {
   need_prefix
   if [ "${1:-}" = --safe ]; then
-    # 안전하게 켜기: 실험 설정을 이번 한 번만 빼고 켜요 (wine_launch, upscale_factor). 환경은 넥슨 플러그를 켤 때
+    # 안전하게 켜기: 실험 설정을 이번 한 번만 빼고(wine_launch, upscale_factor), 엔진도 그 판만 기본 엔진으로 켜요
+    # (engine_wanted, plug_prepare의 engine_sync). 환경은 넥슨 플러그를 켤 때
     # 정해지니 켜져 있으면 끄고 새로 켜요. 지난 감시도 끝내요 (새 넥슨 플러그를 지난 판의 상태로 보지 않게).
     export AZUR_SAFE=1
     if [ "$(cmd_running)" != no ]; then cmd_stop >/dev/null 2>&1 || true; fi
@@ -1985,7 +2011,7 @@ cmd_play() {
   if [ "$warm" = 0 ]; then
     plug_prepare
     # 이번 넥슨 플러그를 안전하게 켰다는 표시 (live, 실행 기록, 진단이 봐요. 넥슨 플러그가 꺼지면 감시가 지워요)
-    if [ "${AZUR_SAFE:-}" = 1 ]; then date +%s > "$SAFE_SESSION"; fi
+    if [ "${AZUR_SAFE:-}" = 1 ]; then echo "$(date +%s) $(engine_installed)" > "$SAFE_SESSION"; fi
     plug_launch "$LOG_DIR/nexonplug.log" "-gamecode:$NGM_GAMECODE" -launchgame
   fi
   echo "넥슨 플러그에 게임 실행을 맡겼어요. 로그인되면 게임이 켜져요."
@@ -2009,6 +2035,12 @@ GAME_WATCH_PID="$APP_HOME/.game-watcher.pid"
 STALL_LOG="$LOG_DIR/stalls.log"
 HANG_FLAG="$APP_HOME/.game-hung"   # "<게임 pid> <진단 파일>"
 SEM_AUTO_OFF="$APP_HOME/.sem-reuse-auto-off"   # 세마포어 재사용을 켠 채 굳어서 자동으로 끈 시각과 진단 파일
+VPROT_AUTO_OFF="$APP_HOME/.vprot-fast-auto-off" # 메모리 장부 빠르게를 켠 채 굳거나 충돌해서 자동으로 끈 시각과 진단 파일
+TEST_AUTO_OFF="$APP_HOME/.test-engine-auto-off"   # 시험 엔진의 실험을 켠 채 굳거나 충돌해서 자동으로 끈 시각과 진단 파일
+STAGING_AUTO_OFF="$APP_HOME/.staging-cap-auto-off"   # 저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서 끈 시각과 진단 파일
+staging_cap_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_STAGING_CAP_MB 값 | engine(엔진 기본값: 저사양 16, 그 밖은 꺼짐)
+  if [ -f "$STAGING_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_STAGING_CAP_MB:-engine}"; fi
+}
 # ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
 # 넥슨이 게임, 넥슨 플러그, NGM, 보안 모듈을 바꾸면 Wine에서 깨질 수 있어요. 그때 "무엇이 바뀌었고 그 뒤로 어떻게
 # 됐는지"를 바로 알 수 있게 이 맥에만 적어 둬요 (어디에도 보내지 않아요. 문제 보고와 진단 파일에만 들어가요).
@@ -2017,14 +2049,22 @@ SEM_AUTO_OFF="$APP_HOME/.sem-reuse-auto-off"   # 세마포어 재사용을 켠 �
 #   1~2초 안에 꺼지면서 예외, 백트레이스(모듈+위치), 충돌한 프로그램(Threads의 (D) 줄)이 남았어요. 32비트도 같아요.
 #   게임 엔진(Unity)이 스스로 충돌을 처리하면 디버거까지 오지 않을 수 있어서 Player.log의 "Crash!!!"도 봐요.
 # - 실행 기록(launches.log): 판마다 "<시각> <결과> <초> [자세히]". 결과는 ok(잘 끝남), quit(런처로 끔),
-#   crash(충돌), early(켜진 지 60초 안에 꺼짐), hang(굳은 채 꺼짐), nostart(게임이 안 켜짐), forcequit(강제 종료).
+#   crash(충돌), early(켜진 지 60초 안에 꺼짐), hang(굳은 채 꺼짐), nostart(게임이 안 켜짐), forcequit(강제 종료),
+#   net(넥슨 서버가 응답하지 않아 로딩에서 멈춰서 감시가 새로 켬. 게임 문제가 아니라서 trouble에 세지 않아요).
 # - 버전 기록(versions.log): 게임이 켜질 때(안 켜졌을 때도) 구성 요소 버전이 지난번과 다르면 한 줄.
 # - 최근 두 판이 연달아 crash나 early면 live가 trouble로 알려요. 마지막으로 잘 끝난 판과 버전이 다르면 update예요.
 CRASH_TXT="$DRIVE_C/windows/temp/azur-crash.txt"
 CRASH_DEBUGGER='C:\windows\system32\cmd.exe /c C:\windows\system32\winedbg.exe --auto %ld %ld >> C:\windows\temp\azur-crash.txt 2>&1'
 CRASH_FLAG="$APP_HOME/.game-crashed"          # "<시각> <진단 파일 이름> <충돌한 프로그램>" 런처가 진단을 보낼지 물어요
-SAFE_SESSION="$APP_HOME/.safe-session"        # 지금 넥슨 플러그는 안전하게 켜기로 켰어요
-STOP_MARK="$APP_HOME/.stopped"                # "<시각> <stop|force>" 런처가 Wine을 끈 때
+SAFE_SESSION="$APP_HOME/.safe-session"        # 지금 넥슨 플러그는 안전하게 켜기로 켰어요: "<켠 시각> <깔린 엔진>"
+# 실행 기록에 붙이는 "안전하게 켬" 표시. 안전하게 켜기는 그 판만 기본 엔진으로 켜는데(engine_wanted), 기본 엔진의 파일을
+# 꺼낼 공식 런타임 압축이 없어서 다른 엔진을 그대로 둔 판은 따로 적어요 (연달아 꺼졌을 때 엔진 탓일 수 있다고 알리게).
+safe_mark() {
+  local t="" e=""
+  read -r t e < "$SAFE_SESSION" 2>/dev/null || true
+  if [ -n "$e" ] && [ "$e" != default ]; then echo "[안전하게 켬·엔진 그대로]"; else echo "[안전하게 켬]"; fi
+}
+STOP_MARK="$APP_HOME/.stopped"                # "<시각> <stop|force|net>" 런처가 Wine을 끈 때
 LAUNCH_LOG="$LOG_DIR/launches.log"
 VERSIONS_LOG="$LOG_DIR/versions.log"
 VERSIONS_STATE="$APP_HOME/cache/versions.tsv"
@@ -2203,7 +2243,7 @@ launch_note() { # <결과> <초> [자세히]
 }
 launch_label() {
   case "$1" in ok) echo "잘 끝남" ;; quit) echo "런처로 끔" ;; crash) echo "충돌" ;; early) echo "금방 꺼짐" ;;
-    hang) echo "굳음" ;; nostart) echo "안 켜짐" ;; forcequit) echo "강제 종료" ;; *) echo "$1" ;; esac
+    hang) echo "굳음" ;; nostart) echo "안 켜짐" ;; forcequit) echo "강제 종료" ;; net) echo "서버 응답 없어 새로 켬" ;; *) echo "$1" ;; esac
 }
 launch_recent() { # [개수]  사람이 읽는 최근 실행
   [ -s "$LAUNCH_LOG" ] || { echo "(기록 없음)"; return 0; }
@@ -2231,7 +2271,8 @@ launch_trouble() { # 최근 두 판이 연달아 충돌했거나 금방 꺼졌�
   if [ "$(setting engine)" != default ]; then risky="${risky}engine,"; fi
   what="${what%,}"; risky="${risky%,}"
   if [ -n "$what" ]; then kind=update; fi
-  case "$last" in *"[안전하게 켬]"*) kind=safe ;; esac
+  # 안전하게 켠 판: 실험 설정을 빼고 켰으니 의심할 것은 엔진뿐이에요 (기본 엔진 파일이 없어서 엔진을 그대로 둔 판만)
+  case "$last" in *"[안전하게 켬"*) kind=safe; risky=""; case "$last" in *"엔진 그대로"*) risky=engine ;; esac ;; esac
   echo "$kind ${what:-none} ${risky:-none} ${at:-0}"
 }
 stopped_by_launcher() { # <켠 시각> <끈 시각>  그 사이(끈 때 30초 전까지)에 런처가 Wine을 껐으면 stop이나 force를 출력해요
@@ -2250,7 +2291,7 @@ crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이
     set +e +o pipefail
     echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
-    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode)"
+    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state)"
     echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
     if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
       echo; echo "## 게임 엔진(Unity)의 충돌 기록"
@@ -2265,6 +2306,28 @@ crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이
   keep_recent crash "$CRASH_KEEP"
   echo "$f"
 }
+# 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env가 켜요. p13은 WINE_AZUR_QPC_USER=1)을 켠 채 게임이 굳거나
+# 충돌하면 다음 실행부터 그 파일을 읽지 않게 해요(wine_launch가 AZUR_NO_ENGINE_DEFAULTS=1을 넘겨요). 원인이 다른 데
+# 있어도 안전한 쪽으로. 시험 엔진을 다시 고르면(cmd_engine test) 다시 켜져요. 켜 둔 실험이 없거나 안전하게 켠 판은 그대로 둬요.
+test_engine_auto_off() { # <진단 파일> <굳어서|충돌해서>  껐으면 0, 그대로 뒀으면 1
+  [ "$(engine_installed)" = test ] && [ ! -f "$TEST_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] || return 1
+  grep -q '^[A-Za-z_][A-Za-z0-9_]*=' "$WINE_DIR/share/wine/azur-engine.env" 2>/dev/null || return 1
+  echo "$(date '+%F %T') ${1##*/}" > "$TEST_AUTO_OFF"
+  echo "$(date '+%F %T') 시험 엔진의 실험을 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
+  [ -f "$1" ] && echo "시험 엔진의 실험: 켠 채 $2 자동으로 껐어요 (다음 실행부터, 시험 엔진을 다시 고르면 다시 켜져요)" >> "$1"
+  return 0
+}
+# 메모리 장부 빠르게(vprot_fast, 런타임 p13)를 켠 채 게임이 굳거나 충돌하면 다음 실행부터 꺼요. 원인이 다른 데
+# 있어도 안전한 쪽으로: 꺼도 게임에서 프레임당 0.05ms쯤 늘 뿐이에요. 알림은 따로 띄우지 않고 기록에만 남겨요.
+# 안전하게 켠 판은 이미 꺼진 채 돌았으니 그대로 둬요.
+vprot_fast_auto_off() { # <진단 파일> <굳어서|충돌해서>
+  [ "$(setting vprot_fast)" = 1 ] && [ ! -f "$SAFE_SESSION" ] || return 0
+  cmd_set vprot_fast 0 >/dev/null 2>&1 || return 0
+  echo "$(date '+%F %T') ${1##*/}" > "$VPROT_AUTO_OFF"
+  echo "$(date '+%F %T') 메모리 장부 빠르게(vprot_fast)를 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
+  [ -f "$1" ] && echo "메모리 장부 빠르게(vprot_fast): 켠 채 $2 자동으로 껐어요 (다음 실행부터)" >> "$1"
+  return 0
+}
 game_ended_note() { # <켠 시각> <끈 시각> <굳었으면 1> <충돌 기록 시작 바이트>  판의 결과를 적고, 충돌이면 진단을 남겨요
   local dur=$(( $2 - $1 )) cs="" uc="" stop="" res det="" diag
   stop="$(stopped_by_launcher "$1" "$2")" || stop=""
@@ -2276,13 +2339,16 @@ game_ended_note() { # <켠 시각> <끈 시각> <굳었으면 1> <충돌 기록 
   elif [ -n "$stop" ]; then res=quit
   elif [ "$dur" -lt 60 ]; then res=early
   else res=ok; fi
-  if [ -f "$SAFE_SESSION" ]; then det="${det:+$det }[안전하게 켬]"; fi
+  if [ -f "$SAFE_SESSION" ]; then det="${det:+$det }$(safe_mark)"; fi
   launch_note "$res" "$dur" "$det"
   if [ "$res" = crash ]; then
     diag="$(crash_diagnose "$4" AzurPromilia.exe "게임이 켜진 지 ${dur}초에 충돌")"
     echo "$2 ${diag##*/} AzurPromilia.exe" > "$CRASH_FLAG"
     echo "$(date '+%F %T') 게임이 충돌해서 꺼졌어요 ($det). 진단: ${diag##*/}" >> "$STALL_LOG"
-    osascript -e 'display notification "충돌한 곳을 기록해 뒀어요. 런처에서 진단을 보낼 수 있어요." with title "아주르 프로밀리아가 충돌해서 꺼졌어요"' >/dev/null 2>&1 || true
+    vprot_fast_auto_off "$diag" 충돌해서
+    local test_note=""
+    if test_engine_auto_off "$diag" 충돌해서; then test_note=" 시험 엔진의 실험은 다음부터 꺼 둘게요."; fi
+    osascript -e "display notification \"충돌한 곳을 기록해 뒀어요. 런처에서 진단을 보낼 수 있어요.${test_note}\" with title \"아주르 프로밀리아가 충돌해서 꺼졌어요\"" >/dev/null 2>&1 || true
   fi
   return 0
 }
@@ -2295,7 +2361,7 @@ play_failed_note() { # <게임시작 누른 시각> <지금> <충돌 기록 시�
     return 1
   fi
   exe="$(printf '%s' "$cs" | cut -f1)"
-  launch_note crash $(( $2 - $1 )) "$exe $(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')$([ -f "$SAFE_SESSION" ] && echo ' [안전하게 켬]')"
+  launch_note crash $(( $2 - $1 )) "$exe $(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')$([ -f "$SAFE_SESSION" ] && echo " $(safe_mark)")"
   diag="$(crash_diagnose "$3" "$exe" "게임시작 뒤 $exe 충돌")"
   echo "$2 ${diag##*/} $exe" > "$CRASH_FLAG"
   echo "$(date '+%F %T') 게임이 안 켜졌어요. 충돌한 프로그램: $exe, 진단: ${diag##*/}" >> "$STALL_LOG"
@@ -2329,7 +2395,7 @@ hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   {
     echo "### 게임 진단 ($why) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
-    echo "설정: sem_reuse=$(setting sem_reuse) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
+    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
     # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
     local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
     if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
@@ -2501,10 +2567,123 @@ ended_frozen() { # <감시가 기록이 멈춘 걸 봤으면 1> <꺼진 시각> 
   [ $(( $2 - $(stat -f %m "$PLAYER_LOG" 2>/dev/null || echo 0) )) -ge 15 ]
 }
 
+# ---- 넥슨 서버가 응답하지 않아 로딩에서 멈춤 ----
+# 로그인 직후 게임은 넥슨 버전 서버에 패치 정보를 물어요. 이 요청이 "Connection Timed Out"으로 실패하면 다시 묻는데,
+# 2026-12-04 20:30 실측에서는 세 번(시도마다 약 14초) 실패한 뒤 네 번째 시도가 답도 실패도 없이 끝나지 않았고, 게임은
+# 로딩 화면에 머물렀어요 (40초 뒤 사용자가 끔. 바로 다음 판에서는 같은 요청이 곧바로 성공). 감시가 이 상태를 30초 넘게
+# 보면 게임을 한 번 새로 켜요. 30분 안에 또 그러면 서버나 인터넷 문제라서 다시 켜지 않고 알리기만 해요.
+# 서버가 답은 한 실패(점검 안내 같은 StatusCode가 있는 것)는 게임이 안내하니 건드리지 않아요.
+NET_RESTART="$APP_HOME/.net-restart"   # 자동으로 새로 켠 시각
+NET_RETRY_GAP=1800
+net_stuck() { # <Player.log>  연결 실패 뒤로 서버 요청이 끝나지 않았거나 마지막 시도까지 실패했으면 0이고 "<서버 이름> <요청 기록 수>"를 출력해요
+  awk '
+    /\[NetSupport\] 请求开始 URL:/ { ev++; last = "start"; req = $0; next }
+    /\[NetSupport\] 请求成功/ { ev++; last = "ok"; fails = 0; next }
+    /Request Failed : StatusCode: 0,/ && /NetSupport/ { ev++; last = "fail"; fails++; next }
+    /Request Failed : / && /NetSupport/ { ev++; last = "answered"; next }
+    END {
+      if (req == "" || fails == 0) exit 1
+      if (last == "fail") {   # 마지막 시도까지 실패했는지
+        if (!match(req, /attempt:[0-9]+\/[0-9]+/)) exit 1
+        split(substr(req, RSTART + 8, RLENGTH - 8), n, "/")
+        if (n[1] + 1 < n[2]) exit 1   # 아직 시도가 남았어요
+      } else if (last != "start") exit 1
+      host = "넥슨 서버"
+      if (match(req, /https?:\/\/[A-Za-z0-9.-]+/)) { host = substr(req, RSTART, RLENGTH); sub(/^https?:\/\//, "", host) }
+      print host, ev
+    }' "$1" 2>/dev/null
+}
+# 감시가 3초마다 불러요: 켠 지 20초~10분 사이, 이번 게임이 쓴 기록에서 net_stuck이 본 상태가 30초 넘게 그대로면 0이고
+# net_host에 서버 이름을 넣어요. 상태는 감시의 지역 변수(net_seen, net_since, net_done)에 두고, 게임마다 한 번만 0이에요.
+net_tick() { # <게임 pid> <켠 시각> <지금> <Player.log>
+  local st
+  if [ "$net_done" != "$1" ] && [ $(( $3 - $2 )) -ge 20 ] && [ $(( $3 - $2 )) -le 600 ] \
+    && [ "$(stat -f %m "$4" 2>/dev/null || echo 0)" -ge "$2" ] && st="$(net_stuck "$4")"; then
+    if [ "$st" != "$net_seen" ]; then net_seen="$st"; net_since=$3; return 1; fi   # 요청이 움직이면 처음부터 세요
+    [ $(( $3 - net_since )) -ge 30 ] || return 1
+    net_done="$1"; net_host="${st% *}"
+    return 0
+  fi
+  net_seen=""
+  return 1
+}
+net_restart() { # <서버 이름> <켠 시각> <지금>  새로 켜야 하면 0 (적고 알려요), 30분 안에 또 그러면 알리기만 하고 1
+  local last=0
+  read -r last < "$NET_RESTART" 2>/dev/null || true
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  if [ $(( $3 - last )) -lt "$NET_RETRY_GAP" ]; then
+    echo "$(date '+%F %T') 넥슨 서버($1)가 또 응답하지 않아 로딩에서 멈췄어요. 이번에는 다시 켜지 않았어요." >> "$STALL_LOG"
+    osascript -e 'display notification "인터넷 연결을 확인하고 잠시 뒤에 게임을 다시 켜 주세요." with title "넥슨 서버가 계속 응답하지 않아요"' >/dev/null 2>&1
+    return 1
+  fi
+  echo "$3" > "$NET_RESTART"
+  echo "$(date '+%F %T') 넥슨 서버($1)가 응답하지 않아 게임이 로딩에서 멈췄어요. 게임을 새로 켜요." >> "$STALL_LOG"
+  launch_note net $(( $3 - $2 )) "$1$([ -f "$SAFE_SESSION" ] && echo " $(safe_mark)")"
+  osascript -e "display notification \"넥슨 서버($1)가 응답하지 않아 로딩에서 멈췄어요. 게임을 새로 켤게요.\" with title \"아주르 프로밀리아를 다시 켜요\"" >/dev/null 2>&1
+  return 0
+}
+
+# ---- 게임이 굳었는지 ----
+# 감시가 3초마다 불러요 (켠 지 90초 뒤부터). 게임 기록(Player.log)이 15초 넘게 그대로면 stalled=1이에요 (게임이 꺼질 때
+# ended_frozen이 봐요). 그동안 게임 CPU도 15% 밑이면 low를 세고, 4번(12초) 이어지면 굳었다고 보고 진단을 남겨요.
+# 상태는 감시의 지역 변수(stalled, low, hung, stall_noted)에 둬요.
+# 기록만 조용하고 게임이 CPU를 쓰고 있으면 평소 플레이라서 stalls.log에 적지 않아요. 예전에는 기록이 15초 조용할 때마다
+# "멈춤?"과 3초마다의 상태를 적었는데, 2026-11-26~12-05에 "멈춤?" 242번 중 굳은 판은 없었고 적은 상태 2,392줄 중
+# 2,366줄이 게임 CPU 100% 이상이었어요 (진짜 문제를 찾기 어려웠어요). 굳는 게임은 CPU가 낮아진 때부터 적어요.
+stall_tick() { # <게임 pid> <지금> <Player.log>
+  local g="$1" age cpu diag off_note=""
+  age=$(( $2 - $(stat -f %m "$3" 2>/dev/null || echo "$2") ))
+  if [ "$age" -lt 15 ]; then
+    if [ "$stalled" = 1 ]; then
+      [ "$stall_noted" = 1 ] && echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"
+      stalled=0; low=0; stall_noted=0
+      [ "$hung" = 1 ] && { hung=0; rm -f "$HANG_FLAG"; }
+    fi
+    return 0
+  fi
+  stalled=1
+  cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ' | cut -d. -f1)"
+  if [ "${cpu:-100}" -ge 15 ]; then low=0; return 0; fi
+  low=$((low + 1))
+  if [ "$stall_noted" = 0 ]; then
+    echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로고 CPU도 ${cpu}%예요" >> "$STALL_LOG"
+    stall_noted=1
+  fi
+  stall_snapshot "$g" >> "$STALL_LOG"
+  # 굳음: 기록도 그대로고 CPU도 거의 안 써요 (3초마다 보니 4번 = 12초)
+  if [ "$low" -lt 4 ] || [ "$hung" = 1 ]; then return 0; fi
+  hung=1
+  diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%")"
+  echo "$g $diag" > "$HANG_FLAG"
+  echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
+  # 세마포어 재사용(실험)을 켠 채 굳었으면 다음 실행부터 꺼요. 원인이 다른 데 있어도 안전한 쪽으로.
+  # 안전하게 켠 판은 세마포어 재사용을 이미 빼고 켰으니, 그 판이 굳어도 설정은 건드리지 않아요.
+  if [ "$(setting sem_reuse)" = 1 ] && [ ! -f "$SAFE_SESSION" ]; then
+    cmd_set sem_reuse 0 >/dev/null 2>&1 && echo "$(date '+%F %T') ${diag##*/}" > "$SEM_AUTO_OFF"
+    echo "$(date '+%F %T') 세마포어 재사용을 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
+    echo "세마포어 재사용: 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
+    off_note=" 세마포어 재사용은 다음부터 꺼 둘게요."
+  fi
+  vprot_fast_auto_off "$diag" 굳어서
+  if test_engine_auto_off "$diag" 굳어서; then off_note="${off_note} 시험 엔진의 실험은 다음부터 꺼 둘게요."; fi
+  # 저사양 엔진의 업로드 나눠 보내기(DXMT_STAGING_CAP_MB)도 켠 채 굳었으면 다음 실행부터 꺼요 (wine_launch가 0을 넘겨요).
+  # 안전하게 켠 판은 이미 0을 넘겨 끈 채 돌았으니 그대로 둬요.
+  if [ "$(engine_installed)" = lite ] && [ ! -f "$STAGING_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_STAGING_CAP_MB:-}" != 0 ]; then
+    echo "$(date '+%F %T') ${diag##*/}" > "$STAGING_AUTO_OFF"
+    echo "$(date '+%F %T') 저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
+    echo "업로드 나눠 보내기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
+    off_note="${off_note} 저사양 엔진의 로딩 메모리 절약도 다음부터 꺼 둘게요."
+  fi
+  osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
+  return 0
+}
+
 game_watch_loop() {
   set +e +o pipefail
-  local g last="" started=0 done_at="" stalled=0 now age t req limit hide low=0 hung=0 cpu diag front focused=""
+  local g last="" started=0 done_at="" now t req limit hide front focused=""
+  local stalled=0 low=0 hung=0 stall_noted=0   # 게임이 굳었는지 (stall_tick)
   local plug_req="" plug_hidden="" shown=""   # 게임시작마다 내린 넥슨 플러그 창 (plug_hide_tick)
+  local net_seen="" net_since=0 net_done="" net_host=""   # 넥슨 서버 응답이 없어 로딩에서 멈춤 (net_tick)
   local pl="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
   mkdir -p "$LOG_DIR"
   # 감시는 급하지 않아요. 3초마다 프로세스 목록을 훑는 일(코어의 2%쯤)을 효율 코어로 보내요.
@@ -2565,7 +2744,7 @@ game_watch_loop() {
       if [ "$g" != "$last" ] && { [ ! -f "$GAME_BASE" ] || [ "$(head -1 "$GAME_BASE")" != "# $(game_stamp)" ]; }; then
         game_baseline &
       fi
-      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; focused=""; rm -f "$HANG_FLAG"; frames_mark="$(stat -f %z "$LOG_DIR/nexonplug.log" 2>/dev/null || echo 0)"; game_mode_force_begin; versions_note "게임 시작" & fi
+      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; stall_noted=0; focused=""; rm -f "$HANG_FLAG"; frames_mark="$(stat -f %z "$LOG_DIR/nexonplug.log" 2>/dev/null || echo 0)"; game_mode_force_begin; versions_note "게임 시작" & fi
       # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
       if [ -f "$PLUGMIN" ]; then
         for t in 20 40 70; do
@@ -2584,41 +2763,21 @@ game_watch_loop() {
           fi
         done
       fi
-      if [ $((now - started)) -ge 90 ] && [ -f "$pl" ]; then   # 로딩이 끝난 뒤부터
-        age=$(( now - $(stat -f %m "$pl") ))
-        if [ "$age" -ge 15 ]; then
-          [ "$stalled" = 0 ] && echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로예요" >> "$STALL_LOG"
-          stalled=1
-          stall_snapshot "$g" >> "$STALL_LOG"
-          # 굳음: 기록도 그대로고 CPU도 거의 안 써요 (3초마다 보니 4번 = 12초)
-          cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ' | cut -d. -f1)"
-          if [ "${cpu:-100}" -lt 15 ]; then low=$((low + 1)); else low=0; fi
-          if [ "$low" -ge 4 ] && [ "$hung" = 0 ]; then
-            hung=1
-            diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%")"
-            echo "$g $diag" > "$HANG_FLAG"
-            echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
-            local off_note=""
-            # 세마포어 재사용(실험)을 켠 채 굳었으면 다음 실행부터 꺼요. 원인이 다른 데 있어도 안전한 쪽으로.
-            if [ "$(setting sem_reuse)" = 1 ]; then
-              cmd_set sem_reuse 0 >/dev/null 2>&1 && echo "$(date '+%F %T') ${diag##*/}" > "$SEM_AUTO_OFF"
-              echo "$(date '+%F %T') 세마포어 재사용을 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
-              echo "세마포어 재사용: 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-              off_note=" 세마포어 재사용은 다음부터 꺼 둘게요."
-            fi
-            osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
-          fi
-        elif [ "$stalled" = 1 ]; then
-          echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"; stalled=0; low=0
-          [ "$hung" = 1 ] && { hung=0; rm -f "$HANG_FLAG"; }
-        fi
+      # 넥슨 서버가 응답하지 않아 로딩에서 멈췄으면 남은 것까지 끄고 게임시작을 다시 해요. 새 감시가 이어받아요.
+      if net_tick "$g" "$started" "$now" "$pl" && net_restart "$net_host" "$started" "$now"; then
+        play_close "$now"
+        rm -f "$GAME_WATCH_PID" "$HANG_FLAG"; fg_self
+        AZUR_STOP_WHY=net cmd_stop >/dev/null 2>&1
+        if [ -f "$SAFE_SESSION" ]; then cmd_play --safe >/dev/null 2>&1; else cmd_play >/dev/null 2>&1; fi
+        exit 0
       fi
+      if [ $((now - started)) -ge 90 ] && [ -f "$pl" ]; then stall_tick "$g" "$now" "$pl"; fi   # 로딩이 끝난 뒤부터
     elif [ -n "$last" ]; then
       if ended_frozen "$stalled" "$now"; then t=1; echo "$(date '+%F %T') 게임이 멈춘 채 꺼졌어요" >> "$STALL_LOG"; else t=0; fi
       game_ended_note "$started" "$now" "$hung" "$crash_mark"   # 이 판의 결과 (충돌이면 진단과 알림)
       frames_save "$started" "$frames_mark" "$last"   # 프레임 기록을 켰으면 이 판의 기록을 정리해요 ($last는 게임의 프로세스 번호)
       crash_mark="$(crash_size)"
-      last=""; stalled=0; low=0; hung=0; rm -f "$HANG_FLAG"
+      last=""; stalled=0; low=0; hung=0; stall_noted=0; rm -f "$HANG_FLAG"
       play_close "$now"
       game_mode_force_end
       if [ "$t" = 1 ]; then rm -f "$GAME_WATCH_PID"; fg_self; game_ended_cleanup 1; exit 0; fi
@@ -2653,22 +2812,46 @@ game_watch_loop() {
 cmd_show_plug() { need_prefix; play_request_nohide; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
 
 # 게임 강제 종료 (런처의 ⌃⌥⌘G, "게임 끄기"): 멈춘 게임 때문에 맥을 다시 켜지 않게. 아직 진단이 없으면 먼저 남겨요.
+# 런처는 연달아 눌러도 한 번만 부르지만, 터미널에서 부른 것이나 앱이 기다리다 그만둔 뒤 다시 누른 것은 겹칠 수 있어요
+# (2026-12-04 17:09: 둘이 겹쳐서 게임을 두 번 sample로 붙잡았고 진단도 둘 남았어요). 진단하는 동안 이 셸의 번호를
+# FORCE_QUIT_LOCK에 두고, 뒤에 온 강제 종료는 진단과 기록을 맡기고 바로 꺼요. 끄는 것은 절대 미루지 않아요.
+FORCE_QUIT_LOCK="$APP_HOME/.force-quit"
+force_quit_lock() { # 이 강제 종료가 진단을 맡으면 0, 다른 강제 종료가 아직 돌고 있으면 1
+  local other=""
+  ( set -o noclobber; echo "$$" > "$FORCE_QUIT_LOCK" ) 2>/dev/null && return 0
+  read -r other < "$FORCE_QUIT_LOCK" 2>/dev/null || true
+  # 10분이 지났으면 끝나지 못하고 남은 표시예요 (그사이 같은 번호를 다른 프로그램이 받았을 수도 있어서)
+  if [[ "$other" =~ ^[0-9]+$ ]] && [ "$other" != "$$" ] && kill -0 "$other" 2>/dev/null \
+    && [ $(( $(date +%s) - $(stat -f %m "$FORCE_QUIT_LOCK" 2>/dev/null || echo 0) )) -lt 600 ]; then
+    return 1
+  fi
+  echo "$$" > "$FORCE_QUIT_LOCK"
+  return 0
+}
 cmd_force_quit() {
-  local g diag=""
+  local g diag="" quiet
   g="$(our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)" || true
+  if [ -n "$g" ] && ! force_quit_lock; then
+    AZUR_STOP_WHY=force cmd_stop >/dev/null 2>&1
+    echo "게임을 껐어요. 진단은 먼저 시작한 강제 종료가 남겨요."
+    return 0
+  fi
   if [ -n "$g" ]; then
     date +%s > "$FRAMES_CUT" 2>/dev/null || true   # 프레임 기록은 여기까지만 봐요 (진단의 sample이 게임을 붙잡아요)
+    # 게임이 마지막으로 기록을 쓴 지 얼마나 됐는지 (굳어서 끈 건지, 잘 돌던 게임을 끈 건지 가를 때 봐요)
+    quiet=$(( $(date +%s) - $(stat -f %m "$PLAYER_LOG" 2>/dev/null || date +%s) ))
     if [ -f "$HANG_FLAG" ]; then diag="$(cut -d' ' -f2- "$HANG_FLAG")"
     else diag="$(hang_diagnose "$g" "강제 종료 직전")"; fi
-    echo "$(date '+%F %T') 강제 종료. 진단: ${diag##*/}" >> "$STALL_LOG"
+    echo "$(date '+%F %T') 강제 종료 (게임이 마지막으로 기록한 지 ${quiet}초). 진단: ${diag##*/}" >> "$STALL_LOG"
   fi
   if [ -n "$g" ]; then   # 실행 기록에 적어요 (게임 감시는 강제 종료한 판을 따로 적지 않아요)
     local s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
     [[ "$s" =~ ^[0-9]+$ ]] || s="$(date +%s)"
-    launch_note forcequit $(( $(date +%s) - s )) "$([ -f "$HANG_FLAG" ] && echo 굳어서)$([ -f "$SAFE_SESSION" ] && echo ' [안전하게 켬]')"
+    launch_note forcequit $(( $(date +%s) - s )) "$([ -f "$HANG_FLAG" ] && echo 굳어서)$([ -f "$SAFE_SESSION" ] && echo " $(safe_mark)")"
   fi
   rm -f "$HANG_FLAG"
   AZUR_STOP_WHY=force cmd_stop >/dev/null 2>&1
+  [ -n "$g" ] && rm -f "$FORCE_QUIT_LOCK"
   if [ -n "$g" ]; then echo "게임을 껐어요. 진단: ${diag##*/}"; else echo "켜진 게임이 없어서 Wine만 정리했어요."; fi
 }
 cmd_minimize_plug() { need_prefix; [ -f "$PLUGMIN" ] || die "plugmin.exe가 없어요 (mingw-w64로 빌드한 앱에 들어 있어요)."; w "$PLUGMIN" >/dev/null 2>&1 && echo "넥슨 플러그를 최소화했어요." || echo "최소화할 넥슨 플러그 창이 없어요."; }
@@ -2746,7 +2929,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # 프레임 기록 (frames on): HUD가 보여야 기록이 남아서 함께 켜요. 기록은 이 Wine의 stderr($log)로 가요.
   if [ "$(setting frame_log)" = 1 ]; then hud=1; frames=1; fi
   # 안전하게 켜기 (play --safe): 실험 설정(AVX2, 세마포어 재사용, 코어 수 제한, HDR, 업스케일)을 이번만 빼요.
-  # 저장된 설정은 그대로예요. 게임이 연달아 꺼질 때 원인이 설정인지 넥슨 업데이트인지 가르려고 써요.
+  # 엔진은 넥슨 플러그를 켜기 전에 기본 엔진으로 바꿔 뒀어요 (engine_wanted). 저장된 설정은 그대로예요. 게임이 연달아 꺼질 때 원인이 설정인지 넥슨 업데이트인지 가르려고 써요.
   [ "${AZUR_SAFE:-}" = 1 ] && safe=1
   if [ "$(setting custom_fps)" = 1 ]; then
     dxmt_config="d3d11.preferredMaxFrameRate=$(setting fps);"
@@ -2784,6 +2967,25 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # WINE_AZUR_SEMAPHORE_REUSE를 직접 주면 그 값이 이겨요.
   local semreuse=0
   [ "$(setting sem_reuse)" = 1 ] && [ -z "$safe" ] && semreuse=1
+  # 메모리 장부 빠르게 (런타임 p13의 Wine 14번 패치): 게임 메인 스레드는 16~32MB를 1초에 1,150번쯤 잡았다 놓는데,
+  # Wine은 그때마다 4KB에 1바이트인 장부를 한 칸씩 훑었어요. 한꺼번에 처리해서 시험 프로그램의 한 쌍이 41µs에서
+  # 27µs가 됐어요. 실제 게임(M5 Pro 필드, 2026-12-05)에서는 commit이 9.6µs에서 4.3µs가 됐지만 프레임당 0.05ms라
+  # FPS 차이는 없었어요. 그래서 실험 설정이고 기본은 꺼져 있어요. 켠 채 굳거나 충돌하면 감시가 다음 실행부터
+  # 꺼요(VPROT_AUTO_OFF). WINE_AZUR_VPROT_FAST를 직접 주면 그 값이 이겨요.
+  # p12까지의 런타임은 이 값을 읽지 않아요 (p12는 늘 켜짐, 그 전은 원래 Wine). p13부터는 1일 때만 켜요.
+  local vprotfast=0
+  [ "$(setting vprot_fast)" = 1 ] && [ -z "$safe" ] && vprotfast=1
+  # 업로드 나눠 보내기 (DXMT 10번 패치, 저사양 엔진의 기본값 파일이 16MB로 켜요): 로딩 때 텍스처 업로드용 메모리가
+  # 한꺼번에 불어나지 않게 해요. 켠 채 굳은 적이 있거나(STAGING_AUTO_OFF) 안전하게 켤 때는 0을 넘겨 꺼요.
+  # DXMT_STAGING_CAP_MB를 직접 주면 그 값이 이겨요. 다른 엔진에서는 이 값이 없어서 원래대로 돌아요.
+  local stagecap=""
+  { [ -f "$STAGING_AUTO_OFF" ] || [ -n "$safe" ]; } && stagecap=0
+  # 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env, p13은 WINE_AZUR_QPC_USER=1): 안전하게 켤 때와, 켠 채 굳거나
+  # 충돌해서 감시가 끈 뒤(TEST_AUTO_OFF)에는 그 파일을 읽지 않게 해요. AZUR_NO_ENGINE_DEFAULTS를 직접 주면 그 값이 이겨요.
+  local nodefaults="${AZUR_NO_ENGINE_DEFAULTS:-}"
+  if [ -z "$nodefaults" ] && [ "$(engine_installed)" = test ] && { [ -n "$safe" ] || [ -f "$TEST_AUTO_OFF" ]; }; then
+    nodefaults=1
+  fi
   # 게임에 알릴 CPU 코어 수 (CrossOver 소스의 WINENCPU: 실제보다 적게만 알릴 수 있어요). Unity와 PhysX는
   # 코어 수만큼 작업 스레드를 만드는데(M5 Pro에서 15개), 고성능 코어가 적은 맥에서는 스레드가 저효율 코어로
   # 밀려 메인 스레드가 기다릴 수 있어요. 0이면 건드리지 않아요. WINENCPU를 직접 주면 그 값이 이겨요.
@@ -2816,6 +3018,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
       echo "retina=$([ -n "$upscale" ] && echo 0 || setting retina)"
       echo "cpu=${ncpu:-0}"
       echo "sem=${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}"
+      echo "test_off=${nodefaults:-0}"
       echo "avx2=${avx:-0}"
       echo "game_mode=$([ -z "$no_bundle" ] && echo 1 || echo 0)"
       echo "power=$(on_battery && echo battery || echo ac)"
@@ -2831,7 +3034,8 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
     DYLD_FALLBACK_LIBRARY_PATH="$WINE_DIR/lib:$WINE_DIR/lib/external:/usr/lib" DYLD_FALLBACK_FRAMEWORK_PATH="$WINE_DIR/lib/external" MTL_HUD_ENABLED="$hud" DXMT_CONFIG="$dxmt_config" DXMT_LOG_LEVEL="${DXMT_LOG_LEVEL:-error}" \
     ${no_bundle:+AZUR_NO_APP_BUNDLE=1} ${avx:+ROSETTA_ADVERTISE_AVX=1} ${ncpu:+WINENCPU=$ncpu} \
     ${upscale:+DXMT_METALFX_SPATIAL_SWAPCHAIN=1} ${frames:+MTL_HUD_LOG_ENABLED=1 DXMT_PACING_LOG=1} \
-    WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" \
+    WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" WINE_AZUR_VPROT_FAST="${WINE_AZUR_VPROT_FAST:-$vprotfast}" \
+    ${stagecap:+DXMT_STAGING_CAP_MB=${DXMT_STAGING_CAP_MB:-$stagecap}} ${nodefaults:+AZUR_NO_ENGINE_DEFAULTS=$nodefaults} \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
 }
@@ -2894,23 +3098,27 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
     read -r req < "$LOGIN_NEEDED" 2>/dev/null || true
     [[ "$req" =~ ^[0-9]+$ ]] && age=$(( $(date +%s) - req ))
   fi
-  local hang=no first=no shaders=no semoff=no
+  local hang=no first=no shaders=no semoff=no testoff=no
   [ -f "$SEM_AUTO_OFF" ] && [ "$(setting sem_reuse)" = 0 ] && semoff=yes
+  [ -f "$TEST_AUTO_OFF" ] && [ "$(engine_installed)" = test ] && testoff=yes
+  local vprotoff=no
+  [ -f "$VPROT_AUTO_OFF" ] && [ "$(setting vprot_fast)" = 0 ] && vprotoff=yes
   [ -n "$g" ] && [ -f "$HANG_FLAG" ] && [ "$(cut -d' ' -f1 "$HANG_FLAG" 2>/dev/null)" = "$g" ] && hang=yes
   # first: 이 맥에서 게임이 아직 한 번도 안 켜졌어요 (넥슨 플러그, NGM, 게임 모두 처음이라 파일을 받느라 느려요)
   [ -f "$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player-prev.log" ] || first=yes
   # shaders: 게임 중 Metal 셰이더 컴파일러가 바빠요 (처음 가는 곳에서 그래픽을 만드는 중이라 끊길 수 있어요)
   if [ -n "$g" ] && [ "$(ps -axo %cpu=,comm= | awk '/MTLCompilerService/ { s += $1 } END { printf "%d", s }')" -ge 40 ]; then shaders=yes; fi
-  # crash: 보낼지 물어볼 충돌 진단 파일, trouble: 최근 두 판이 연달아 꺼짐 (launch_trouble), safe: 안전하게 켠 넥슨 플러그
-  local crash=none crash_exe=none trouble=none twhat=none risky=none tat=0 safe=no
+  # crash: 보낼지 물어볼 충돌 진단 파일, trouble: 최근 두 판이 연달아 꺼짐 (launch_trouble), safe: 안전하게 켠 넥슨 플러그,
+  # safe_engine: 그때 깔려 있던 엔진 (기본 엔진의 파일이 없으면 설정의 엔진 그대로예요)
+  local crash=none crash_exe=none trouble=none twhat=none risky=none tat=0 safe=no safe_engine=none
   if [ -f "$CRASH_FLAG" ]; then
     read -r _ crash crash_exe < "$CRASH_FLAG" 2>/dev/null || true
     crash_exe="${crash_exe// /_}"
     if [ -z "$crash" ] || [ ! -f "$LOG_DIR/$crash" ]; then crash=none; crash_exe=none; fi
   fi
   read -r trouble twhat risky tat <<<"$(launch_trouble 2>/dev/null)" || true
-  if [ -f "$SAFE_SESSION" ] && [ "$plug" = yes ]; then safe=yes; fi
-  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} game_mem=${gmem:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders semoff=$semoff crash=${crash:-none} crash_exe=${crash_exe:-none} trouble=${trouble:-none} trouble_what=${twhat:-none} risky=${risky:-none} trouble_at=${tat:-0} safe=$safe"
+  if [ -f "$SAFE_SESSION" ] && [ "$plug" = yes ]; then safe=yes; read -r _ safe_engine < "$SAFE_SESSION" 2>/dev/null || true; fi
+  echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} game_mem=${gmem:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders semoff=$semoff vprotoff=$vprotoff crash=${crash:-none} crash_exe=${crash_exe:-none} trouble=${trouble:-none} trouble_what=${twhat:-none} risky=${risky:-none} trouble_at=${tat:-0} safe=$safe safe_engine=${safe_engine:-none} testoff=$testoff"
 }
 
 cmd_running() { # 이 런처의 wineserver가 떠 있으면 yes, 서버 없이 Wine 프로세스만 남았으면 stale, 아니면 no
@@ -3390,7 +3598,8 @@ plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
           "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ", "AZUR_DISPLAY_SCALE",
-          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS"):
+          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB",
+          "WINE_AZUR_QPC_USER", "AZUR_NO_ENGINE_DEFAULTS"):
     if os.environ.get(k):
         env[k] = os.environ[k]
 with open(plist, "wb") as f:

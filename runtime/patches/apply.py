@@ -92,6 +92,15 @@ Running it again on an already patched tree is fine: patches that are already in
    write watch handling as before). Larger replies are unchanged. Off unless
    WINE_AZUR_VIRTUAL_BOUNCE=1 (p10; opt-in since p11, because the one in-game comparison showed
    no gain: the low-spec engine turns it on, see 12).
+   Measured again for p13 (M5 Pro): the 4% came from `sample` stopping threads that held the mutex.
+   A device read holds it only for two short server calls (the read request and get_async_result);
+   the long part of a read (wineserver waiting for winedevice, 185-620 us in the game) happens after
+   the lock is released (wait_async). With the game's numbers rebuilt in one process (three readers
+   at 250 reports a second plus the main thread's own reads, and 1150 commit+decommit pairs a second
+   on the main thread; t/vbgame.c), the main thread waited for the mutex 0.21-0.39% of its time
+   without this and 0.012% with it, three alternating runs each at two loads. In the game on an
+   M2 Air (diag-2, with it, controller at 100 Hz) the main thread waited 0.019%. So at most ~0.06 ms of a 60 FPS
+   frame, and nothing without a controller: the test engine no longer turns it on (p13).
 
 11. hid-rate-limit (dlls/winebus.sys/bus_iohid.c)
    A controller that reports all the time (a DualSense sends 250 reports a second even when
@@ -111,6 +120,65 @@ Running it again on an already patched tree is fine: patches that are already in
    ignored. The standard engine ships without the file; the low-spec engine ships one that turns
    on the switches meant for Macs with few fast cores (build-runtime.sh, VARIANT=lite).
    AZUR_NO_ENGINE_DEFAULTS=1 skips the file (p11).
+
+13. syscall-stats (dlls/ntdll/unix/loader.c, server.c, thread.c, unix_private.h)
+   A way to see what Wine itself costs inside a running game without stopping it (macOS `sample`
+   freezes a Rosetta process with 180 threads for seconds). Wine's syscall dispatcher already has
+   a hook for the +syscall debug channel; with WINE_AZUR_STATS=<absolute directory> every thread
+   also counts its system calls there (calls and time per call name) and appends a line to
+   <directory>/syscalls.<pid>.log every 5 seconds, plus one line per thread with its macOS thread
+   id, Windows thread id and the module its entry point is in. Only program names are written, no
+   command line arguments. Unset: nothing is counted and the dispatcher skips the hook (p12).
+   Memory calls are also counted by kind and size, reads and writes by size, ioctls and information
+   queries by code, plus how long threads wait for the process-wide locks and how many faults Wine
+   handles.
+
+14. vprot-range-fast (dlls/ntdll/unix/virtual.c)
+   Azur Promilia's main thread commits a 16-32 MB range and decommits it again about 1150 times a
+   second (found with 13). macOS does that in 9 us, but Wine added 30 us of its own: it keeps one
+   byte per 4 KB page and walked 8000 of them one at a time, twice, with a table lookup and a
+   protection calculation for each (set_page_vprot_bits when decommitting, mprotect_range when
+   committing). 5.5% of the main thread's time. Both loops now handle a run of bytes at once:
+   set_page_vprot_bits works through one table directory at a time, and mprotect_range skips over
+   pages whose byte is the same as the page before (same byte, same protection) eight at a time.
+   The results are the same; only the bookkeeping is faster (p12).
+   Measured again for p13 (decommit.exe: 31 MB, 8 pages touched, 12 busy and 170 idle threads,
+   M5 Pro, three runs each, median and range): a commit + decommit pair takes 41.1 us (40.4-41.7)
+   on p9, 40.4 us (40.2-40.7) on p13 with the switch off and 27.1 us (25.5-27.2) with it on; the
+   commit half goes from 23 us to 11-12 us.
+   In the game (p13, M5 Pro, the field, standing still, one 5-minute session each way, median and
+   range of the main thread's 60-second pieces): a commit takes 4.3 us (4.1-4.5) with the switch on
+   and 9.6 us (9.4-9.9) with it off. A decommit takes the same either way (51.1 us on, 49.5 us off):
+   that part is the kernel and Rosetta. At about 900 commits a second this is 0.5% of the main
+   thread, 0.05 ms a frame at 90 FPS, and FPS shows no effect: 89.3 (84.0-90.7) on, 91.1
+   (88.7-92.4) off. The off session was faster only because the game decommitted 7 times a frame
+   instead of 10 in that session. Neither session hung or crashed.
+   So from p13 it is opt-in: WINE_AZUR_VPROT_FAST=1 (launcher setting vprot_fast, experimental)
+   turns it on; unset or 0 runs Wine's original loops unchanged. The switch is read once in
+   virtual_init, because these loops also run inside the fault handler.
+
+15. qpc-user (dlls/ntdll/time.c, dlls/ntdll/unix/loader.c)
+   Azur Promilia's main thread calls QueryPerformanceCounter about 187,000 times a second (13, on
+   an M2 Air), and Wine answers each call with a system call that reads mach_continuous_time.
+   Under Rosetta rdtsc returns exactly that clock in nanoseconds (sleep included), so ntdll can
+   work out the same value in user mode as rdtsc / 100.
+   Off unless WINE_AZUR_QPC_USER=1, and only in 64-bit processes. At startup the Unix side sets it
+   to 0 unless the process runs under Rosetta with a 1/1 timebase and rdtsc reads within 0.1 ms of
+   mach_continuous_time. Once a second ntdll compares with the system call; if that is more than
+   1 ms ahead (an rdtsc that does not count sleep), the difference is added, so the counter never
+   goes back.
+   Test programs on an M5 Pro, not the game. One call after every ~5.5 us of work, off and on in
+   turn, 4 runs each, median (range) of the runs: on a performance core a call costs 55 ns (48-65)
+   with the system call and 12 ns (10-12) with rdtsc; on the slower cores 140 ns (113-142) and
+   28 ns (27-29). The values agree with the system call to the 100 ns tick (QPC, system call, QPC:
+   none of 200,000 out of order, at the start and after 1 s), never go back within or across four
+   threads, and child processes decide the same way. 32-bit processes keep the system call. Under
+   that load the process made 913,567 NtQueryPerformanceCounter calls in 5 s with the switch off
+   and 5 with it on (13).
+   At the game's call rate that is 8 ms a second of the main thread on a performance core (0.8%,
+   0.13 ms of a 60 FPS frame) and 21 ms (2.1%) on a slower one. That is below what an FPS A/B can
+   show (the game's FPS moves 2% from one run to the next), so no FPS effect is claimed. An
+   experiment of the test engine (p13), not of the default one.
 """
 import os
 import sys
@@ -1210,6 +1278,704 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 
     init_paths();
     azur_load_engine_defaults();
+""")
+
+# ---------------------------------------------------------------- 13. syscall-stats
+patch("dlls/ntdll/unix/unix_private.h", "syscall-stats decl",
+      """extern const char *data_dir;
+""",
+      """extern const char *data_dir;
+extern BOOL azur_stats_enabled(void);  /* azur syscall-stats (runtime/patches/apply.py) */
+extern void azur_stats_note( unsigned int kind, unsigned int a, unsigned long long ns );
+extern void *azur_stats_virtual_mutex(void);
+""")
+
+patch("dlls/ntdll/unix/server.c", "syscall-stats main thread",
+      """    thread_data->syscall_trace = TRACE_ON(syscall);
+
+    /* always send the native TEB */""",
+      """    thread_data->syscall_trace = TRACE_ON(syscall) || azur_stats_enabled();
+
+    /* always send the native TEB */""")
+
+patch("dlls/ntdll/unix/thread.c", "syscall-stats threads",
+      """    thread_data->syscall_trace = TRACE_ON(syscall);
+    thread_data->pthread_id = pthread_self();""",
+      """    thread_data->syscall_trace = TRACE_ON(syscall) || azur_stats_enabled();
+    thread_data->pthread_id = pthread_self();""")
+
+patch("dlls/ntdll/unix/loader.c", "syscall-stats",
+      """void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
+{
+    UINT idx = (id >> 12) & 3, num = id & 0xfff;
+    const char **names = syscall_names[idx];
+
+    if (names && names[num])
+""",
+      """/* azur-promilia-launcher: syscall-stats (see runtime/patches/apply.py) */
+#include <sys/time.h>
+#include <time.h>
+
+#define AZUR_STATS_NT    0x400
+#define AZUR_STATS_USER  0x800
+#define AZUR_STATS_DEPTH 16
+#define AZUR_STATS_BUF   0x8000
+#define AZUR_STATS_EXTRA 128
+#define AZUR_NOTE        0x10000  /* extra keys from azur_stats_note: + kind */
+
+struct azur_call_stat { unsigned int count; unsigned int unused; unsigned long long ns; };
+struct azur_extra_stat { unsigned int key, a, b, count; unsigned long long ns; };  /* count 0: free slot */
+struct azur_thread_stats
+{
+    unsigned long long tid, last_dump;
+    unsigned int depth;
+    UINT ids[AZUR_STATS_DEPTH];
+    unsigned long long start[AZUR_STATS_DEPTH];
+    ULONG_PTR aux[AZUR_STATS_DEPTH];     /* a pointer argument to look at when the call returns */
+    unsigned int aux_a[AZUR_STATS_DEPTH]; /* a flag argument */
+    struct azur_extra_stat extra[AZUR_STATS_EXTRA];
+    char *buf;
+    struct azur_call_stat nt[AZUR_STATS_NT], user[AZUR_STATS_USER];
+};
+
+static int azur_stats_fd = -2;  /* -2: not looked at yet, -1: off */
+static __thread struct azur_thread_stats *azur_stats;
+/* calls that are also counted by size, flags or class */
+static int azur_id_alloc = -1, azur_id_free = -1, azur_id_protect = -1, azur_id_read = -1, azur_id_write = -1,
+           azur_id_ioctl = -1, azur_id_qsi = -1, azur_id_qvm = -1, azur_id_setinfo = -1, azur_id_qinfo = -1;
+
+static unsigned int azur_stats_log2( unsigned long long v )
+{
+    unsigned int b = 0;
+    while (v >>= 1) b++;
+    return b;
+}
+
+static void azur_stats_extra( struct azur_thread_stats *s, unsigned int key, unsigned int a, unsigned int b,
+                              unsigned long long ns )
+{
+    unsigned int i, slot = (key * 31 + a * 7 + b) % AZUR_STATS_EXTRA;
+
+    for (i = 0; i < AZUR_STATS_EXTRA; i++, slot = (slot + 1) % AZUR_STATS_EXTRA)
+    {
+        struct azur_extra_stat *e = &s->extra[slot];
+        if (e->count && (e->key != key || e->a != a || e->b != b)) continue;
+        e->key = key; e->a = a; e->b = b;
+        e->count++;
+        e->ns += ns;
+        return;
+    }
+}
+
+/* for other files: a lock wait (kind 1, a: which lock), a fault handled by Wine (kind 2),
+ * the kind of file a read went to (kind 3). Never allocates: safe in a signal handler. */
+void azur_stats_note( unsigned int kind, unsigned int a, unsigned long long ns )
+{
+    struct azur_thread_stats *s = azur_stats;
+    if (s) azur_stats_extra( s, AZUR_NOTE + kind, a, azur_stats_log2( ns / 1000 + 1 ), ns );
+}
+
+static unsigned long long azur_stats_wall_ms(void)
+{
+    struct timeval tv;
+    gettimeofday( &tv, NULL );
+    return (unsigned long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+/* the last path component, without anything that could be an argument */
+static const char *azur_stats_basename( const char *path, char *buffer, size_t size )
+{
+    const char *p, *base = path;
+    size_t i;
+
+    for (p = path; *p; p++) if (*p == '/' || *p == 92) base = p + 1;
+    for (i = 0; base[i] && base[i] != ' ' && base[i] != '{' && i < size - 1; i++) buffer[i] = base[i];
+    buffer[i] = 0;
+    return buffer;
+}
+
+BOOL azur_stats_enabled(void)
+{
+    if (azur_stats_fd == -2)
+    {
+        const char *dir = getenv( "WINE_AZUR_STATS" );
+        int fd = -1;
+
+        if (dir && dir[0] == '/')
+        {
+            char path[1024];
+            snprintf( path, sizeof(path), "%s/syscalls.%d.log", dir, (int)getpid() );
+            fd = open( path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644 );
+        }
+        if (!__sync_bool_compare_and_swap( &azur_stats_fd, -2, fd ))
+        {
+            if (fd >= 0) close( fd );
+        }
+        else if (fd >= 0)
+        {
+            char line[256];
+            int n = snprintf( line, sizeof(line), "M %x virtual_mutex%c",
+                          (unsigned int)((ULONG_PTR)azur_stats_virtual_mutex() >> 4) & 0xffff, 10 );
+            if (n > 0) write( fd, line, min( n, (int)sizeof(line) - 1 ));
+            for (n = 0; n < ARRAY_SIZE(ntsyscall_names); n++)
+            {
+                const char *name = ntsyscall_names[n];
+                if (!strcmp( name, "NtAllocateVirtualMemory" )) azur_id_alloc = n;
+                else if (!strcmp( name, "NtFreeVirtualMemory" )) azur_id_free = n;
+                else if (!strcmp( name, "NtProtectVirtualMemory" )) azur_id_protect = n;
+                else if (!strcmp( name, "NtReadFile" )) azur_id_read = n;
+                else if (!strcmp( name, "NtWriteFile" )) azur_id_write = n;
+                else if (!strcmp( name, "NtDeviceIoControlFile" )) azur_id_ioctl = n;
+                else if (!strcmp( name, "NtQuerySystemInformation" )) azur_id_qsi = n;
+                else if (!strcmp( name, "NtQueryVirtualMemory" )) azur_id_qvm = n;
+                else if (!strcmp( name, "NtSetInformationFile" )) azur_id_setinfo = n;
+                else if (!strcmp( name, "NtQueryInformationFile" )) azur_id_qinfo = n;
+            }
+        }
+    }
+    return azur_stats_fd >= 0;
+}
+
+/* the program name only (known by the first system call): arguments can hold login tokens */
+static void azur_stats_write_name(void)
+{
+    static int named;
+    char line[256], name[64];
+    int len;
+
+    if (named || !__sync_bool_compare_and_swap( &named, 0, 1 )) return;
+    len = snprintf( line, sizeof(line), "P %llu %d %s%c", azur_stats_wall_ms(), (int)getpid(),
+                    main_argc > 0 ? azur_stats_basename( main_argv[0], name, sizeof(name) ) : "?", 10 );
+    if (len > 0) write( azur_stats_fd, line, min( len, (int)sizeof(line) - 1 ));
+}
+
+static struct azur_thread_stats *azur_stats_get(void)
+{
+    struct azur_thread_stats *s = azur_stats;
+
+    if (!s)
+    {
+        struct { MEMORY_SECTION_NAME name; WCHAR buffer[512]; } info;
+        void *entry = ntdll_get_thread_data()->start;
+        char module[96] = "?", line[256];
+        __uint64_t tid = 0;
+        SIZE_T len;
+        unsigned int i;
+        int n;
+
+        azur_stats_write_name();
+        if (!(s = calloc( 1, sizeof(*s) ))) return NULL;
+        pthread_threadid_np( NULL, &tid );
+        s->tid = tid;
+        s->last_dump = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+        azur_stats = s;
+        if (entry && !NtQueryVirtualMemory( NtCurrentProcess(), entry, MemoryMappedFilenameInformation,
+                                            &info, sizeof(info), &len ))
+        {
+            const WCHAR *p = info.name.SectionFileName.Buffer, *base = p;
+            unsigned int chars = info.name.SectionFileName.Length / sizeof(WCHAR);
+
+            for (i = 0; i < chars; i++) if (p[i] == 92) base = p + i + 1;
+            for (i = 0; base + i < p + chars && i < sizeof(module) - 1; i++)
+                module[i] = (base[i] > 32 && base[i] < 127) ? (char)base[i] : '_';
+            module[i] = 0;
+        }
+        n = snprintf( line, sizeof(line), "T %llu %llu %04x %p %s%c", azur_stats_wall_ms(), s->tid,
+                      (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), entry, module, 10 );
+        if (n > 0) write( azur_stats_fd, line, min( n, (int)sizeof(line) - 1 ));
+    }
+    return s;
+}
+
+static void azur_stats_dump( struct azur_thread_stats *s, unsigned long long now )
+{
+    unsigned int t, i, limit;
+    int n;
+
+    if (!s->buf && !(s->buf = malloc( AZUR_STATS_BUF ))) return;
+    n = snprintf( s->buf, AZUR_STATS_BUF, "S %llu %llu %llu", azur_stats_wall_ms(), s->tid,
+                  (now - s->last_dump) / 1000000 );
+    for (t = 0; t < 2; t++)
+    {
+        struct azur_call_stat *stat = t ? s->user : s->nt;
+        const char **names = syscall_names[t];
+
+        limit = min( KeServiceDescriptorTable[t].ServiceLimit, t ? AZUR_STATS_USER : AZUR_STATS_NT );
+        for (i = 0; i < limit && n < AZUR_STATS_BUF - 96; i++)
+        {
+            if (!stat[i].count) continue;
+            if (names && names[i])
+                n += snprintf( s->buf + n, AZUR_STATS_BUF - n, " %s:%u:%llu", names[i], stat[i].count, stat[i].ns / 1000 );
+            else
+                n += snprintf( s->buf + n, AZUR_STATS_BUF - n, " %x%03x:%u:%llu", t, i, stat[i].count, stat[i].ns / 1000 );
+        }
+    }
+    for (i = 0; i < AZUR_STATS_EXTRA && n < AZUR_STATS_BUF - 96; i++)
+    {
+        struct azur_extra_stat *e = &s->extra[i];
+        static const char * const notes[] = { "note", "lock", "fault", "readfd" };
+
+        if (!e->count) continue;
+        if (e->key >= AZUR_NOTE)
+            n += snprintf( s->buf + n, AZUR_STATS_BUF - n, " %s@%x^%u:%u:%llu",
+                           notes[min( e->key - AZUR_NOTE, 3 )], e->a, e->b, e->count, e->ns / 1000 );
+        else
+            n += snprintf( s->buf + n, AZUR_STATS_BUF - n, " %s@%x^%u:%u:%llu",
+                           ntsyscall_names[e->key], e->a, e->b, e->count, e->ns / 1000 );
+    }
+    memset( s->extra, 0, sizeof(s->extra) );
+    s->buf[n++] = 10;
+    memset( s->nt, 0, sizeof(s->nt) );
+    memset( s->user, 0, sizeof(s->user) );
+    s->last_dump = now;
+    write( azur_stats_fd, s->buf, n );
+}
+
+static void azur_stats_enter( UINT id, const ULONG_PTR *args )
+{
+    struct azur_thread_stats *s = azur_stats_get();
+
+    if (!s) return;
+    if (s->depth < AZUR_STATS_DEPTH)
+    {
+        unsigned int d = s->depth;
+
+        s->ids[d] = id;
+        s->aux[d] = 0;
+        s->aux_a[d] = 0;
+        if (!(id >> 12))  /* ntdll calls: the first six arguments are in args */
+        {
+            int num = id & 0xfff;
+            if (num == azur_id_alloc) { s->aux[d] = args[3]; s->aux_a[d] = args[4]; }
+            else if (num == azur_id_free || num == azur_id_protect) { s->aux[d] = args[2]; s->aux_a[d] = args[3]; }
+            else if (num == azur_id_read || num == azur_id_write) s->aux[d] = args[4];
+            else if (num == azur_id_ioctl) s->aux_a[d] = args[5];
+            else if (num == azur_id_qsi) s->aux_a[d] = args[0];
+            else if (num == azur_id_qvm) s->aux_a[d] = args[2];
+            else if (num == azur_id_setinfo || num == azur_id_qinfo) s->aux_a[d] = args[4];
+        }
+        s->start[d] = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+    }
+    s->depth++;
+}
+
+static void azur_stats_leave( UINT id )
+{
+    struct azur_thread_stats *s = azur_stats;
+    UINT idx = (id >> 12) & 3, num = id & 0xfff;
+    struct azur_call_stat *stat = NULL;
+    unsigned long long now;
+
+    if (!s) return;
+    now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+    if (idx == 0 && num < AZUR_STATS_NT) stat = &s->nt[num];
+    else if (idx == 1 && num < AZUR_STATS_USER) stat = &s->user[num];
+    if (stat) stat->count++;
+    if (s->depth > AZUR_STATS_DEPTH) s->depth--;  /* nested too deep: counted, not timed */
+    else
+    {
+        /* calls that never return here (NtContinue, NtCallbackReturn) leave entries behind */
+        while (s->depth && s->ids[s->depth - 1] != id) s->depth--;
+        if (s->depth)
+        {
+            unsigned int d = --s->depth;
+            unsigned long long ns = now - s->start[d];
+
+            if (stat) stat->ns += ns;
+            if (!idx)
+            {
+                int n = num;
+                if (n == azur_id_alloc || n == azur_id_free || n == azur_id_protect)
+                {
+                    const SIZE_T *size = (const SIZE_T *)s->aux[d];
+                    azur_stats_extra( s, num, s->aux_a[d], azur_stats_log2( size ? *size : 0 ), ns );
+                }
+                else if (n == azur_id_read || n == azur_id_write)
+                {
+                    const IO_STATUS_BLOCK *io = (const IO_STATUS_BLOCK *)s->aux[d];
+                    azur_stats_extra( s, num, 0, azur_stats_log2( io ? io->Information : 0 ), ns );
+                }
+                else if (n == azur_id_ioctl || n == azur_id_qsi || n == azur_id_qvm || n == azur_id_setinfo || n == azur_id_qinfo)
+                    azur_stats_extra( s, num, s->aux_a[d], 0, ns );
+            }
+        }
+    }
+    if (!s->depth && now - s->last_dump >= 5000000000ull) azur_stats_dump( s, now );
+}
+
+void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
+{
+    UINT idx = (id >> 12) & 3, num = id & 0xfff;
+    const char **names = syscall_names[idx];
+
+    if (azur_stats_fd >= 0)  /* azur syscall-stats */
+    {
+        azur_stats_enter( id, args );
+        if (!TRACE_ON(syscall)) return;
+    }
+    if (names && names[num])
+""")
+
+patch("dlls/ntdll/unix/loader.c", "syscall-stats return",
+      """void trace_sysret( UINT id, ULONG_PTR retval )
+{
+    UINT idx = (id >> 12) & 3, num = id & 0xfff;
+    const char **names = syscall_names[idx];
+
+    if (names && names[num])
+""",
+      """void trace_sysret( UINT id, ULONG_PTR retval )
+{
+    UINT idx = (id >> 12) & 3, num = id & 0xfff;
+    const char **names = syscall_names[idx];
+
+    if (azur_stats_fd >= 0)  /* azur syscall-stats */
+    {
+        azur_stats_leave( id );
+        if (!TRACE_ON(syscall)) return;
+    }
+    if (names && names[num])
+""")
+
+patch("dlls/ntdll/unix/virtual.c", "syscall-stats lock tag",
+      """static pthread_mutex_t virtual_mutex;
+""",
+      """static pthread_mutex_t virtual_mutex;
+void *azur_stats_virtual_mutex(void) { return &virtual_mutex; }  /* azur syscall-stats */
+""")
+
+patch("dlls/ntdll/unix/virtual.c", "syscall-stats faults",
+      """    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    vprot = get_host_page_vprot( page );
+""",
+      """    if (azur_stats_enabled())  /* azur syscall-stats: faults Wine handles, and how long they wait for the lock */
+    {
+        unsigned long long t0 = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+        mutex_lock( &virtual_mutex );
+        azur_stats_note( 2, 0, clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) - t0 );
+    }
+    else
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    vprot = get_host_page_vprot( page );
+""")
+
+patch("dlls/ntdll/unix/server.c", "syscall-stats lock waits",
+      """void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
+    mutex_lock( mutex );
+}
+""",
+      """void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
+    if (azur_stats_enabled())  /* azur syscall-stats: how long threads wait for the process-wide locks */
+    {
+        unsigned long long t0 = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+        mutex_lock( mutex );
+        azur_stats_note( 1, (unsigned int)((ULONG_PTR)mutex >> 4) & 0xffff, clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) - t0 );
+        return;
+    }
+    mutex_lock( mutex );
+}
+""")
+
+patch("dlls/ntdll/unix/file.c", "syscall-stats read kind",
+      """    status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
+""",
+      """    status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
+    if (!status && azur_stats_enabled()) azur_stats_note( 3, type | (needs_close ? 0x100 : 0), 0 );  /* azur syscall-stats */
+""")
+
+# ---------------------------------------------------------------- 14. vprot-range-fast
+insert_before("dlls/ntdll/unix/virtual.c", "vprot-range-fast switch",
+              """/***********************************************************************
+ *           set_page_vprot_bits
+""", r"""/* azur-promilia-launcher: vprot-range-fast (see runtime/patches/apply.py 14).
+ * Opt-in: WINE_AZUR_VPROT_FAST=1 turns the faster page loops on; unset or 0 keeps Wine's original
+ * loops. Read once in virtual_init: the loops also run inside the fault handler, where getenv must
+ * not be called. */
+static int azur_vprot_fast = -1;
+
+static BOOL azur_vprot_fast_enabled(void)
+{
+    if (azur_vprot_fast < 0)
+    {
+        const char *env = getenv( "WINE_AZUR_VPROT_FAST" );
+        azur_vprot_fast = env && env[0] == '1';
+    }
+    return azur_vprot_fast;
+}
+
+
+""", "static BOOL azur_vprot_fast_enabled(void)")
+
+patch("dlls/ntdll/unix/virtual.c", "vprot-range-fast switch init",
+      """    pthread_mutex_init( &virtual_mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+""",
+      """    pthread_mutex_init( &virtual_mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+    azur_vprot_fast_enabled();  /* azur vprot-range-fast: read the switch now, not in a signal handler */
+""")
+
+patch("dlls/ntdll/unix/virtual.c", "vprot-range-fast bits",
+      """#ifdef _WIN64
+    for ( ; idx < end; idx++)
+    {
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+        *ptr = (*ptr & ~clear) | set;
+    }
+#else
+    for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+#endif""",
+      """#ifdef _WIN64
+    if (!azur_vprot_fast_enabled())  /* azur vprot-range-fast switched off: Wine's original loop */
+    {
+        for ( ; idx < end; idx++)
+        {
+            BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+            *ptr = (*ptr & ~clear) | set;
+        }
+        return;
+    }
+    while (idx < end)  /* azur vprot-range-fast: one table directory at a time, so the inner loop is a plain byte loop */
+    {
+        size_t i, n = min( end - idx, pages_vprot_mask + 1 - (idx & pages_vprot_mask) );
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+
+        for (i = 0; i < n; i++) ptr[i] = (ptr[i] & ~clear) | set;
+        idx += n;
+    }
+#else
+    for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+#endif""")
+
+patch("dlls/ntdll/unix/virtual.c", "vprot-range-fast mprotect",
+      """static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+{
+    size_t i, count;
+    char *addr = ROUND_ADDR( base, host_page_mask );
+    int prot, next;
+    BYTE vprot;
+
+    size = ROUND_SIZE( base, size, host_page_mask );
+
+    vprot = get_host_page_vprot( addr );
+    prot = get_unix_prot( (vprot & ~clear) | set );
+    for (count = i = 1; i < size / host_page_size; i++, count++)
+    {
+        vprot = get_host_page_vprot( addr + count * host_page_size );
+        next = get_unix_prot( (vprot & ~clear) | set );
+        if (next == prot) continue;
+        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+        addr += count * host_page_size;
+        prot = next;
+        count = 0;
+    }
+    return mprotect_exec( addr, count * host_page_size, prot );
+}""",
+      """/* azur-promilia-launcher: vprot-range-fast (see runtime/patches/apply.py)
+ * How many host pages from addr on (at least 1, at most max) have the same vprot byte as the first. */
+static size_t azur_vprot_run( const char *addr, size_t max )
+{
+#ifdef _WIN64
+    size_t idx = (size_t)addr >> page_shift, i = 1, n;
+    const BYTE *ptr;
+    UINT64 pattern;
+
+    if (host_page_size != page_size) return 1;
+    if ((idx >> pages_vprot_shift) >= pages_vprot_size || !pages_vprot[idx >> pages_vprot_shift]) return 1;
+    ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+    n = min( max, pages_vprot_mask + 1 - (idx & pages_vprot_mask) );  /* stay inside this table directory */
+    pattern = ptr[0] * 0x0101010101010101ull;
+    while (i + 8 <= n)
+    {
+        UINT64 chunk;
+        memcpy( &chunk, ptr + i, sizeof(chunk) );
+        if (chunk != pattern) break;
+        i += 8;
+    }
+    while (i < n && ptr[i] == ptr[0]) i++;
+    return i;
+#else
+    return 1;
+#endif
+}
+
+static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+{
+    size_t i, count, pages;  /* count: pages in the current run, pages: pages left from the start of that run */
+    char *addr = ROUND_ADDR( base, host_page_mask );
+    int prot, next;
+    BYTE vprot;
+
+    size = ROUND_SIZE( base, size, host_page_mask );
+
+    vprot = get_host_page_vprot( addr );
+    prot = get_unix_prot( (vprot & ~clear) | set );
+    if (!azur_vprot_fast_enabled())  /* azur vprot-range-fast switched off: Wine's original loop */
+    {
+        for (count = i = 1; i < size / host_page_size; i++, count++)
+        {
+            vprot = get_host_page_vprot( addr + count * host_page_size );
+            next = get_unix_prot( (vprot & ~clear) | set );
+            if (next == prot) continue;
+            if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+            addr += count * host_page_size;
+            prot = next;
+            count = 0;
+        }
+        return mprotect_exec( addr, count * host_page_size, prot );
+    }
+    pages = size / host_page_size;
+    count = 1;
+    while (count < pages)
+    {
+        /* pages with the same vprot byte as the one before get the same protection: skip them together */
+        count += azur_vprot_run( addr + (count - 1) * host_page_size, pages - count + 1 ) - 1;
+        if (count >= pages) break;
+        vprot = get_host_page_vprot( addr + count * host_page_size );
+        next = get_unix_prot( (vprot & ~clear) | set );
+        if (next == prot)
+        {
+            count++;
+            continue;
+        }
+        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+        addr += count * host_page_size;
+        pages -= count;
+        prot = next;
+        count = 1;
+    }
+    return mprotect_exec( addr, count * host_page_size, prot );
+}""")
+
+# ---------------------------------------------------------------- 15. qpc-user
+insert_before("dlls/ntdll/unix/loader.c", "qpc-user clock check",
+              "/* azur-promilia-launcher: engine-defaults (see runtime/patches/apply.py) */",
+              r'''/* azur qpc-user: see runtime/patches/apply.py (15) */
+#if defined(__APPLE__) && defined(__x86_64__)
+#include <mach/mach_time.h>
+#endif
+static void azur_qpc_check_clock(void)
+{
+#if defined(__APPLE__) && defined(__x86_64__)
+    const char *v = getenv( "WINE_AZUR_QPC_USER" );
+    mach_timebase_info_data_t tb;
+    unsigned long long cont, t;
+    unsigned int lo, hi, i;
+    int translated = 0;
+    size_t size = sizeof(translated);
+
+    if (!v || strcmp( v, "1" )) return;
+    /* ntdll's QueryPerformanceCounter may use rdtsc only if rdtsc counts the nanoseconds of
+     * mach_continuous_time, which is what the system call returns. Rosetta does that. */
+    if (!sysctlbyname( "sysctl.proc_translated", &translated, &size, NULL, 0 ) && translated &&
+        !mach_timebase_info( &tb ) && tb.numer == 1 && tb.denom == 1)
+    {
+        for (i = 0; i < 3; i++)
+        {
+            cont = mach_continuous_time();
+            __asm__ __volatile__( "rdtsc" : "=a" (lo), "=d" (hi) );
+            t = ((unsigned long long)hi << 32) | lo;
+            if (t >= cont && t - cont < 100000) return;  /* the same clock, read 0.1 ms apart at most */
+        }
+    }
+    setenv( "WINE_AZUR_QPC_USER", "0", 1 );
+#endif
+}
+
+''', "azur qpc-user: see runtime/patches/apply.py (15)")
+patch("dlls/ntdll/unix/loader.c", "qpc-user clock check call",
+      """    init_paths();
+    azur_load_engine_defaults();
+""",
+      """    init_paths();
+    azur_load_engine_defaults();
+    azur_qpc_check_clock();
+""")
+patch("dlls/ntdll/time.c", "qpc-user",
+      """/******************************************************************************
+ *  RtlQueryPerformanceCounter   [NTDLL.@]
+ */
+BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+{
+    NtQueryPerformanceCounter( counter, NULL );
+    return TRUE;
+}
+""",
+      """#ifdef __x86_64__
+/* azur qpc-user: see runtime/patches/apply.py (15) */
+static volatile LONG azur_qpc_state;      /* 0: not decided, 1: rdtsc, -1: system call, 2: being decided */
+static volatile LONGLONG azur_qpc_bias;   /* added to rdtsc / 100: 0 while rdtsc counts like the system call */
+static volatile LONGLONG azur_qpc_due;    /* rdtsc value at which to compare with the system call again */
+
+static inline ULONGLONG azur_rdtsc(void)
+{
+    ULONG lo, hi;
+    __asm__ __volatile__( "rdtsc" : "=a" (lo), "=d" (hi) );
+    return ((ULONGLONG)hi << 32) | lo;
+}
+
+static BOOL azur_qpc_decide(void)
+{
+    static const WCHAR name[] = {'W','I','N','E','_','A','Z','U','R','_','Q','P','C','_','U','S','E','R'};
+    RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    WCHAR value[4];
+    SIZE_T len = 0;
+    LONG state = -1;
+
+    if (InterlockedCompareExchange( &azur_qpc_state, 2, 0 )) return FALSE;  /* another thread decides */
+    if (!params || !params->Environment)
+    {
+        InterlockedExchange( &azur_qpc_state, 0 );  /* too early: decide on a later call */
+        return FALSE;
+    }
+    /* the Unix side (loader.c) has set it to 0 unless rdtsc counts like mach_continuous_time */
+    if (!RtlQueryEnvironmentVariable( NULL, name, ARRAY_SIZE(name), value, ARRAY_SIZE(value), &len ) &&
+        len == 1 && value[0] == '1')
+    {
+        azur_qpc_due = azur_rdtsc() + 1000000000;
+        state = 1;
+    }
+    InterlockedExchange( &azur_qpc_state, state );
+    return state == 1;
+}
+
+/* Once a second one caller compares with the system call. If that is more than 1 ms ahead (an
+ * rdtsc that did not count a sleep), the difference is added, so the counter never goes back. */
+static void azur_qpc_recheck( ULONGLONG now, LONGLONG due )
+{
+    LARGE_INTEGER sys;
+    LONGLONG ahead;
+
+    if (InterlockedCompareExchange64( &azur_qpc_due, now + 1000000000, due ) != due) return;
+    NtQueryPerformanceCounter( &sys, NULL );
+    ahead = sys.QuadPart - ((LONGLONG)(azur_rdtsc() / 100) + azur_qpc_bias);
+    if (ahead > 10000) azur_qpc_bias += ahead;
+}
+#endif
+
+/******************************************************************************
+ *  RtlQueryPerformanceCounter   [NTDLL.@]
+ */
+BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+{
+#ifdef __x86_64__
+    if (azur_qpc_state == 1 || (!azur_qpc_state && azur_qpc_decide()))
+    {
+        ULONGLONG now = azur_rdtsc();
+        LONGLONG due = azur_qpc_due;
+
+        if ((LONGLONG)(now - due) >= 0) azur_qpc_recheck( now, due );
+        counter->QuadPart = (LONGLONG)(now / 100) + azur_qpc_bias;
+        return TRUE;
+    }
+#endif
+    NtQueryPerformanceCounter( counter, NULL );
+    return TRUE;
+}
 """)
 
 print("all patches applied")

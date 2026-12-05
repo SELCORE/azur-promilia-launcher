@@ -11,9 +11,9 @@
 | `./azurctl.sh game-direct` | 넥슨 플러그 없이 게임 실행 파일만 켜 봐요 (그래픽·보안 모듈 확인용) |
 | `./azurctl.sh download-status` | 게임 다운로드 상태 (받는 중, 멈춤, 끝남) |
 | `./azurctl.sh report` | 문제 보고 내용을 출력해요 (토큰, 이메일, 사용자 이름은 가려요) |
-| `./azurctl.sh play [--safe]` | 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요. `--safe`는 실험 설정(AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일)을 이번 한 번만 빼고 넥슨 플러그부터 새로 켜요 (런처의 **안전하게 켜기**) |
+| `./azurctl.sh play [--safe]` | 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요. `--safe`는 실험 설정(AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일)을 이번 한 번만 빼고, 엔진도 그 판만 기본 엔진으로 바꿔서 넥슨 플러그부터 새로 켜요 (런처의 **안전하게 켜기**). 기본 엔진의 파일을 꺼낼 런타임 압축을 받아 두지 않았으면 엔진은 그대로 두고 실행 기록에 `[안전하게 켬·엔진 그대로]`로 남겨요 |
 | `./azurctl.sh verify-runtime` / `repair-runtime` | 런타임 파일 검사 / 다르거나 없는 파일만 고치기 |
-| `./azurctl.sh engine [default\|lite\|test\|dxmt\|d3dmetal]` | 엔진 보기 / 바꾸기 (기본 / 저사양 / 시험 / DXMT 개발판). 꾸러미를 `engine-packages` 폴더에 직접 넣어 두면 받지 않고 그걸 써요 |
+| `./azurctl.sh engine [default\|lite\|test\|dxmt\|d3dmetal]` | 엔진 보기 / 바꾸기 (기본 / 저사양 / 시험 / DXMT 개발판). 꾸러미를 `engine-packages` 폴더에 직접 넣어 두면 받지 않고 그걸 써요. `engine test`는 굳거나 충돌해서 꺼 둔 시험 엔진의 실험도 다시 켜요 |
 | `./azurctl.sh gptk-import [dmg]` | 직접 받은 Apple GPTK(Evaluation environment for Windows games)로 D3DMetal 엔진 꾸러미를 만들어요. 그 뒤 `engine d3dmetal`로 골라요 |
 | `./azurctl.sh check-files` | 런타임, 넥슨 플러그, 게임 파일 검사 (설정의 **게임 파일 검사**) |
 | `./azurctl.sh recommend [--apply]` | 이 맥에 맞는 권장 설정 보기 / 바꾸기 |

@@ -145,6 +145,30 @@ fake_game() {
   [[ "$output" == *"ngm"* ]] || false
 }
 
+# setup의 미리 받기를 끝까지 돌려요. curl은 가짜라서 받으려던 주소만 적어요(네트워크 없음). Wine Mono는 깔린 것으로 봐요.
+prefetch_now() {
+  CURL_LOG="$TMP/curl.log" AZ="$AZ" bash -c 'AZUR_LIB_ONLY=1 source "$AZ"
+    curl() { local a out="" prev=""; for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done; echo "$prev" >> "$CURL_LOG"; : > "$out"; }
+    mono_current() { return 0; }
+    prefetch_start; pid="$(cat "$PREFETCH_DIR/.pid")"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done'
+}
+
+@test "setup 미리 받기: 이미 깔린 넥슨 플러그와 NGM은 받지 않고, 없어진 것만 받아요" {
+  local c="$AZUR_HOME/prefix/drive_c" f
+  mkdir -p "$c/Nexon/NexonPlug" "$c/ProgramData/Nexon/NGM"
+  echo x > "$c/Nexon/NexonPlug/NexonPlug.exe"
+  for f in NGM.exe NGM64.exe SIG.exe; do echo x > "$c/ProgramData/Nexon/NGM/$f"; done
+  prefetch_now
+  [ ! -s "$TMP/curl.log" ]
+  # 플러그가 없어지고 NGM 파일이 하나라도 빠지면, 설치 단계가 다시 까는 것(플러그 1개, NGM 3개)만 받아요
+  rm "$c/Nexon/NexonPlug/NexonPlug.exe" "$c/ProgramData/Nexon/NGM/SIG.exe"
+  prefetch_now
+  grep -q '/NexonPlug/Install/' "$TMP/curl.log"
+  [ "$(grep -c '/NGM/Bin/' "$TMP/curl.log")" -eq 3 ]
+  [ "$(grep -c . "$TMP/curl.log")" -eq 4 ]
+}
+
 # ---- 설치 위치 옮기기 ----
 
 @test "move-home: 다른 폴더로 옮기고 링크를 남기고, 되돌릴 수 있어요" {
@@ -659,6 +683,24 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [[ "$output" == *"WINE_AZUR_HID_MAX_HZ=250"* ]] || false
 }
 
+@test "저사양 엔진: 업로드 나눠 보내기는 굳어서 꺼 둔 기록이 있거나 안전하게 켤 때만 0을 넘겨요 (직접 정한 값이 이겨요)" {
+  env_wine
+  unset DXMT_STAGING_CAP_MB
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  run launch_env
+  [[ "$output" != *"DXMT_STAGING_CAP_MB="* ]] || false      # 평소: 엔진의 기본값 파일(16)에 맡겨요
+  echo "2026-12-05 00:00:00 hang-x.txt" > "$AZUR_HOME/.staging-cap-auto-off"
+  run launch_env
+  [[ "$output" == *"DXMT_STAGING_CAP_MB=0"* ]] || false
+  DXMT_STAGING_CAP_MB=64 run launch_env
+  [[ "$output" == *"DXMT_STAGING_CAP_MB=64"* ]] || false
+  [ "$(lib staging_cap_state)" = auto-off ]
+  rm -f "$AZUR_HOME/.staging-cap-auto-off"
+  [ "$(lib staging_cap_state)" = engine ]
+  AZUR_SAFE=1 run launch_env
+  [[ "$output" == *"DXMT_STAGING_CAP_MB=0"* ]] || false
+}
+
 @test "감시는 백그라운드 우선순위로 내려가고(효율 코어), Wine을 띄울 때는 되돌려요" {
   command -v taskpolicy >/dev/null || skip "taskpolicy가 없어요"
   run lib eval 'ps -o pri= -p $$ | tr -d " "; bg_self; ps -o pri= -p $$ | tr -d " "; sh -c "ps -o pri= -p \$\$" | tr -d " "; ( fg_self; sh -c "ps -o pri= -p \$\$" | tr -d " " ); ps -o pri= -p $$ | tr -d " "'
@@ -978,6 +1020,90 @@ fake_gamepolicyctl() { # <처음 정책>
   run lib ended_frozen 1 "$now"; [ "$status" -eq 0 ]
 }
 
+# 굳음 감시(stall_tick)를 가짜 CPU로 돌려요: stall_script <파일> <"초 CPU%" ...>
+# 줄마다 "<기록이 조용한 초>:<stalled><low><hung><stall_noted>"를 출력하고, 마지막에 기록을 새로 쓰고 한 번 더 봐요.
+stall_script() {
+  local out="$1" f="$TMP/Player.log" s; shift
+  echo x > "$f"
+  {
+    echo "stalled=0 low=0 hung=0 stall_noted=0 m=\$(stat -f %m '$f')"
+    echo "ps() { cat '$TMP/cpu'; }; stall_snapshot() { echo \"상태 \$1\"; }; osascript() { :; }"
+    echo "hang_diagnose() { echo \"\$LOG_DIR/hang-test.txt\"; }"
+    echo "t() { echo \"\$2\" > '$TMP/cpu'; stall_tick 42 \$((m + \$1)) '$f'; echo \"\$1:\$stalled\$low\$hung\$stall_noted\"; }"
+    for s in "$@"; do echo "t $s"; done
+    echo "touch '$f'; stall_tick 42 \$(date +%s) '$f'; echo \"back:\$stalled\$low\$hung\$stall_noted\""
+  } > "$out"
+}
+
+@test "굳음 감시: 기록만 조용하고 게임이 CPU를 쓰면 평소 플레이라서 적지 않아요 (꺼질 때 볼 stalled는 그대로)" {
+  mkdir -p "$AZUR_HOME/logs"
+  stall_script "$TMP/stall.sh" "10 250.3" "16 280.1" "40 190.0" "70 120.5"
+  run lib eval ". '$TMP/stall.sh'"
+  [ "$status" -eq 0 ]
+  [ "${lines[*]}" = "10:0000 16:1000 40:1000 70:1000 back:0000" ]
+  [ ! -s "$AZUR_HOME/logs/stalls.log" ]   # "멈춤?"도 "다시 움직여요"도 없어요
+}
+
+@test "굳음 감시: CPU가 낮아진 때부터 적고, 낮은 채 12초 이어지면 한 번만 굳었다고 보고, 다시 움직이면 풀어요" {
+  mkdir -p "$AZUR_HOME/logs"
+  stall_script "$TMP/stall.sh" "16 280.1" "22 3.5" "25 4.8" "28 30.2" "31 2.0" "34 1.1" "37 0.5" "40 0.0" "43 0.2"
+  run lib eval ". '$TMP/stall.sh'; [ -e \"\$HANG_FLAG\" ] && echo flag-left; echo sem=\$(setting sem_reuse)"
+  [ "$status" -eq 0 ]
+  # CPU가 30%로 오른 28초에 낮은 횟수를 처음부터 세요. 31~40초에 4번 이어져서 굳음이에요.
+  [ "${lines[*]}" = "16:1000 22:1101 25:1201 28:1001 31:1101 34:1201 37:1301 40:1411 43:1511 back:0000 sem=0" ]
+  local L="$AZUR_HOME/logs/stalls.log"
+  [ "$(grep -c '멈춤?' "$L")" = 1 ]
+  grep -q '멈춤? 게임 기록이 22초째 그대로고 CPU도 3%예요' "$L"
+  [ "$(grep -c '^상태 42$' "$L")" = 7 ]   # CPU가 낮았던 때만 (22 25 31 34 37 40 43)
+  [ "$(grep -c '굳었어요. 진단: hang-test.txt' "$L")" = 1 ]
+  grep -q '세마포어 재사용을 켠 채 굳어서' "$L"
+  [ -s "$AZUR_HOME/.sem-reuse-auto-off" ]
+  tail -1 "$L" | grep -q '다시 움직여요'
+}
+
+@test "굳음 감시: 안전하게 켠 판이 굳으면 세마포어 재사용 설정은 그대로 둬요 (그 판에는 이미 빼고 켰어요)" {
+  mkdir -p "$AZUR_HOME/logs"
+  echo "1 default" > "$AZUR_HOME/.safe-session"
+  stall_script "$TMP/stall.sh" "22 3.5" "25 4.8" "28 2.0" "31 1.1"
+  run lib eval ". '$TMP/stall.sh'; echo sem=\$(setting sem_reuse)"
+  [ "$status" -eq 0 ]
+  [ "${lines[*]}" = "22:1101 25:1201 28:1301 31:1411 back:0000 sem=1" ]
+  local L="$AZUR_HOME/logs/stalls.log"
+  [ "$(grep -c '굳었어요. 진단: hang-test.txt' "$L")" = 1 ]
+  [ "$(grep -c '세마포어 재사용' "$L")" = 0 ]
+  [ ! -e "$AZUR_HOME/.sem-reuse-auto-off" ]
+}
+
+@test "강제 종료: 다른 강제 종료가 아직 진단하는 중이면 다시 진단하지 않고 바로 꺼요" {
+  mkdir -p "$AZUR_HOME/logs"
+  local other q='our_pgrep() { echo 4242; }; cmd_stop() { echo "$AZUR_STOP_WHY" >> "$APP_HOME/stops"; }; hang_diagnose() { echo x >> "$APP_HOME/diags"; echo "$LOG_DIR/hang-test.txt"; };'
+  # 혼자면 진단하고 실행 기록에 적고, 끝나면 표시를 지워요
+  run lib eval "$q cmd_force_quit"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"진단: hang-test.txt"* ]] || false
+  [ "$(wc -l < "$AZUR_HOME/diags" | tr -d ' ')" = 1 ]
+  [ "$(grep -c ' forcequit ' "$AZUR_HOME/logs/launches.log")" = 1 ]
+  grep -q '강제 종료 (게임이 마지막으로 기록한 지 [0-9]*초). 진단: hang-test.txt' "$AZUR_HOME/logs/stalls.log"
+  [ ! -e "$AZUR_HOME/.force-quit" ]
+  # 다른 강제 종료(살아 있는 프로세스)가 진단하는 중이면 진단과 기록은 맡기고 끄기만 해요
+  sleep 30 3>&- &
+  other=$!
+  echo "$other" > "$AZUR_HOME/.force-quit"
+  run lib eval "$q cmd_force_quit"
+  kill "$other"; wait "$other" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"먼저 시작한 강제 종료"* ]] || false
+  [ "$(wc -l < "$AZUR_HOME/diags" | tr -d ' ')" = 1 ]
+  [ "$(grep -c ' forcequit ' "$AZUR_HOME/logs/launches.log")" = 1 ]
+  [ "$(grep -c '^force$' "$AZUR_HOME/stops")" = 2 ]
+  [ "$(cat "$AZUR_HOME/.force-quit")" = "$other" ]   # 먼저 시작한 쪽의 표시는 그대로 둬요
+  # 그 강제 종료가 끝나지 못하고 사라졌으면 이번 것이 진단을 맡아요
+  run lib eval "$q cmd_force_quit"
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$AZUR_HOME/diags" | tr -d ' ')" = 2 ]
+  [ ! -e "$AZUR_HOME/.force-quit" ]
+}
+
 # sample 출력 모양 그대로 (2026-12-04 진단에서 줄여 옮김): 깊이 d인 줄은 앞에 4+2d칸을 써요
 sample_fixture() {
   printf '%s\n' 'Analysis of sampling AzurPromilia.exe (pid 1) every 1 millisecond' '' 'Call graph:' \
@@ -1220,16 +1346,20 @@ PY
   "$AZ" set hdr 1
   run lib launch_trouble
   [[ "$output" == "update ngm cpu_limit,hdr "* ]] || false
-  # 안전하게 켜도 꺼졌어요
+  # 안전하게 켜도 꺼졌어요: 실험 설정과 엔진은 그 판에 뺐으니 짚지 않아요
   lib launch_note crash 20 "page fault [안전하게 켬]"
   run lib launch_trouble
-  [[ "$output" == "safe ngm "* ]] || false
+  [[ "$output" == "safe ngm none "* ]] || false
+  # 기본 엔진의 파일이 없어서 엔진은 그대로 켠 판이면 엔진만 짚어요
+  lib launch_note crash 25 "page fault [안전하게 켬·엔진 그대로]"
+  run lib launch_trouble
+  [[ "$output" == "safe ngm engine "* ]] || false
   # 그 뒤로 잘 끝나면 알림은 사라지고, 기준 버전도 새로 잡아요
   lib launch_note ok 900
   run lib launch_trouble; [ -z "$output" ]
   cmp "$AZUR_HOME/cache/versions.tsv" "$AZUR_HOME/cache/versions-ok.tsv"
   run lib launch_recent 2
-  [[ "${lines[0]}" == *"충돌  20초  page fault [안전하게 켬]" ]] || false
+  [[ "${lines[0]}" == *"충돌  25초  page fault [안전하게 켬·엔진 그대로]" ]] || false
   [[ "${lines[1]}" == *"잘 끝남  900초" ]] || false
 }
 
@@ -1334,10 +1464,56 @@ PY
   [ "$("$AZ" get cpu_limit)" = 4 ]   # 저장된 설정은 그대로예요
 }
 
+@test "안전하게 켜기: 엔진도 그 판만 기본 엔진으로 깔고, 보통으로 켜면 남겨 둔 꾸러미로 설정의 엔진을 다시 깔아요" {
+  fake_engine_home
+  local w="$AZUR_HOME/wine" so="lib/wine/x86_64-unix/winemetal.so"
+  az_fake cmd_engine lite >/dev/null
+  [ "$(cat "$w/$so")" = "lite-metal" ]
+  run az_fake engine_wanted; [ "$output" = lite ]
+  export AZUR_SAFE=1
+  run az_fake engine_wanted; [ "$output" = default ]
+  run az_fake engine_sync
+  [ "$status" -eq 0 ]
+  [ "$(cat "$w/$so")" = "metal" ]
+  [ "$(az_fake engine_installed)" = default ]
+  [ "$("$AZ" get engine)" = lite ]   # 저장된 설정은 그대로예요
+  [ -f "$AZUR_HOME/cache/azur-engine-overlay-$(lib eval 'echo "$ENGINE_LITE_REV"').tar.xz" ]   # 다시 깔 꾸러미는 남겨요
+  # 실행 기록의 표시: 기본 엔진으로 켠 판 (play --safe가 "<켠 시각> <깔린 엔진>"을 적어요)
+  run az_fake eval 'echo "1 $(engine_installed)" > "$SAFE_SESSION"; safe_mark'
+  [ "$output" = "[안전하게 켬]" ]
+  # 보통으로 켜면 설정의 엔진으로 돌아와요 (받는 주소는 없는 곳이라, 꾸러미를 지웠으면 실패해요)
+  unset AZUR_SAFE
+  run az_fake engine_sync
+  [ "$status" -eq 0 ]
+  [ "$(cat "$w/$so")" = "lite-metal" ]
+  [ "$(az_fake engine_installed)" = lite ]
+}
+
+@test "안전하게 켜기: 기본 엔진의 파일(받아 둔 런타임 압축)이 없으면 받지 않고 엔진을 그대로 둔 채 기록에 남겨요" {
+  fake_engine_home
+  local w="$AZUR_HOME/wine" so="lib/wine/x86_64-unix/winemetal.so" tgz
+  az_fake cmd_engine lite >/dev/null
+  tgz="$(lib eval 'echo "$RUNTIME_TGZ"')"
+  mv "$tgz" "$TMP/rt-moved.tar.xz"
+  export AZUR_SAFE=1
+  run az_fake engine_wanted; [ "$output" = lite ]
+  run az_fake engine_sync
+  [ "$status" -eq 0 ]
+  [ "$(cat "$w/$so")" = "lite-metal" ]
+  run az_fake eval 'echo "1 $(engine_installed)" > "$SAFE_SESSION"; safe_mark'
+  [ "$output" = "[안전하게 켬·엔진 그대로]" ]
+  # 받아 둔 압축이 망가졌어도(체크섬이 달라요) 마찬가지예요
+  cp "$TMP/rt-moved.tar.xz" "$tgz"; echo x >> "$tgz"
+  run az_fake engine_wanted; [ "$output" = lite ]
+  # 예전 런처가 적은 표시(시각만)는 엔진을 몰라서 그냥 안전하게 켠 판이에요
+  run lib eval 'echo 1 > "$SAFE_SESSION"; safe_mark'
+  [ "$output" = "[안전하게 켬]" ]
+}
+
 @test "live: 보낼 충돌 진단과 연달아 꺼짐을 알려요" {
   mkdir -p "$AZUR_HOME/logs"
   run "$AZ" live
-  [[ "$output" == *"crash=none crash_exe=none trouble=none trouble_what=none risky=none trouble_at=0 safe=no"* ]] || false
+  [[ "$output" == *"crash=none crash_exe=none trouble=none trouble_what=none risky=none trouble_at=0 safe=no safe_engine=none"* ]] || false
   : > "$AZUR_HOME/logs/crash-20261204-120000.txt"
   echo "1733300000 crash-20261204-120000.txt NGM.exe" > "$AZUR_HOME/.game-crashed"
   lib launch_note crash 30 x
@@ -1615,4 +1791,179 @@ PY
   grep -qE '^  30: +[0-9.]+% / +2\.4%  ← 가장 무거운 1분에도 95% 넘게 지켜요$' <<< "$output"
   [[ "$output" == *"99% 넘게 지키는 상한은 없어요."* ]] || false
   grep -E '^  40: ' <<< "$output" | grep -vq '←'
+}
+
+@test "시험 엔진 실험: 끈 뒤와 안전하게 켤 때만 기본값 파일을 건너뛰라고 넘기고, 직접 준 값이 이겨요" {
+  env_wine
+  unset AZUR_NO_ENGINE_DEFAULTS AZUR_SAFE
+  nodef() { grep -c '^AZUR_NO_ENGINE_DEFAULTS=' <<< "$output" || true; }   # bats가 내보내는 테스트 이름과 안 섞이게 줄 머리로 봐요
+  echo "2026-12-05 03:00:00 hang-x.txt" > "$AZUR_HOME/.test-engine-auto-off"
+  run launch_env   # 기본 엔진에서는 꺼 둔 표시가 있어도 넘기지 않아요
+  [ "$(nodef)" = 0 ]
+  echo "test $(lib eval 'engine_spec test; echo "$E_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  [ "$(lib engine_installed)" = test ]
+  run launch_env
+  grep -qx 'AZUR_NO_ENGINE_DEFAULTS=1' <<< "$output"
+  grep -q '^test_off=1$' "$AZUR_HOME/.plug-env" 2>/dev/null || [ ! -f "$AZUR_HOME/.plug-env" ]
+  rm -f "$AZUR_HOME/.test-engine-auto-off"
+  run launch_env
+  [ "$(nodef)" = 0 ]
+  AZUR_SAFE=1 run launch_env
+  grep -qx 'AZUR_NO_ENGINE_DEFAULTS=1' <<< "$output"
+  AZUR_NO_ENGINE_DEFAULTS=yes run launch_env
+  grep -qx 'AZUR_NO_ENGINE_DEFAULTS=yes' <<< "$output"
+}
+
+@test "시험 엔진 실험: 켠 채 굳거나 충돌하면 다음 실행부터 끄고 live로 알리고, 시험 엔진을 다시 고르면 다시 켜요" {
+  fake_engine_home
+  fake_overlay test "test-metal"
+  az_fake cmd_engine test >/dev/null
+  [ "$(az_fake engine_installed)" = test ]
+  mkdir -p "$AZUR_HOME/logs"
+  echo "### 게임 진단" > "$AZUR_HOME/logs/hang-20261205-030000.txt"
+  date +%s > "$AZUR_HOME/.safe-session"   # 안전하게 켠 판은 이미 꺼진 채 돌았어요
+  run az_fake test_engine_auto_off "$AZUR_HOME/logs/hang-20261205-030000.txt" 굳어서
+  [ "$status" = 1 ]
+  [ ! -f "$AZUR_HOME/.test-engine-auto-off" ]
+  rm -f "$AZUR_HOME/.safe-session"
+  az_fake test_engine_auto_off "$AZUR_HOME/logs/hang-20261205-030000.txt" 굳어서   # 껐으면 0(알림에 한 마디)
+  grep -q " hang-20261205-030000.txt$" "$AZUR_HOME/.test-engine-auto-off"
+  grep -q "시험 엔진의 실험을 켠 채 굳어서 다음 실행부터 껐어요" "$AZUR_HOME/logs/stalls.log"
+  grep -q "자동으로 껐어요" "$AZUR_HOME/logs/hang-20261205-030000.txt"
+  run az_fake cmd_live
+  [[ "$output" == *"testoff=yes"* ]] || false
+  az_fake cmd_engine test >/dev/null   # 다시 고르면 다시 켜요
+  [ ! -f "$AZUR_HOME/.test-engine-auto-off" ]
+  run az_fake cmd_live
+  [[ "$output" == *"testoff=no"* ]] || false
+  # 켜 둔 실험이 없는 꾸러미(주석만)면 아무것도 하지 않아요
+  echo "# nothing on" > "$AZUR_HOME/wine/share/wine/azur-engine.env"
+  run az_fake test_engine_auto_off "$AZUR_HOME/logs/hang-20261205-030000.txt" 충돌해서
+  [ "$status" = 1 ]
+  [ ! -f "$AZUR_HOME/.test-engine-auto-off" ]
+}
+
+# ---- 넥슨 서버가 응답하지 않아 로딩에서 멈춤 ----
+# 게임 기록(Player.log) 흉내: net_log <파일> <줄...>
+net_log() { local f="$1"; shift; printf '%s\n' "$@" > "$f"; }
+NS_START='[Important]-[Login]-[NetSupport] 请求开始 URL:https://ap-prd-version.nexon.com/version/client/v1_0/patch attempt:'
+NS_FAIL='[Error]-[None]-Request Failed : StatusCode: 0, Message: Connection Timed Out!, Content: , StackTrace:   at Azur.Gameplay.Core.Net.NetSupport.RequestUrlByTask (System.String url)'
+NS_OK='[Important]-[Login]-[NetSupport] 请求成功 URL:https://ap-prd-version.nexon.com/version/client/v1_0/patch {"api":"x"}'
+NS_503='[Error]-[None]-Request Failed : StatusCode: 503, Message: Service Unavailable, Content: , StackTrace:   at Azur.Gameplay.Core.Net.NetSupport.RequestUrlByTask (System.String url)'
+
+@test "서버 응답 없음: 연결 실패 뒤로 요청이 끝나지 않거나 마지막 시도까지 실패하면 알아채요" {
+  local f="$TMP/Player.log"
+  # 2026-12-04 실측 모양: 세 번 실패하고 네 번째 시도가 끝나지 않음 (그 뒤로는 다른 기록만)
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL" "${NS_START}1/3" "$NS_FAIL" "${NS_START}2/3" "$NS_FAIL" "${NS_START}3/3" '[ApplicationFocusEvent] CONSTRAINT'
+  run lib net_stuck "$f"
+  [ "$status" -eq 0 ]
+  [ "$output" = "ap-prd-version.nexon.com 7" ]
+  # 실패 뒤 다시 묻는 중: 감시가 30초 동안 그대로인지 봐요 (요청 기록 수가 바뀌면 처음부터)
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL" "${NS_START}1/3"
+  run lib net_stuck "$f"
+  [ "$status" -eq 0 ]
+  [ "$output" = "ap-prd-version.nexon.com 3" ]
+  # 마지막 시도까지 실패하고 더 묻지 않음
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL" "${NS_START}1/3" "$NS_FAIL" "${NS_START}2/3" "$NS_FAIL"
+  run lib net_stuck "$f"
+  [ "$status" -eq 0 ]
+  # 시도가 남은 실패, 다시 물어서 성공, 실패 없이 진행 중, 서버가 답한 실패(점검 등), 요청 없음, 기록 없음은 아니에요
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL"; run lib net_stuck "$f"; [ "$status" -ne 0 ]
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL" "${NS_START}1/3" "$NS_OK"; run lib net_stuck "$f"; [ "$status" -ne 0 ]
+  net_log "$f" "${NS_START}0/3"; run lib net_stuck "$f"; [ "$status" -ne 0 ]
+  net_log "$f" "${NS_START}0/3" "$NS_503" "${NS_START}1/3"; run lib net_stuck "$f"; [ "$status" -ne 0 ]
+  net_log "$f" 'nothing here'; run lib net_stuck "$f"; [ "$status" -ne 0 ]
+  run lib net_stuck "$TMP/none.log"; [ "$status" -ne 0 ]
+}
+
+@test "서버 응답 없음: 처음에는 적고 알린 뒤 새로 켜고, 30분 안에 또 그러면 알리기만 해요" {
+  mkdir -p "$AZUR_HOME/logs"
+  local now q='osascript() { :; };'   # 맥 알림은 띄우지 않아요
+  now=$(date +%s)
+  run lib eval "$q net_restart ap-prd-version.nexon.com $((now - 80)) $now"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$AZUR_HOME/.net-restart")" = "$now" ]
+  grep -qE ' net 80 ap-prd-version\.nexon\.com$' "$AZUR_HOME/logs/launches.log"
+  grep -q '응답하지 않아 게임이 로딩에서 멈췄어요' "$AZUR_HOME/logs/stalls.log"
+  run lib eval "$q net_restart ap-prd-version.nexon.com $((now + 100)) $((now + 200))"
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$AZUR_HOME/logs/launches.log" | tr -d ' ')" = 1 ]
+  grep -q '이번에는 다시 켜지 않았어요' "$AZUR_HOME/logs/stalls.log"
+  # 30분이 지나면 다시 새로 켜요
+  run lib eval "$q net_restart ap-prd-version.nexon.com $((now + 1800)) $((now + 1900))"
+  [ "$status" -eq 0 ]
+  # 실행 기록에는 "서버 응답 없어 새로 켬"으로 보이고, 연달아 꺼짐(trouble)에는 세지 않아요
+  run lib launch_recent 1
+  [[ "$output" == *"서버 응답 없어 새로 켬"* ]] || false
+  printf '%s crash 10\n%s net 80 x\n' "$now" "$now" >> "$AZUR_HOME/logs/launches.log"
+  run lib launch_trouble
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "서버 응답 없음: 감시는 같은 상태가 30초 넘게 그대로일 때 게임마다 한 번만 새로 켜요" {
+  local f="$TMP/Player.log" s
+  net_log "$f" "${NS_START}0/3" "$NS_FAIL" "${NS_START}1/3"
+  s=$(( $(stat -f %m "$f") - 100 ))   # 게임을 켠 시각 (기록은 그 뒤에 써졌어요)
+  cat > "$TMP/tick.sh" <<SH
+net_seen='' net_since=0 net_done='' net_host=''
+t() { if net_tick "\$1" $s "\$2" '$f'; then echo "\$2 yes \$net_host"; else echo "\$2 no"; fi; }
+t 42 $((s + 10)); t 42 $((s + 100)); t 42 $((s + 120)); t 42 $((s + 130)); t 42 $((s + 133))
+t 43 $((s + 140))
+printf '%s\n' '${NS_START}2/3' >> '$f'
+t 43 $((s + 150)); t 43 $((s + 175)); t 43 $((s + 181)); t 44 $((s + 700))
+m=\$(stat -f %m '$f')
+if net_tick 45 \$((m + 100)) \$((m + 150)) '$f'; then echo late-yes; else echo late-no; fi
+SH
+  run lib eval ". '$TMP/tick.sh'"
+  [ "$status" -eq 0 ]
+  # 켠 지 20초 전, 처음 본 때, 20초째는 아니고 30초째에 새로 켜요. 같은 게임은 다시 안 켜요.
+  # 다음 게임에서 요청이 하나 더 움직이면 처음부터 세요. 켠 지 10분 뒤와 지난 판의 기록은 보지 않아요.
+  [ "${lines[*]}" = "$((s + 10)) no $((s + 100)) no $((s + 120)) no $((s + 130)) yes ap-prd-version.nexon.com $((s + 133)) no $((s + 140)) no $((s + 150)) no $((s + 175)) no $((s + 181)) yes ap-prd-version.nexon.com $((s + 700)) no late-no" ]
+}
+
+@test "vprot_fast: 기본은 꺼서 넘기고, 켠 설정·직접 준 값·안전하게 켜기를 따라요" {
+  env_wine
+  unset WINE_AZUR_VPROT_FAST AZUR_SAFE
+  [ "$("$AZ" get vprot_fast)" = 0 ]
+  run launch_env
+  [[ "$output" == *"WINE_AZUR_VPROT_FAST=0"* ]] || false
+  WINE_AZUR_VPROT_FAST=1 run launch_env
+  [[ "$output" == *"WINE_AZUR_VPROT_FAST=1"* ]] || false
+  "$AZ" set vprot_fast 1
+  run launch_env
+  [[ "$output" == *"WINE_AZUR_VPROT_FAST=1"* ]] || false
+  WINE_AZUR_VPROT_FAST=0 run launch_env
+  [[ "$output" == *"WINE_AZUR_VPROT_FAST=0"* ]] || false
+  export AZUR_SAFE=1
+  run launch_env
+  [[ "$output" == *"WINE_AZUR_VPROT_FAST=0"* ]] || false
+  [ "$("$AZ" get vprot_fast)" = 1 ]   # 저장된 설정은 그대로예요
+  run "$AZ" set vprot_fast 2
+  [ "$status" -ne 0 ]
+}
+
+@test "vprot_fast: 켠 채 굳거나 충돌하면 다음 실행부터 끄고 live로 알려요 (안전하게 켠 판은 그대로)" {
+  mkdir -p "$AZUR_HOME/logs"
+  echo "### 충돌 진단" > "$AZUR_HOME/logs/crash-20261205-010000.txt"
+  "$AZ" set vprot_fast 1
+  date +%s > "$AZUR_HOME/.safe-session"
+  lib vprot_fast_auto_off "$AZUR_HOME/logs/crash-20261205-010000.txt" 충돌해서
+  [ "$("$AZ" get vprot_fast)" = 1 ]
+  [ ! -f "$AZUR_HOME/.vprot-fast-auto-off" ]
+  rm -f "$AZUR_HOME/.safe-session"
+  lib vprot_fast_auto_off "$AZUR_HOME/logs/crash-20261205-010000.txt" 충돌해서
+  [ "$("$AZ" get vprot_fast)" = 0 ]
+  grep -q " crash-20261205-010000.txt$" "$AZUR_HOME/.vprot-fast-auto-off"
+  grep -q "vprot_fast.*충돌해서 다음 실행부터 껐어요" "$AZUR_HOME/logs/stalls.log"
+  grep -q "자동으로 껐어요" "$AZUR_HOME/logs/crash-20261205-010000.txt"
+  run "$AZ" live
+  [[ "$output" == *"semoff=no vprotoff=yes crash="* ]] || false
+  # 다시 켜면 알리지 않아요. 꺼진 설정에서는 아무것도 하지 않아요
+  "$AZ" set vprot_fast 1
+  run "$AZ" live
+  [[ "$output" == *"vprotoff=no"* ]] || false
+  "$AZ" set vprot_fast 0; rm -f "$AZUR_HOME/.vprot-fast-auto-off"
+  lib vprot_fast_auto_off "$AZUR_HOME/logs/crash-20261205-010000.txt" 굳어서
+  [ ! -f "$AZUR_HOME/.vprot-fast-auto-off" ]
 }

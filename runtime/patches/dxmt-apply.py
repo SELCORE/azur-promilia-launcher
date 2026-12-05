@@ -38,18 +38,59 @@ Azur Promilia on an M5 Pro; reported upstream for an M5 MacBook Air in 3Shain/dx
    also shows the latency in use and how long Present and nextDrawable waited on average.
 
 7. display-desc-cache (src/winemetal/unix/winemetal_unix.c)
-   Unity asks DXGI for the output (and its HDR description) every frame, and each new DXGI output
-   object asks macOS for the display's colour profile: an XPC round trip to the ColorSync service
-   plus parsing the profile, 2-5% of the game's main thread in samples. Nothing released the
-   profile, its four tags or the NSScreen objects either, so memory grew a little every frame.
+   Older samples showed Unity asking DXGI for the output (and its HDR description) every frame,
+   and each new DXGI output object asks macOS for the display's colour profile: an XPC round trip
+   to the ColorSync service plus parsing the profile, 2-5% of the game's main thread in those
+   samples. Nothing released the profile, its four tags or the NSScreen objects either, so memory
+   grew a little with every output.
    The primaries and white point of a display are kept for DXMT_DISPLAY_DESC_CACHE_MS milliseconds
    when that is set (unset or 0: no cache; opt-in since p11 because the one in-game comparison
    showed no gain, the low-spec engine sets 2000); the EDR headroom is still read on every call
    because it follows the screen brightness. The ColorSync and AppKit objects are always released.
+   Measured for p13 (M5 Pro): a new output takes about 0.9 ms without the cache and 0.2 ms with
+   it, and each uncached one sends colorsyncd exactly three messages (four more when a process
+   first connects), which `top -l 1 -c e -pid <colorsyncd> -stats pid,msgrecv` counts without
+   touching the game. In about 10 minutes of play with the cache off (two runs of the game, one
+   from its start) colorsyncd got at most 83 messages that were not from tests: at most ~26
+   outputs, 0.04 a second, not one a frame. The cache saves under 20 ms in those 10 minutes, so
+   the test engine no longer sets it (p13). Where the 2-5% came from is not known. An empty DXGI
+   log fits this: 8 writes a line only every 256 outputs.
 
 8. dxgi-output-count (src/dxgi/dxgi_output.cpp)
    With DXMT_PACING_LOG=1 the DXGI log (<exe>_dxgi.log) gets a line for every 256 DXGI outputs the
    game creates, with the rate, so the cost in 7 can be judged from a real run. Nothing otherwise.
+
+9. log-flush (src/util/log/log.cpp)
+   DXMT writes its log files (<exe>_d3d11.log, <exe>_dxgi.log) through a buffered stream, so the
+   last few KB never reached the disk when the game crashed or was killed, and short runs left
+   <exe>_dxgi.log empty (the lines from 8 were lost every time, 2026-12-03). Error-level lines, which
+   are DXMT's real errors and the azur lines of 6 and 8 (about one a second with DXMT_PACING_LOG=1),
+   are now flushed as they are written, so they are on disk when the game crashes. Lower levels are
+   still buffered, because some games log warnings every frame (p13). No switch: it only changes when
+   lines reach the disk, not what the game sees. Azur Promilia writes no error-level lines of its own
+   (the launcher's 2026-12-05 log: 448 lines in 7.5 minutes, all azur pacing lines), so this is about
+   one flush a second with DXMT_PACING_LOG=1 and none without it.
+
+10. staging-cap (src/dxmt/dxmt_resource_initializer.{hpp,cpp}, src/dxmt/dxmt_ring_bump_allocator.hpp)
+   Texture data given at creation (CreateTexture2D with initial data, what Unity loads) is copied into
+   32 MB staging blocks and sent to the GPU only at the next command chunk (Flush/Present). A loading
+   burst therefore grows the ring to the size of the burst, blocks of the previous load are not reused
+   by the next one, and the ring shrinks by one block per ~300 frames afterwards. With
+   DXMT_STAGING_CAP_MB=N the pending uploads are sent every N MB, and right before another block would
+   be taken the GPU's progress is read again so a finished block is reused. Measured with a test exe
+   (runtime p12, DXMT 0.80, M5 Pro, all textures created in one frame, Metal currentAllocatedSize at the
+   peak / upload memory still held after the textures were released / time to create them):
+     BC7 2048x2048 x64 (341 MB)       off 695 / 353 MB, 68-84 ms    16: 439 / 97 MB, 33-36 ms
+     RGBA 2048x2048 x32 (683 MB)      off 1714 / 1025 MB, 143 ms    16: 786 / 97 MB, 54 ms
+     the BC7 load three times         off 1079 / 737 MB             16: 439 / 97 MB
+     BC7 256x256 x2048 (179 MB)       off 386 / 194 MB, 90 ms       16: 290 / 98 MB, 72 ms
+     a frame after every 4 BC7 2048   off 439 / 97 MB               32: the same (the cap never fires)
+   32 gave 471-503 / 129-161 MB for the first line, 64 gave 567 / 225, 128 gave 631 / 289.
+   Upstream also drops an upload when more than ~9,300 texture levels are created between two chunks
+   (the 1 MB command heap fills, flushInternal() and `continue` leave the do/while(0)): read back, 1,100
+   BC7 256x256 textures had 1 wrong row and 3,000 had 5. The cap sends the batch before the heap fills
+   unless the levels average under ~1.7 KB, so those runs read back clean with 16; the drop itself is
+   not fixed here. Opt-in: unset or 0 is upstream behaviour; the low-spec engine sets 16.
 
 Running it again on a patched tree is fine.
 """
@@ -546,5 +587,127 @@ patch("src/dxgi/dxgi_output.cpp", "dxgi-output-count",
       }
     }
     WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()""")
+
+# ---------------------------------------------------------------- 9. log-flush
+patch("src/util/log/log.cpp", "log-flush",
+      "      if (m_fileStream)\n"
+      "        m_fileStream << adjusted;\n",
+      "      if (m_fileStream) {\n"
+      "        m_fileStream << adjusted;\n"
+      "        /* azur log-flush: see runtime/patches/dxmt-apply.py (9) in azur-promilia-launcher.\n"
+      "         * Errors and the azur lines must be on disk if the game crashes or is killed. */\n"
+      "        if (level >= LogLevel::Error)\n"
+      "          m_fileStream.flush();\n"
+      "      }\n")
+
+# ---------------------------------------------------------------- 10. staging-cap
+init_cpp = "src/dxmt/dxmt_resource_initializer.cpp"
+init_hpp = "src/dxmt/dxmt_resource_initializer.hpp"
+
+patch("src/dxmt/dxmt_ring_bump_allocator.hpp", "staging-cap fits",
+      """  void free_blocks(uint64_t coherent_id);
+
+private:
+""",
+      """  void free_blocks(uint64_t coherent_id);
+
+  // azur staging-cap: see runtime/patches/dxmt-apply.py (10) in azur-promilia-launcher.
+  // True when the next allocate() fits in the newest block, so no new or reused block is needed.
+  bool
+  fits(size_t size, size_t alignment) {
+    std::lock_guard<mutex> lock(mutex_);
+    return !fifo.empty() && align(fifo.back().allocated_size, alignment) + size <= fifo.back().total_size;
+  }
+
+private:
+""")
+
+patch(init_hpp, "staging-cap members",
+      """  bool retainAllocation(Allocation *allocation);
+
+  uint64_t current_seq_id_ = 1;
+""",
+      """  bool retainAllocation(Allocation *allocation);
+
+  // azur staging-cap: see runtime/patches/dxmt-apply.py (10) in azur-promilia-launcher. 0 = upstream behaviour
+  size_t staging_cap_ = 0;
+  size_t pending_gpu_bytes_ = 0;
+
+  uint64_t current_seq_id_ = 1;
+""")
+
+patch(init_cpp, "staging-cap include",
+      '#include "dxmt_format.hpp"\n#include "util_math.hpp"\n',
+      '#include "dxmt_format.hpp"\n#include "util_env.hpp"\n#include "util_math.hpp"\n')
+
+patch(init_cpp, "staging-cap switch",
+      """  cpu_command_heap = malloc(cpu_command_heap_size);
+  reset();
+}
+""",
+      """  cpu_command_heap = malloc(cpu_command_heap_size);
+  // azur staging-cap: see runtime/patches/dxmt-apply.py (10) in azur-promilia-launcher.
+  // Send the pending uploads to the GPU every DXMT_STAGING_CAP_MB megabytes, not only at the next command chunk.
+  {
+    auto cap = env::getEnvVar("DXMT_STAGING_CAP_MB");
+    if (!cap.empty()) {
+      try {
+        long long mb = std::stoll(cap);
+        if (mb > 0 && mb <= 4096)
+          staging_cap_ = (size_t)mb << 20;
+      } catch (...) {
+      }
+    }
+  }
+  reset();
+}
+""")
+
+patch(init_cpp, "staging-cap flush",
+      """  std::lock_guard<dxmt::mutex> lock(mutex_);
+  do {
+    RETAIN(allocation);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+    ALLOC_GPU(temp, total_bytes_needed);
+""",
+      """  std::lock_guard<dxmt::mutex> lock(mutex_);
+  // azur staging-cap: send what is pending first if this upload would take it over the cap
+  if (staging_cap_ && pending_gpu_bytes_ && pending_gpu_bytes_ + total_bytes_needed > staging_cap_)
+    flushInternal();
+  do {
+    RETAIN(allocation);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+    ALLOC_GPU(temp, total_bytes_needed);
+""")
+
+patch(init_cpp, "staging-cap reset",
+      """ResourceInitializer::reset() {
+  cpu_command_heap_offset = 0;
+""",
+      """ResourceInitializer::reset() {
+  cpu_command_heap_offset = 0;
+  pending_gpu_bytes_ = 0; /* azur staging-cap */
+""")
+
+patch(init_cpp, "staging-cap reuse",
+      """ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+  auto [block, offset_] = gpu_command_heap_allocator.allocate(
+      current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
+  );
+  offset = offset_;
+  return block.buffer;
+""",
+      """ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+  // azur staging-cap: another block is about to be taken, so read how far the GPU got first;
+  // then a block whose uploads have finished is reused instead of a new one being allocated
+  if (staging_cap_ && !gpu_command_heap_allocator.fits(size, kResourceInitializerGpuUploadHeapAlignment))
+    cached_coherent_seq_id = upload_queue_event_.signaledValue();
+  auto [block, offset_] = gpu_command_heap_allocator.allocate(
+      current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
+  );
+  offset = offset_;
+  pending_gpu_bytes_ += size;
+  return block.buffer;
+""")
 
 print("all dxmt patches applied")

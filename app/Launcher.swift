@@ -78,11 +78,14 @@ struct HangPromptView: View {
         if let u = LauncherModel.hangIssueURL(file: sample, appVersion: m.appVersion, crash: "AzurPromilia.exe") {
             try? u.absoluteString.write(to: dir.appendingPathComponent("issue-url-crash.txt"), atomically: true, encoding: .utf8)
         }
-        // 연달아 꺼졌을 때 런처 창에 뜨는 띠
+        // 연달아 꺼졌을 때 런처 창에 뜨는 띠 (설정의 엔진은 저사양이라고 쳐요)
+        m.engine = "lite"
         let troubles: [(Trouble, String)] = [
             (Trouble(kind: "crash", what: [], risky: ["cpu_limit", "hdr"], at: 1), "trouble-crash.png"),
+            (Trouble(kind: "crash", what: [], risky: ["hdr", "engine"], at: 1), "trouble-crash-engine.png"),
             (Trouble(kind: "update", what: ["game", "unity", "ngm"], risky: ["engine"], at: 1), "trouble-update.png"),
             (Trouble(kind: "safe", what: ["ngm"], risky: [], at: 1), "trouble-safe.png"),
+            (Trouble(kind: "safe", what: [], risky: ["engine"], at: 1), "trouble-safe-engine.png"),
         ]
         for (t, name) in troubles {
             save(TroubleNotice(t: t).padding(12).frame(width: 680).background(Color(white: 0.3)), name)
@@ -155,13 +158,15 @@ struct TroubleNotice: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            Text(Self.text(t)).font(.callout).lineLimit(6).fixedSize(horizontal: false, vertical: true)
+            Text(Self.text(t, engine: m.engine)).font(.callout).lineLimit(6).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .trailing, spacing: 5) {
                 if t.kind != "safe" {
                     Button("안전하게 켜기") { m.playSafe() }
                         .controlSize(.small)
                         .disabled(m.acting || m.gameRunning)
-                        .help("AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일을 이번 한 번만 빼고 넥슨 플러그부터 새로 켜요. 저장된 설정은 그대로예요.")
+                        .help("AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일을 이번 한 번만 빼고"
+                              + (m.engine == "default" ? "" : ", 엔진도 이번만 기본 엔진으로 바꿔서")
+                              + " 넥슨 플러그부터 새로 켜요. 저장된 설정은 그대로예요.")
                 }
                 Button("문제 보고") { m.report(); m.dismissTrouble() }.controlSize(.small)
                 Button("닫기") { m.dismissTrouble() }.controlSize(.small)
@@ -181,25 +186,33 @@ struct TroubleNotice: View {
     ]
     static let riskyNames: [String: String] = ["cpu_limit": "CPU 코어 수 제한", "hdr": "HDR", "upscale": "업스케일"]
 
-    static func text(_ t: Trouble) -> String {
+    /// engine: 설정에서 고른 엔진 (risky에 engine이 있을 때 이름을 대요)
+    static func text(_ t: Trouble, engine: String = "default") -> String {
         var changed: [String] = []
         for w in t.what { let n = componentNames[w] ?? w; if !changed.contains(n) { changed.append(n) } }
         let fixable = t.risky.filter { $0 != "engine" }.map { riskyNames[$0] ?? $0 }
         let changedNote = changed.isEmpty ? "" : " 마지막으로 잘 끝난 판과 비교해 바뀐 것: \(changed.joined(separator: ", "))."
-        let engineNote = t.risky.contains("engine") ? " 엔진은 안전하게 켜기로 바뀌지 않으니, 설정에서 기본 엔진으로 바꿔 보세요." : ""
+        // 의심할 것: 켜 둔 실험 설정과 기본이 아닌 엔진. 안전하게 켜기는 둘 다 그 판만 빼요 (azurctl.sh engine_wanted)
+        var suspects: [String] = []
+        if !fixable.isEmpty { suspects.append("켜 둔 실험 설정(\(fixable.joined(separator: ", ")))") }
+        if t.risky.contains("engine") { suspects.append("\(LauncherModel.engineTitle(engine)) 엔진") }
+        let suspect = suspects.joined(separator: "이나 ")
         switch t.kind {
         case "safe":
-            return "안전하게 켜도 게임이 연달아 꺼졌어요. 실험 설정 때문은 아닌 것 같아요.\(changedNote) 문제 보고로 알려 주세요."
+            // 안전하게 켠 판인데 risky에 engine이 있으면: 기본 엔진의 파일을 받아 두지 않아서 엔진은 그대로 켠 판이에요
+            if t.risky.contains("engine") {
+                return "안전하게 켜도 게임이 연달아 꺼졌어요. 실험 설정은 뺐지만, 기본 엔진의 파일을 받아 두지 않아서 엔진은 그대로 켰어요.\(changedNote) 설정의 엔진 탭에서 기본 엔진으로 바꿔 켜 보고, 그래도 꺼지면 문제 보고로 알려 주세요."
+            }
+            return "안전하게 켜도 게임이 연달아 꺼졌어요. 실험 설정이나 엔진 때문은 아닌 것 같아요.\(changedNote) 문제 보고로 알려 주세요."
         case "update":
             return "게임이 연달아 꺼졌어요.\(changedNote) 넥슨 업데이트와 맞지 않는 거라면 런처를 고쳐야 해요. 문제 보고로 알려 주세요."
-                + (fixable.isEmpty ? "" : " 켜 둔 실험 설정(\(fixable.joined(separator: ", ")))을 이번만 빼고 켜 볼 수도 있어요.")
-                + engineNote
+                + (suspect.isEmpty ? "" : " \(suspect) 때문인지는 안전하게 켜기로 가려 볼 수 있어요.")
         default:
             return "게임이 연달아 꺼졌어요. "
-                + (fixable.isEmpty
+                + (suspect.isEmpty
                    ? "안전하게 켜기는 실험 설정(AVX2, 세마포어 재사용 등)을 이번만 빼고 켜요."
-                   : "켜 둔 실험 설정(\(fixable.joined(separator: ", "))) 때문일 수 있어요. 안전하게 켜기는 실험 설정을 이번만 빼고 켜요.")
-                + engineNote
+                   : "\(suspect) 때문일 수 있어요. 안전하게 켜기는 실험 설정을 이번만 빼고"
+                     + (t.risky.contains("engine") ? " 기본 엔진으로" : "") + " 켜요.")
         }
     }
 }
@@ -504,6 +517,12 @@ final class LauncherModel: ObservableObject {
     @Published var semReuse = true
     /// 켠 채 굳어서 런처가 자동으로 껐어요 (live의 semoff=yes)
     @Published var semReuseAutoOff = false
+    /// 메모리 장부 빠르게 (런타임 p13, 실험). 기본 꺼짐, 켠 채 굳거나 충돌하면 자동으로 꺼져요.
+    @Published var vprotFast = false
+    /// 켠 채 굳거나 충돌해서 런처가 자동으로 껐어요 (live의 vprotoff=yes)
+    @Published var vprotFastAutoOff = false
+    /// 시험 엔진의 실험을 켠 채 굳거나 충돌해서 런처가 다음 실행부터 껐어요 (live의 testoff=yes). 시험 엔진을 다시 고르면 다시 켜져요.
+    @Published var testAutoOff = false
     @Published var afterGame = "restore"
     @Published var batteryFps = true
     @Published var menuBar = true { didSet { if menuBar != oldValue { save("menu_bar", menuBar) } } }
@@ -527,6 +546,14 @@ final class LauncherModel: ObservableObject {
     @Published var engineRuntimeBytes: Double = 0   // 기본 엔진의 파일을 꺼낼 런타임 압축 (받아 둔 것이 없을 때만)
     @Published var engineChanging = false
     @Published var engineError: String?
+    /// 안전하게 켠 넥슨 플러그의 띠. engine: 설정의 엔진, safeEngine: 그때 깔린 엔진 (live의 safe_engine)
+    static func safeSessionText(engine: String, safeEngine: String) -> String {
+        let swapped = engine != "default" && safeEngine == "default"
+        let note = engine == "default" || safeEngine == "none" ? ""
+            : swapped ? " 엔진도 이번만 기본 엔진으로 켰어요."
+            : " 기본 엔진의 파일을 받아 두지 않아서 엔진은 그대로예요."
+        return "안전하게 켰어요: 실험 설정을 이번만 뺐어요.\(note) 넥슨 플러그를 끄면 다음부터는 원래 설정\(swapped ? "과 엔진" : "")으로 켜져요."
+    }
     static func engineTitle(_ e: String) -> String {
         e == "lite" ? "저사양" : e == "test" ? "시험" : e == "dxmt" ? "DXMT 개발판" : e == "d3dmetal" ? "D3DMetal" : "기본"
     }
@@ -534,11 +561,11 @@ final class LauncherModel: ObservableObject {
     static func engineAbout(_ e: String) -> String {
         switch e {
         case "lite":
-            return "게임이 아니라 Wine 쪽에서 쓰는 CPU를 줄여요. 화면 주사율보다 많이 그리지 않고(MacBook Air는 60Hz라 60 FPS까지), 컨트롤러 입력을 초당 100번까지만 게임에 전달해요(입력이 최대 0.01초 늦어질 수 있어요). M5 Pro에서 컨트롤러를 연결하고 재니 FPS는 그대로였고(75) CPU가 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없어요. 코어가 적은 맥에서 FPS가 오르는지는 아직 확인하지 못했어요."
+            return "게임이 아니라 Wine과 그래픽 변환기 쪽 부담을 줄여요. 화면 주사율보다 많이 그리지 않고(MacBook Air는 60Hz라 60 FPS까지), 컨트롤러 입력도 주사율만큼만 게임에 전달해요. 로딩 때는 텍스처를 16MB씩 나눠 GPU로 보내서 업로드용 메모리가 한꺼번에 불어나지 않아요(시험 창에서 텍스처 340MB를 한 번에 만들 때 그래픽 메모리 최대 695MB → 439MB). M5 Pro에서 컨트롤러를 연결하고 재니 FPS는 그대로였고(75) CPU가 코어의 약 16% 줄었어요. 코어나 메모리가 적은 맥의 실제 게임에서 FPS나 로딩이 나아지는지는 아직 확인하지 못했어요."
         case "test":
-            return "개발 중인 변경 두 가지를 먼저 켜 보는 엔진이에요: 장치를 읽을 때와 화면 정보를 확인할 때 기다리는 시간을 줄여요. 컨트롤러 입력 제한은 없어요. FPS가 오른다는 측정은 아직 없고, 이 엔진만 따로 게임에서 오래 돌려 보지는 못했어요."
+            return "개발 중인 변경을 기본 엔진보다 먼저 켜 보는 엔진이에요. 지금은 게임이 시간을 잴 때(QueryPerformanceCounter) Wine을 거치지 않고 바로 계산해요. 게임 메인 스레드 시간의 1% 안팎이라 FPS 차이는 거의 없을 거예요. 켠 채 게임이 굳거나 충돌하면 다음 실행부터 실험을 꺼요. 전에 켜던 두 가지(장치 읽기와 화면 정보 확인을 빠르게)는 실제 게임에서 차이가 없어서 뺐어요."
         case "dxmt":
-            return "그래픽 변환기(DXMT)만 정식판 0.80 대신 개발 중인 최신판으로 바꿔요. Wine 쪽은 기본 엔진과 같아요. 0.80 뒤에 들어간 그래픽 쪽 고침이 들어 있어서 맥에 따라 더 잘 돌 수도, 화면이 깨지거나 꺼질 수도 있어요. 시험 창에서만 확인했고 실제 게임에서 오래 돌려 보지는 못했어요. 이상하면 기본으로 돌아오세요."
+            return "그래픽 변환기(DXMT)만 정식판 0.80 대신 개발 중인 최신판으로 바꿔요. Wine 쪽은 기본 엔진과 같아요. 0.80 뒤에 들어간 그래픽 쪽 고침이 들어 있어서 맥에 따라 더 잘 돌 수도, 화면이 깨지거나 꺼질 수도 있어요. 같은 조건의 시험 창에서는 FPS가 기본 엔진과 같았어요. 실제 게임은 M5 Pro 한 대에서만 해 봤어요. 이상하면 기본으로 돌아오세요."
         case "d3dmetal":
             return "그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요. 직접 받은 GPTK 파일을 이 맥에서만 써요. Wine 쪽은 기본 엔진과 같아요. HDR, 업스케일, 프레임 제한 같은 DXMT 기능은 이 엔진에서 듣지 않아요. 시험 창에서만 확인했고 실제 게임에서는 아직 안 돌려 봤어요."
         default:
@@ -574,6 +601,8 @@ final class LauncherModel: ObservableObject {
     @Published var trouble: Trouble?
     /// 지금 넥슨 플러그를 "안전하게 켜기"로 켰어요 (live의 safe=yes)
     @Published var safeSession = false
+    /// 그때 깔려 있던 엔진 (live의 safe_engine). 기본 엔진의 파일을 받아 두지 않았으면 설정의 엔진 그대로예요
+    @Published var safeEngine = "none"
     private var hangTimer: Timer?
     private var hangWaited = false
     /// 넥슨 플러그 파일을 되살렸다는 띠 (azurctl.sh가 "되살렸어요"를 알리면)
@@ -949,7 +978,10 @@ final class LauncherModel: ObservableObject {
         }
         firstRun = kv["first"] == "yes"
         semReuseAutoOff = kv["semoff"] == "yes"
+        vprotFastAutoOff = kv["vprotoff"] == "yes"
+        testAutoOff = kv["testoff"] == "yes"
         safeSession = kv["safe"] == "yes"
+        safeEngine = kv["safe_engine"] ?? "none"
         // 충돌: 감시가 진단을 남겼으면 보낼지 물어요. 답하면 crash-seen으로 표시를 지워요.
         if let name = kv["crash"], name != "none", name != crashAsked, hangReport == nil, !hangAskOpen, !forceQuitting, !gameRunning {
             let f = appHome.appendingPathComponent("logs").appendingPathComponent(name)
@@ -1146,7 +1178,7 @@ final class LauncherModel: ObservableObject {
         trouble = nil
     }
 
-    /// 안전하게 켜기: 실험 설정을 이번 한 번만 빼고 넥슨 플러그부터 새로 켜요 (azurctl.sh play --safe)
+    /// 안전하게 켜기: 실험 설정을 이번 한 번만 빼고 엔진도 그 판만 기본 엔진으로, 넥슨 플러그부터 새로 켜요 (azurctl.sh play --safe)
     func playSafe() {
         guard !acting else { return }
         dismissTrouble()
@@ -1334,6 +1366,7 @@ final class LauncherModel: ObservableObject {
         minimizePlug = kv["minimize_plug"] != "0"
         avx2 = kv["avx2"] != "0"
         semReuse = kv["sem_reuse"] != "0"
+        vprotFast = kv["vprot_fast"] == "1"
         cpuLimit = Int(kv["cpu_limit"] ?? "0") ?? 0
         engine = kv["engine"] ?? "default"
         // 깔린 엔진, 고를 수 있는 엔진, 권하는 엔진: "want=… installed=… engines=lite,test recommend=… lite_rev=…"
@@ -1444,6 +1477,21 @@ final class LauncherModel: ObservableObject {
             busy = false
             progress = ""
             await loadSettings()
+        }
+    }
+
+    /// 굳거나 충돌해서 꺼 둔 시험 엔진의 실험을 다시 켜요 (azurctl.sh engine test가 TEST_AUTO_OFF를 지워요).
+    func testExperimentOn() {
+        guard !busy, !running else { return }
+        busy = true
+        Task {
+            let (status, out) = await ctlRun("engine", "test", timeout: 120)
+            if status != 0 { errorText = Self.engineResult(out) } else {
+                errorText = nil
+                testAutoOff = false
+                notice = "시험 엔진의 실험을 다시 켰어요. 다음에 게임을 켤 때부터 적용돼요."
+            }
+            busy = false
         }
     }
 
@@ -2089,7 +2137,7 @@ struct ContentView: View {
             TroubleNotice(t: t)
         }
         if m.safeSession {
-            pill(text: "안전하게 켰어요: 실험 설정을 이번만 뺐어요. 넥슨 플러그를 끄면 다음부터는 원래 설정으로 켜져요.")
+            pill(text: LauncherModel.safeSessionText(engine: m.engine, safeEngine: m.safeEngine))
         }
         if m.gameHung {
             pill(text: "게임이 멈춘 것 같아요. 진단을 기록 폴더에 남겼어요. 끄면 Wine도 같이 꺼져요 (⌃⌥⌘G).", button: "게임 끄기") {
@@ -3249,6 +3297,12 @@ struct SettingsPanel: View {
                     : "Wine이 게임 메인 스레드의 일을 덜어 필드 FPS가 올라요(61 → 74). 켠 채 게임이 굳으면 런처가 다음 실행부터 자동으로 꺼요.",
                 $m.semReuse, restart: true) { m.save("sem_reuse", $0) }
             line
+            row("메모리 장부 빠르게",
+                m.vprotFastAutoOff
+                    ? "켠 채 게임이 굳거나 튕겨서 런처가 자동으로 껐어요. 원인이 다른 데 있었을 수도 있어요. 다시 켜도 돼요."
+                    : "Wine이 게임 메모리를 잡고 놓을 때 쓰는 장부를 한꺼번에 정리해요. 실제 게임에서 메인 스레드 시간이 0.5% 줄었지만 FPS 차이는 없었어요. 켠 채 굳거나 튕기면 다음 실행부터 자동으로 꺼요.",
+                $m.vprotFast, restart: true) { m.save("vprot_fast", $0) }
+            line
             cpuLimitRow
         }
     }
@@ -3280,6 +3334,13 @@ struct SettingsPanel: View {
                 engineNote("게임과 넥슨 플러그를 모두 끈 뒤에 바꿀 수 있어요.")
             } else if m.engine != m.engineInstalled && !m.busy {
                 engineNote("다음에 게임을 켤 때 \(LauncherModel.engineTitle(m.engine)) 엔진으로 바뀌어요.")
+            }
+            if m.engineInstalled == "test" && m.testAutoOff {
+                HStack(spacing: 8) {
+                    engineNote("시험 엔진의 실험을 켠 채 게임이 굳거나 충돌해서 다음 실행부터 껐어요. 기록 폴더의 hang·crash 파일을 이슈에 붙여 주시면 원인을 찾을게요.")
+                    PanelButton(title: "다시 켜기") { m.testExperimentOn() }
+                        .disabled(m.busy || m.running)
+                }
             }
             if recommendLite && m.engine != "lite" {
                 Text("이 맥에는 저사양 엔진을 권해요. 고성능 코어가 4개 이하이거나 메모리가 8GB 이하인 맥이라, Wine이 쓰는 CPU를 줄이면 게임에 돌아가는 몫이 늘 수 있어요. 효과는 주로 컨트롤러를 쓸 때 나와요.")
