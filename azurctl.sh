@@ -336,6 +336,11 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 #                    시험 창에서 텍스처 341MB를 한 프레임에 만들 때 그래픽 메모리 최대 695→439MB, 다 쓴 뒤에도 남는
 #                    업로드용 메모리 353→97MB, 세 번 거듭 로딩하면 1079→439MB. 켠 채 게임이 굳으면 감시가 다음 실행부터
 #                    꺼요(STAGING_AUTO_OFF).
+#                  + 게임 창이 하나도 안 보이는 동안(최소화, 다른 창에 다 가려짐) 프레임 낮추기 (DXMT 11번 패치,
+#                    DXMT_HIDDEN_FPS=15): 가려지고 1초 뒤부터 30 FPS, 1분 뒤부터 15 FPS. macOS는 안 보이는 창을 늦추지
+#                    않고 프레임 상한도 그때는 안 들어서, 시험 창(60Hz, 상한 60)이 가려지면 60 → 120 FPS로 오히려 올랐어요.
+#                    낮춘 동안은 DXMT가 HIDDEN_BEAT 파일을 1초마다 건드려서 감시가 굳은 게임과 구별해요 (stall_tick).
+#                    켠 채 게임이 굳으면 감시가 다음 실행부터 꺼요(HIDDEN_AUTO_OFF).
 #                  + 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기, 화면 색 정보를 2초 동안 기억하기.
 #                  M5 Pro 실제 게임에서 재니(DualSense 연결, 그때는 초당 100번 제한, 같은 자리 3분씩, 2026-12-03)
 #                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고,
@@ -350,9 +355,11 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13"
 ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13-engines"
 ENGINE_NAMES="lite test dxmt d3dmetal"
-ENGINE_LITE_REV="p13-lite"
-ENGINE_LITE_SHA256="a16d8bd75d9de13b108f71ba034ee8eef1ab347a492af2356b33fd0bebe18c02"
-ENGINE_LITE_BYTES=1556
+# 저사양 꾸러미 p14-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와 d3d11.dll이
+# 들어 있어요. 기본 런타임 p13은 그 패치 없이 빌드한 것이라서요 (기본 런타임을 그 패치로 다시 빌드하면 다시 2KB가 돼요).
+ENGINE_LITE_REV="p14-lite"
+ENGINE_LITE_SHA256="4bd9d510e66a35865b7a8a0b4463663a899024a9b3f0cd941bd6a074be53bd31"
+ENGINE_LITE_BYTES=9589956
 ENGINE_TEST_REV="p13-test"
 ENGINE_TEST_SHA256="0dd7ced52191c8150c68938a5f2e820c4822040693be9f327ecedf82e37e898f"
 ENGINE_TEST_BYTES=1372
@@ -655,8 +662,9 @@ engine_apply() { # <엔진>  기본 엔진의 파일을 지우고 그 엔진의 
     return 1
   fi
   printf '%s %s\n%s\n' "$1" "$E_REV" "$list" > "$ENGINE_MARK"
-  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기의 자동 끄기 기록을 지워서 다시 켜요 (또 굳으면 감시가 다시 꺼요).
-  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF"; fi
+  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기와 안 보일 때 프레임 낮추기의 자동 끄기 기록을 지워서 다시 켜요
+  # (또 굳으면 감시가 다시 꺼요).
+  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF" "$HIDDEN_AUTO_OFF"; fi
   echo "기본 엔진의 파일을 지우고 $E_TITLE 엔진($E_REV)을 깔았어요 (파일 $(printf '%s\n' "$list" | grep -c .)개)."
 }
 
@@ -1479,6 +1487,9 @@ PY
 # HUD가 GPU 시간을 재지 못한 줄(프레임의 절반 이상이 GPU 0.00)은 줄째로 빼요. 같은 날 M5 Pro 상한 48 판에서 1분 반 동안
 # 이런 줄이 이어졌고, 그중 절반 넘게는 화면 간격까지 20.83ms로 똑같아서 간격도 믿을 수 없었어요 (상한 120 판에는 없었어요).
 # 강제 종료(cmd_force_quit)는 끄기 전에 게임을 sample로 2초 붙잡고 진단해서 그 뒤 10초쯤은 느려져요. 그 시각부터는 빼요.
+# 저사양 엔진은 게임 창이 안 보이는 동안 프레임을 30, 15 FPS로 낮춰요 (DXMT 11번 패치). 낮추기 시작할 때와 창이 다시
+# 보일 때 같은 stderr에 "<시각> <프로그램>[<번호>:…] azur hidden-fps: window not visible…/visible again" 줄을 남기니,
+# 그 사이의 프레임은 빼요 (원본 줄은 표시 줄과 함께 남겨요).
 PLUG_ENV="$APP_HOME/.plug-env"   # 프레임 기록을 켠 넥슨 플러그가 받은 성능 관련 값 (wine_launch가 적어요)
 FRAMES_CUT="$APP_HOME/.frames-cut"   # 강제 종료를 시작한 시각 (cmd_force_quit이 적고 frames_save가 읽고 지워요)
 FRAMES_KEEP=5
@@ -1494,6 +1505,7 @@ frames_tool() { # save <기록> <시작 위치> <저장 이름> <게임 exe> [�
 import gzip, math, os, re, sys, time
 
 LINE = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) (.+?)\[(\d+):\d+\] metal-HUD: ([0-9.,]+)\s*$')
+HID = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) (.+?)\[(\d+):\d+\] azur hidden-fps: window (not visible|visible again)')
 GAP = 250.0     # 이보다 긴 프레임(ms)은 장면 전환·로딩·창 가림으로 보고 따로 세요
 BUCKET = 10.0   # 표 한 줄의 길이 (초)
 
@@ -1521,6 +1533,9 @@ def collect(path, offset):
             head.append(ln[2:])
             continue
         if 'metal-HUD:' not in ln:
+            m = HID.match(ln) if 'azur hidden-fps:' in ln else None
+            if m:   # 표시 줄: 프레임 값 자리에 None을 둬요
+                groups.setdefault((m.group(2), m.group(3)), []).append((epoch(m.group(1)), None, ln))
             continue
         m = LINE.match(ln)
         if not m:
@@ -1545,16 +1560,22 @@ def pick(groups, exe, pid='', fallback=False):
         cand = [k for k in groups if k[0].lower() == w] or [k for k in groups if stem and stem in k[0].lower()]
     if not cand and fallback:
         cand = list(groups)
-    return max(cand, key=lambda k: sum(len(p) for _, p, _ in groups[k])) if cand else None
+    return max(cand, key=lambda k: sum(len(p or ()) for _, p, _ in groups[k])) if cand else None
 
 def unmeasured(pairs):   # HUD가 GPU 시간을 재지 못한 줄 (프레임의 절반 이상이 GPU 0.00)
     gp = pairs[1::2]
     return bool(gp) and 2 * sum(1 for g in gp if g == 0) >= len(gp)
 
 def frames(rows, until=0.0):
-    T, IV, GP, skip = [], [], [], []
-    for ts, pairs, _ in rows:   # 한 줄의 마지막 프레임이 그 줄의 시각에 끝나요
+    T, IV, GP, skip, hid, since = [], [], [], [], [], None
+    for ts, pairs, ln in rows:   # 한 줄의 마지막 프레임이 그 줄의 시각에 끝나요
         if until and ts >= until:
+            continue
+        if pairs is None:   # 창이 안 보여서 프레임을 낮추기 시작했거나("not visible", 30에서 15로 바꿀 때도), 다시 보여요
+            if 'not visible' in ln:
+                since = ts if since is None else since
+            elif since is not None:
+                hid.append((since, ts)); since = None
             continue
         if unmeasured(pairs):
             skip.append(ts)
@@ -1565,7 +1586,14 @@ def frames(rows, until=0.0):
             tt[i] = t
             t -= iv[i] / 1000.0
         T += tt; IV += iv; GP += gp
-    return T, IV, GP, skip
+    if since is not None:   # 안 보이는 채로 끝났어요
+        hid.append((since, max(since, T[-1] if T else since)))
+    if hid:
+        # 표시는 창이 가려지고 1~2초 뒤에 남아요 (1초는 그냥 둬 보니까요). 그사이는 상한 없이 그리니 2초 앞부터 빼고,
+        # 다시 보인 뒤 0.1초(낮춘 채 기다리던 프레임 하나)까지 빼요.
+        keep = [i for i in range(len(T)) if not any(a - 2.0 <= T[i] <= b + 0.1 for a, b in hid)]
+        T, IV, GP = [T[i] for i in keep], [IV[i] for i in keep], [GP[i] for i in keep]
+    return T, IV, GP, skip, hid
 
 def pct(s, p):   # s는 정렬된 값
     return s[min(len(s) - 1, max(0, math.ceil(p / 100.0 * len(s)) - 1))] if s else 0.0
@@ -1620,12 +1648,15 @@ def caps_for(hz, vrr=False):
         return [hz // k for k in range(1, 9) if hz % k == 0 and hz // k >= 30]
     return [120, 60, 40, 30]
 
-def summary(T, IV, GP, name, head, env, skip=(), until=0.0):
+def summary(T, IV, GP, name, head, env, skip=(), until=0.0, hid=()):
     n = len(IV)
     mine = [h for h in head if not h.startswith(('env:', 'exe:', 'until:'))]
     notes = []   # 계산에서 뺀 것
     if skip:
         notes.append(f'HUD가 GPU 시간을 재지 못한 {len(skip)}초({clock(skip[0])}~{clock(skip[-1])} 사이)는 뺐어요.')
+    if hid:
+        notes.append(f'게임 창이 안 보여서 프레임을 낮춘 {span(sum(b - a for a, b in hid))}'
+                     f'({len(hid)}번, {clock(hid[0][0])}~{clock(hid[-1][1])} 사이)는 뺐어요.')
     if until:
         notes.append(f'{clock(until)}에 강제 종료를 시작해서 그 뒤는 뺐어요 (끄기 전 진단 때문에 게임이 느려져요).')
     if not n:
@@ -1763,7 +1794,7 @@ else:
 if key is None:
     sys.exit(1)
 rows = groups[key]
-T, IV, GP, skip = frames(rows, until)
+T, IV, GP, skip, hid = frames(rows, until)
 if mode == 'save':
     env = env_read(os.environ.get('FR_ENV', ''))
     pc = os.environ.get('FR_PCORES', '')
@@ -1779,12 +1810,12 @@ if mode == 'save':
             f.write('# ' + h + '\n')
         for _, _, ln in rows:
             f.write(ln + '\n')
-    text = '\n'.join(summary(T, IV, GP, exe, head, env, skip, until)) + '\n'
+    text = '\n'.join(summary(T, IV, GP, exe, head, env, skip, until, hid)) + '\n'
     with open(base + '.txt', 'w', encoding='utf-8') as f:
         f.write(text)
     print(base + '.txt')
 else:
-    sys.stdout.write('\n'.join(summary(T, IV, GP, exe, head, env_from_head(head), skip, until)) + '\n')
+    sys.stdout.write('\n'.join(summary(T, IV, GP, exe, head, env_from_head(head), skip, until, hid)) + '\n')
 PY
 }
 frames_save() { # <게임 시작 시각> <기록 위치(바이트)> [게임 프로세스 번호]  넥슨 플러그 기록에서 이번 판 게임의 Metal HUD 줄을 골라 정리해요
@@ -2041,6 +2072,11 @@ STAGING_AUTO_OFF="$APP_HOME/.staging-cap-auto-off"   # 저사양 엔진의 업�
 staging_cap_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_STAGING_CAP_MB 값 | engine(엔진 기본값: 저사양 16, 그 밖은 꺼짐)
   if [ -f "$STAGING_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_STAGING_CAP_MB:-engine}"; fi
 }
+HIDDEN_AUTO_OFF="$APP_HOME/.hidden-fps-auto-off"   # 저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서 끈 시각과 진단 파일
+HIDDEN_BEAT="$APP_HOME/.hidden-fps-beat"   # 안 보여서 프레임을 낮춘 동안 DXMT가 1초마다 건드리는 파일 (wine_launch가 경로를 넘겨요)
+hidden_fps_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_HIDDEN_FPS 값 | engine(엔진 기본값: 저사양 15, 그 밖은 꺼짐)
+  if [ -f "$HIDDEN_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_HIDDEN_FPS:-engine}"; fi
+}
 # ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
 # 넥슨이 게임, 넥슨 플러그, NGM, 보안 모듈을 바꾸면 Wine에서 깨질 수 있어요. 그때 "무엇이 바뀌었고 그 뒤로 어떻게
 # 됐는지"를 바로 알 수 있게 이 맥에만 적어 둬요 (어디에도 보내지 않아요. 문제 보고와 진단 파일에만 들어가요).
@@ -2291,7 +2327,7 @@ crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이
     set +e +o pipefail
     echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
-    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state)"
+    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state)"
     echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
     if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
       echo; echo "## 게임 엔진(Unity)의 충돌 기록"
@@ -2395,7 +2431,7 @@ hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   {
     echo "### 게임 진단 ($why) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
-    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
+    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
     # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
     local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
     if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
@@ -2630,10 +2666,16 @@ net_restart() { # <서버 이름> <켠 시각> <지금>  새로 켜야 하면 0 
 # 기록만 조용하고 게임이 CPU를 쓰고 있으면 평소 플레이라서 stalls.log에 적지 않아요. 예전에는 기록이 15초 조용할 때마다
 # "멈춤?"과 3초마다의 상태를 적었는데, 2026-11-26~12-05에 "멈춤?" 242번 중 굳은 판은 없었고 적은 상태 2,392줄 중
 # 2,366줄이 게임 CPU 100% 이상이었어요 (진짜 문제를 찾기 어려웠어요). 굳는 게임은 CPU가 낮아진 때부터 적어요.
+# 저사양 엔진은 게임 창이 안 보이는 동안 프레임을 낮춰요 (DXMT_HIDDEN_FPS). 그러면 가벼운 장면에서는 기록도 조용하고
+# CPU도 15% 밑일 수 있어요. 낮춘 동안은 DXMT가 프레임을 낼 때 HIDDEN_BEAT를 1초마다 건드리니, 그 파일이 새것이면
+# 게임 기록이 새것인 것처럼 봐요 (프레임이 멈추면 그 파일도 멈춰서 굳은 게임은 그대로 잡혀요).
 stall_tick() { # <게임 pid> <지금> <Player.log>
-  local g="$1" age cpu diag off_note=""
+  local g="$1" age beat quiet cpu diag off_note="" lite_off="" beat_note=""
   age=$(( $2 - $(stat -f %m "$3" 2>/dev/null || echo "$2") ))
-  if [ "$age" -lt 15 ]; then
+  beat=$(( $2 - $(stat -f %m "$HIDDEN_BEAT" 2>/dev/null || echo 0) ))
+  quiet="$age"
+  if [ "$beat" -lt "$age" ]; then quiet="$beat"; beat_note=", 안 보여서 낮춘 프레임은 ${beat}초 전까지 나왔어요"; fi
+  if [ "$quiet" -lt 15 ]; then
     if [ "$stalled" = 1 ]; then
       [ "$stall_noted" = 1 ] && echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"
       stalled=0; low=0; stall_noted=0
@@ -2646,14 +2688,14 @@ stall_tick() { # <게임 pid> <지금> <Player.log>
   if [ "${cpu:-100}" -ge 15 ]; then low=0; return 0; fi
   low=$((low + 1))
   if [ "$stall_noted" = 0 ]; then
-    echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로고 CPU도 ${cpu}%예요" >> "$STALL_LOG"
+    echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로고 CPU도 ${cpu}%예요${beat_note}" >> "$STALL_LOG"
     stall_noted=1
   fi
   stall_snapshot "$g" >> "$STALL_LOG"
   # 굳음: 기록도 그대로고 CPU도 거의 안 써요 (3초마다 보니 4번 = 12초)
   if [ "$low" -lt 4 ] || [ "$hung" = 1 ]; then return 0; fi
   hung=1
-  diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%")"
+  diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%${beat_note}")"
   echo "$g $diag" > "$HANG_FLAG"
   echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
   # 세마포어 재사용(실험)을 켠 채 굳었으면 다음 실행부터 꺼요. 원인이 다른 데 있어도 안전한 쪽으로.
@@ -2672,8 +2714,17 @@ stall_tick() { # <게임 pid> <지금> <Player.log>
     echo "$(date '+%F %T') ${diag##*/}" > "$STAGING_AUTO_OFF"
     echo "$(date '+%F %T') 저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
     echo "업로드 나눠 보내기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-    off_note="${off_note} 저사양 엔진의 로딩 메모리 절약도 다음부터 꺼 둘게요."
+    lite_off="로딩 메모리 절약"
   fi
+  # 저사양 엔진의 안 보일 때 프레임 낮추기(DXMT_HIDDEN_FPS)도 같아요. 프레임을 낮춘 동안은 HIDDEN_BEAT 덕분에
+  # 여기까지 오지 않으니, 여기 왔다면 프레임이 정말 멈춘 거예요.
+  if [ "$(engine_installed)" = lite ] && [ ! -f "$HIDDEN_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_HIDDEN_FPS:-}" != 0 ]; then
+    echo "$(date '+%F %T') ${diag##*/}" > "$HIDDEN_AUTO_OFF"
+    echo "$(date '+%F %T') 저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
+    echo "안 보일 때 프레임 낮추기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
+    lite_off="${lite_off:+$lite_off, }안 보일 때 프레임 낮추기"
+  fi
+  if [ -n "$lite_off" ]; then off_note="${off_note} 저사양 엔진의 ${lite_off}도 다음부터 꺼 둘게요."; fi
   osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
   return 0
 }
@@ -2980,6 +3031,17 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # DXMT_STAGING_CAP_MB를 직접 주면 그 값이 이겨요. 다른 엔진에서는 이 값이 없어서 원래대로 돌아요.
   local stagecap=""
   { [ -f "$STAGING_AUTO_OFF" ] || [ -n "$safe" ]; } && stagecap=0
+  # 안 보일 때 프레임 낮추기 (DXMT 11번 패치, 저사양 엔진의 기본값 파일이 15로 켜요): 게임 창이 하나도 안 보이면
+  # (최소화, 다른 창에 다 가려짐) 1초 뒤부터 30 FPS, 1분 뒤부터 15 FPS로 낮춰요. macOS는 안 보이는 창을 늦추지 않고
+  # 프레임 상한도 그때는 안 들어요: 시험 창(M5 Pro, 60Hz, 상한 60, 프레임당 일 3ms)이 보일 때 60 FPS·코어의 26%,
+  # 안 보이면 80초 내내 120 FPS·45%였고, 이 스위치를 켜면 30 FPS·15%, 1분 뒤부터 15 FPS·8%였어요. 안 보이는 앱의
+  # 보통 타이머는 macOS가 30초쯤 뒤부터 늦춰서(최대 75ms) 패치는 안 늦는 타이머로 기다려요. 첫 1분을 덜 낮추는 건 가려 둔 채
+  # 기다리는 로딩 때문이에요: 실제 게임 시작 기록(2026-12-05)의 프레임을 15 FPS에 맞춰 늘리면 필드 로딩 26초가
+  # 많아야 44초, 30 FPS면 많아야 32초예요. 켠 채 굳은 적이 있거나(HIDDEN_AUTO_OFF) 안전하게 켤 때는 0을 넘겨 꺼요.
+  # DXMT_HIDDEN_FPS를 직접 주면 그 값이 이겨요. 다른 엔진에서는 이 값이 없어서 원래대로 돌아요.
+  # DXMT_HIDDEN_BEAT는 낮춘 동안 DXMT가 1초마다 건드릴 파일이에요 (stall_tick이 굳은 게임과 구별해요).
+  local hiddenfps=""
+  { [ -f "$HIDDEN_AUTO_OFF" ] || [ -n "$safe" ]; } && hiddenfps=0
   # 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env, p13은 WINE_AZUR_QPC_USER=1): 안전하게 켤 때와, 켠 채 굳거나
   # 충돌해서 감시가 끈 뒤(TEST_AUTO_OFF)에는 그 파일을 읽지 않게 해요. AZUR_NO_ENGINE_DEFAULTS를 직접 주면 그 값이 이겨요.
   local nodefaults="${AZUR_NO_ENGINE_DEFAULTS:-}"
@@ -3036,6 +3098,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
     ${upscale:+DXMT_METALFX_SPATIAL_SWAPCHAIN=1} ${frames:+MTL_HUD_LOG_ENABLED=1 DXMT_PACING_LOG=1} \
     WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" WINE_AZUR_VPROT_FAST="${WINE_AZUR_VPROT_FAST:-$vprotfast}" \
     ${stagecap:+DXMT_STAGING_CAP_MB=${DXMT_STAGING_CAP_MB:-$stagecap}} ${nodefaults:+AZUR_NO_ENGINE_DEFAULTS=$nodefaults} \
+    ${hiddenfps:+DXMT_HIDDEN_FPS=${DXMT_HIDDEN_FPS:-$hiddenfps}} DXMT_HIDDEN_BEAT="$HIDDEN_BEAT" \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
 }
@@ -3598,7 +3661,7 @@ plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
           "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ", "AZUR_DISPLAY_SCALE",
-          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB",
+          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB", "DXMT_HIDDEN_FPS",
           "WINE_AZUR_QPC_USER", "AZUR_NO_ENGINE_DEFAULTS"):
     if os.environ.get(k):
         env[k] = os.environ[k]

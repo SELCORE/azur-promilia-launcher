@@ -18,20 +18,23 @@
 #        runtime/build-runtime.sh repack-files <runtime .tar.xz> <file>...  (only these files changed)
 #        VARIANT=lite runtime/build-runtime.sh overlay <runtime .tar.xz> [<file>...]
 #          (an engine for the launcher's engine picker: only the files that differ from that runtime.
-#           From p13 the standard runtime has every switch, so name no files: the package is the defaults file)
+#           When the standard runtime has every switch, name no files: the package is the defaults file.
+#           On top of p13 the low-spec engine needs dxmt-apply.py 11, which p13 was built without:
+#           run 'dxmt' and name dxmt/x86_64-unix/winemetal.so dxmt/x86_64-windows/d3d11.dll)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
 #        VARIANT (default none): another engine from the same binaries. The package gets
 #        share/wine/azur-engine.env (runtime/patches/apply.py 12) and "-<variant>" at the end of its name.
 #          lite  low-spec engine: fewer controller reports, texture uploads sent every 16 MB
 #                (dxmt-apply.py 10, in the standard d3d11.dll from p13), device reads without the memory
-#                lock, display description cache
+#                lock, display description cache, fewer frames while the game window cannot be seen
+#                (dxmt-apply.py 11, in winemetal.so and d3d11.dll)
 #          test  test engine: the next experiments (p13: QueryPerformanceCounter without a system call)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p13}"   # bump when runtime/patches changes
+PATCH_REV="${PATCH_REV:-p14}"   # bump when runtime/patches changes (p14: dxmt-apply.py 11; the standard runtime is still p13)
 VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -383,6 +386,10 @@ DXMT_DISPLAY_DESC_CACHE_MS=2000
 # Texture data given at creation goes to the GPU every 16 MB instead of only at the next frame, so a
 # loading burst reuses three 32 MB staging blocks instead of growing by its own size (dxmt-apply.py 10).
 DXMT_STAGING_CAP_MB=16
+# While no part of the game window can be seen (minimized or fully covered) its frames are paced: 30 a
+# second from one second on, 15 a second from one minute on. macOS does not slow such a window, and the
+# frame cap is not kept for it either (dxmt-apply.py 11). The launcher sets 0 after a hang with it.
+DXMT_HIDDEN_FPS=15
 EOF
       ;;
     test) cat > "$f" <<'EOF'

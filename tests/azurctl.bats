@@ -701,6 +701,25 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [[ "$output" == *"DXMT_STAGING_CAP_MB=0"* ]] || false
 }
 
+@test "저사양 엔진: 안 보일 때 프레임 낮추기는 굳어서 꺼 둔 기록이 있거나 안전하게 켤 때만 0을 넘기고, 박동 파일 자리는 늘 넘겨요" {
+  env_wine
+  unset DXMT_HIDDEN_FPS DXMT_HIDDEN_BEAT
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  run launch_env
+  [[ "$output" != *"DXMT_HIDDEN_FPS="* ]] || false      # 평소: 엔진의 기본값 파일(15)에 맡겨요
+  grep -qx "DXMT_HIDDEN_BEAT=$AZUR_HOME/.hidden-fps-beat" <<< "$output"   # 빈칸이 든 경로도 그대로
+  echo "2026-12-05 00:00:00 hang-x.txt" > "$AZUR_HOME/.hidden-fps-auto-off"
+  run launch_env
+  grep -qx "DXMT_HIDDEN_FPS=0" <<< "$output"
+  DXMT_HIDDEN_FPS=30 run launch_env
+  grep -qx "DXMT_HIDDEN_FPS=30" <<< "$output"
+  [ "$(lib hidden_fps_state)" = auto-off ]
+  rm -f "$AZUR_HOME/.hidden-fps-auto-off"
+  [ "$(lib hidden_fps_state)" = engine ]
+  AZUR_SAFE=1 run launch_env
+  grep -qx "DXMT_HIDDEN_FPS=0" <<< "$output"
+}
+
 @test "감시는 백그라운드 우선순위로 내려가고(효율 코어), Wine을 띄울 때는 되돌려요" {
   command -v taskpolicy >/dev/null || skip "taskpolicy가 없어요"
   run lib eval 'ps -o pri= -p $$ | tr -d " "; bg_self; ps -o pri= -p $$ | tr -d " "; sh -c "ps -o pri= -p \$\$" | tr -d " "; ( fg_self; sh -c "ps -o pri= -p \$\$" | tr -d " " ); ps -o pri= -p $$ | tr -d " "'
@@ -1072,6 +1091,28 @@ stall_script() {
   [ "$(grep -c '굳었어요. 진단: hang-test.txt' "$L")" = 1 ]
   [ "$(grep -c '세마포어 재사용' "$L")" = 0 ]
   [ ! -e "$AZUR_HOME/.sem-reuse-auto-off" ]
+}
+
+@test "굳음 감시: 창이 안 보여서 프레임을 낮춘 동안(박동 파일이 새것)은 굳었다고 보지 않고, 박동도 멈추면 굳었다고 봐요" {
+  mkdir -p "$AZUR_HOME/logs" "$AZUR_HOME/wine"
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  # 줄 끝의 "beat N"은 그다음 확인 전에 DXMT가 박동 파일을 건드린 시각이에요 (기록이 조용해진 뒤 N초). 27초가 마지막이에요.
+  stall_script "$TMP/stall.sh" "16 280.1; beat 21" "22 3.5; beat 24" "25 4.8; beat 27" "28 2.0" "31 1.1" "34 0.9" "37 1.0" "40 1.2" \
+    "43 0.8" "46 0.9" "49 0.7" "52 0.6"
+  run lib eval "beat() { touch -t \"\$(date -r \$((m + \$1)) +%Y%m%d%H%M.%S)\" \"\$HIDDEN_BEAT\"; }; . '$TMP/stall.sh'"
+  [ "$status" -eq 0 ]
+  # 16초: 기록만 조용하고 CPU는 높아요. 22~40초: CPU가 1~5%여도 박동이 15초 안이라 평소로 봐요.
+  # 43초: 박동이 16초째 없어요. 그때부터 CPU가 낮은 횟수를 세서 52초에 굳음이에요.
+  [ "${lines[*]}" = "16:1000 22:0000 25:0000 28:0000 31:0000 34:0000 37:0000 40:0000 43:1101 46:1201 49:1301 52:1411 back:0000" ]
+  local L="$AZUR_HOME/logs/stalls.log"
+  grep -q '멈춤? 게임 기록이 43초째 그대로고 CPU도 0%예요, 안 보여서 낮춘 프레임은 16초 전까지 나왔어요' "$L"
+  [ "$(grep -c '굳었어요. 진단: hang-test.txt' "$L")" = 1 ]
+  # 저사양 엔진의 두 스위치를 다음 실행부터 꺼요
+  grep -q '저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서' "$L"
+  grep -q '저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서' "$L"
+  [ -s "$AZUR_HOME/.staging-cap-auto-off" ]
+  [ -s "$AZUR_HOME/.hidden-fps-auto-off" ]
+  grep -q '안 보일 때 프레임 낮추기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요' "$AZUR_HOME/logs/hang-test.txt"
 }
 
 @test "강제 종료: 다른 강제 종료가 아직 진단하는 중이면 다시 진단하지 않고 바로 꺼요" {
@@ -1764,6 +1805,43 @@ PY
   run "$AZ" frames
   [[ "$output" == *"프레임 4,800개"* ]] || false
   [[ "$output" != *"강제 종료"* ]] || false
+}
+
+@test "frames: 창이 안 보여서 프레임을 낮춘 동안은 빼요 (표시 줄은 원본에 남기고 다시 분석해도 같아요)" {
+  mkdir -p "$AZUR_HOME/logs"
+  # 62 FPS 40초 → 가려져서 30 FPS 20초 → 15 FPS 20초 → 다시 보여서 62 FPS 40초. 넥슨 플러그의 표시 줄은 상관없어요.
+  python3 - "$AZUR_HOME/logs/nexonplug.log" <<'PY'
+import sys, time
+t = time.mktime((2026, 12, 4, 21, 0, 0, 0, 0, -1))
+n = 0
+def st(): return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + '.%03d' % int((t % 1) * 1000)
+with open(sys.argv[1], 'w') as f:
+    def second(iv, count):
+        global t, n
+        t += iv * count / 1000.0; n += 1
+        f.write(f"{st()} AzurPromilia.exe[222:7] metal-HUD: {n},1,1," + ",".join(f"{iv:.2f},5.00" for _ in range(count)) + "\n")
+    def mark(what, who="AzurPromilia.exe[222:9]"):
+        f.write(f"{st()} {who} azur hidden-fps: window {what}\n")
+    for _ in range(40): second(16.1, 62)
+    mark("not visible, 30 frames a second", "NexonPlug.exe[333:5]")
+    mark("not visible, 30 frames a second")
+    for _ in range(20): second(33.33, 30)
+    mark("not visible, 15 frames a second")
+    for _ in range(20): second(66.67, 15)
+    mark("visible again")
+    for _ in range(40): second(16.1, 62)
+PY
+  printf 'cap=\nhz=60\n' > "$AZUR_HOME/.plug-env"
+  lib frames_save 1764849600 0 222
+  run "$AZ" frames
+  # 4,960개 가운데 표시 2초 앞부터(125개)와 다시 보인 뒤 0.1초(6개)까지 뺀 4,829개. 낮춘 프레임(33ms, 67ms)은 하나도 안 남아요.
+  [[ "$output" == *"프레임 4,829개 · 평균 62.1 FPS"* ]] || false
+  [[ "$output" == *"게임 창이 안 보여서 프레임을 낮춘 40초(1번, "* ]] || false
+  [[ "$output" == *"가장 긴 것 16.1ms"* ]] || false
+  gz="$(ls "$AZUR_HOME"/logs/frames-*.hud.gz)"
+  [ "$(gzip -dc "$gz" | grep -c 'azur hidden-fps: window')" = 3 ]   # 게임의 표시 줄만 (넥슨 플러그 것은 빼고)
+  run "$AZ" frames "$(basename "$gz")"
+  [[ "$output" == *"프레임 4,829개 · 평균 62.1 FPS"*"프레임을 낮춘 40초(1번, "* ]] || false
 }
 
 @test "frames: 가장 무거운 1분은 GPU가 한가한 로딩보다 전투에서 고르고, 99%를 지키는 상한이 없으면 95%를 알려 줘요" {

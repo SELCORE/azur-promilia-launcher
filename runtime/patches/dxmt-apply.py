@@ -92,6 +92,55 @@ Azur Promilia on an M5 Pro; reported upstream for an M5 MacBook Air in 3Shain/dx
    unless the levels average under ~1.7 KB, so those runs read back clean with 16; the drop itself is
    not fixed here. Opt-in: unset or 0 is upstream behaviour; the low-spec engine sets 16.
 
+11. hidden-fps (src/winemetal/unix/winemetal_unix.c, src/d3d11/d3d11_swapchain.cpp)
+   macOS does not slow a game whose window cannot be seen, and DXMT's frame cap is not kept for such a
+   window either: presentDrawable:afterMinimumDuration: is ignored and two drawables are handed out per
+   refresh. A minimized window with a blit-model swap chain presents nothing at all (Present returns
+   DXGI_STATUS_OCCLUDED at once), so nothing paces the game. Measured with a test exe (3 ms of work a
+   frame, 320x180, frame cap 60 on a 60 Hz screen, runtime p13, DXMT 0.80, M5 Pro, macOS 27; frames a
+   second / CPU of the process in % of a core, in 10 s periods over 80 s out of sight):
+     visible                                    60.2 / 26
+     minimized                                  119.8-120.1 / 45-46
+     covered by a window of another app         118.9-120.1 / 43-47
+     minimized, blit model                      330.7-331.7 / 105
+   With DXMT_HIDDEN_FPS=N a window of which NSWindow.occlusionState says that no part can be seen is
+   paced where its frames take their drawable (winemetal.so), and the skipped presents of the minimized
+   blit model in d3d11.dll: not at all for the first second (a Space switch, Mission Control), to 2N a
+   second for the rest of the first minute, to N after that, and not at all again as soon as it can be
+   seen (the visibility is asked on the main thread 20 times a second while frames are paced, twice a
+   second otherwise). The same test with N=15, first minute / after it:
+     minimized                                  30.0 / 14-15     15.0 / 8
+     covered by a window of another app         30.0 / 14-15     15.0 / 8
+     minimized, blit model                      29.9-30.1 / 11   15.0 / 6
+   A window that is not on the screen at all was paced the same way (seen in these runs while the Mac's
+   user was in another app, probably full screen on another Space). A window that can be seen is not
+   touched: 59.8-60.0 / 29-31 with and without the switch (640x360, two rounds each).
+   The first minute is slowed less because Unity spreads loading over frames, so a load the player waits
+   out behind another window takes longer at a low rate. Upper bound from two recorded starts of the real
+   game (Metal HUD frame times, M5 Pro, 2026-12-05; every frame stretched to the paced frame time): the
+   26 s and 18 s loads into the field would take x1.24 at 30 a second (6.4 s and 4.3 s more) and x1.67 /
+   x1.63 at 15 (17.4 s and 11.3 s more); the 8 s and 12 s loads after login x1.52 / x1.48 at 30 and
+   x2.74 / x2.54 at 15.
+   The waits must not be ordinary ones: macOS delays the timed waits of an app none of whose windows can
+   be seen, from about half a minute on (measured: a 63 ms nanosleep, select, mach_wait_until or
+   pthread_cond_timedwait 37-61 ms late on average and 75 ms at worst, Wine's Sleep() likewise). The
+   first build of this patch slept that way and a minimized window fell to 5.6-6.2 frames a second
+   instead of 15. Now winemetal.so waits on a kevent timer marked critical (0.2 ms late at most on
+   average) and d3d11.dll on a waitable timer, which wineserver counts (0.6-1.0 ms late); with them both
+   paths held 15.0 (frames 66-68 ms apart) to the end of the 80 s.
+   DXMT_HIDDEN_BEAT=<unix path>: that file is touched once a second while frames are paced. A watcher
+   that judges the game by its CPU use needs it, because a paced game can sit below its threshold (the
+   launcher's hang watcher counts a game under 15% of a core as stuck once its log is quiet too).
+   Each change is written with NSLog ("azur hidden-fps: window not visible, 30 frames a second",
+   "... visible again"), which puts the line on stderr with the same time and process prefix as the Metal
+   HUD's frame lines, so a frame record can leave the paced spans out; the d3d11.dll path writes
+   "azur hidden-fps: window minimized, N frames a second" to <exe>_d3d11.log.
+   Opt-in: unset or 0 is upstream behaviour and none of the code runs; the low-spec engine sets 15, and
+   the launcher sets 0 for the next start after a hang with it on (p14).
+   Not checked: the real game (which swap chain it uses, what it does of its own when unseen, whether a
+   load behind another window stays within the bound above), a hidden app (Cmd-H), a locked or sleeping
+   screen, a recording or stream of the unseen window (it would get the paced frames).
+
 Running it again on a patched tree is fine.
 """
 import os
@@ -708,6 +757,390 @@ patch(init_cpp, "staging-cap reuse",
   offset = offset_;
   pending_gpu_bytes_ += size;
   return block.buffer;
+""")
+
+# ---------------------------------------------------------------- 11. hidden-fps
+patch(unix, "hidden-fps",
+      """static NTSTATUS
+_MetalLayer_nextDrawable(void *obj) {
+  struct unixcall_generic_obj_obj_ret *params = obj;
+  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+  return STATUS_SUCCESS;
+}
+""",
+      """/* azur hidden-fps: see runtime/patches/dxmt-apply.py (11) in azur-promilia-launcher.
+ * DXMT_HIDDEN_FPS=N: while macOS says that no part of the window showing a layer can be seen
+ * (checked for a minimized and for a fully covered window), its frames are paced here, where a
+ * frame takes its drawable: not at all for the first second, to 2N a second for the rest of the
+ * first minute (a load the player waits out behind another window is slowed less), to N after
+ * that. Unset or 0: none of this runs.
+ * DXMT_HIDDEN_BEAT=<file>: touched once a second while frames are paced, so a watcher that judges
+ * the game by its CPU use can tell a slowed game from a stuck one.
+ * Each change is logged with NSLog, which gives the line the same time and process prefix as the
+ * Metal HUD's frame lines on stderr: the launcher's frame record leaves the paced spans out. */
+#include <errno.h>
+#include <fcntl.h>
+#include <os/lock.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define AZUR_HIDDEN_SLOTS 4
+struct azur_hidden_slot {
+  _Atomic(void *) layer;   /* the CAMetalLayer this slot follows, NULL when free (never retained) */
+  void *view;              /* its view, only compared when a view is released */
+  int users;               /* swap chains sharing that view (one window gives one view) */
+  atomic_int hidden;       /* set on the main thread: 1 while the window cannot be seen */
+  atomic_int poll_pending; /* a visibility check is queued on the main thread */
+  /* the rest is only touched by the thread that presents the layer */
+  uint64_t last_poll_ns, last_frame_ns, hidden_since_ns, last_beat_ns;
+  int pacing;              /* the rate frames are paced to now, 0 while they are not */
+  int kq1;                 /* kqueue of the waits + 1: 0 before the first wait, -1 if there is none; kept for good */
+};
+static struct azur_hidden_slot azur_hidden_slots[AZUR_HIDDEN_SLOTS];
+static os_unfair_lock azur_hidden_lock = OS_UNFAIR_LOCK_INIT;
+
+static int
+azur_hidden_fps(void) {
+  static atomic_int cached = -1;
+  int fps = atomic_load(&cached);
+  if (fps < 0) {
+    const char *v = getenv("DXMT_HIDDEN_FPS");
+    fps = v && *v ? atoi(v) : 0;
+    if (fps < 0 || fps > 1000)
+      fps = 0;
+    atomic_store(&cached, fps);
+  }
+  return fps;
+}
+
+static void
+azur_hidden_watch(void *layer, void *view) {
+  if (!layer || !azur_hidden_fps())
+    return;
+  os_unfair_lock_lock(&azur_hidden_lock);
+  struct azur_hidden_slot *slot = NULL;
+  for (int i = 0; i < AZUR_HIDDEN_SLOTS && !slot; i++)
+    if (atomic_load(&azur_hidden_slots[i].layer) == layer)
+      slot = &azur_hidden_slots[i];
+  if (slot) {
+    slot->users++;
+  } else {
+    for (int i = 0; i < AZUR_HIDDEN_SLOTS && !slot; i++)
+      if (!atomic_load(&azur_hidden_slots[i].layer))
+        slot = &azur_hidden_slots[i];
+    if (slot) { /* with every slot taken the layer is simply never paced */
+      slot->view = view;
+      slot->users = 1;
+      atomic_store(&slot->hidden, 0);
+      slot->last_poll_ns = slot->last_frame_ns = slot->hidden_since_ns = slot->last_beat_ns = 0;
+      slot->pacing = 0;
+      atomic_store(&slot->layer, layer);
+    }
+  }
+  os_unfair_lock_unlock(&azur_hidden_lock);
+}
+
+static void
+azur_hidden_unwatch(void *view) {
+  if (!view || !azur_hidden_fps())
+    return;
+  os_unfair_lock_lock(&azur_hidden_lock);
+  for (int i = 0; i < AZUR_HIDDEN_SLOTS; i++) {
+    struct azur_hidden_slot *slot = &azur_hidden_slots[i];
+    if (slot->view == view && atomic_load(&slot->layer) && --slot->users <= 0) {
+      slot->view = NULL;
+      atomic_store(&slot->layer, NULL);
+    }
+  }
+  os_unfair_lock_unlock(&azur_hidden_lock);
+}
+
+static void
+azur_hidden_poll(struct azur_hidden_slot *slot, CAMetalLayer *layer) {
+  if (atomic_exchange(&slot->poll_pending, 1))
+    return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    int hidden = 0;
+    id owner = layer.delegate; /* the view this layer backs; nil once that view is gone */
+    if ([owner isKindOfClass:[NSView class]]) {
+      NSWindow *window = [(NSView *)owner window];
+      if (window)
+        hidden = !([window occlusionState] & NSWindowOcclusionStateVisible);
+    }
+    if (atomic_load(&slot->layer) == (void *)layer)
+      atomic_store(&slot->hidden, hidden);
+    atomic_store(&slot->poll_pending, 0);
+  });
+}
+
+static void
+azur_hidden_beat(void) {
+  static _Atomic(const char *) cached;
+  static atomic_int looked;
+  const char *path = atomic_load(&cached);
+  if (!atomic_load(&looked)) {
+    const char *v = getenv("DXMT_HIDDEN_BEAT");
+    path = v && *v == '/' ? strdup(v) : NULL;
+    atomic_store(&cached, path);
+    atomic_store(&looked, 1);
+  }
+  if (!path)
+    return;
+  if (utimes(path, NULL) != 0) {
+    int fd = open(path, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0)
+      close(fd);
+  }
+}
+
+/* macOS delays the ordinary timed waits of an app none of whose windows can be seen. From about half
+ * a minute on, a 63 ms nanosleep, mach_wait_until or pthread_cond_timedwait came back 37 to 61 ms late
+ * on average and 75 ms at worst, and three 21 ms sleeps in a row 87 to 179 ms late (222 ms at worst):
+ * too late to pace frames with. A kevent timer marked critical is not delayed: in the same run it was
+ * 0.2 ms late at most on average. */
+static void
+azur_hidden_sleep(struct azur_hidden_slot *slot, uint64_t ns) {
+  if (!slot->kq1) {
+    int kq = kqueue();
+    slot->kq1 = kq >= 0 ? kq + 1 : -1;
+  }
+  if (slot->kq1 > 0) {
+    struct kevent64_s ev;
+    EV_SET64(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_CRITICAL | NOTE_NSECONDS, (int64_t)ns, 0, 0, 0);
+    int n = kevent64(slot->kq1 - 1, &ev, 1, &ev, 1, 0, NULL);
+    if ((n == 1 && !(ev.flags & EV_ERROR)) || (n < 0 && errno == EINTR))
+      return; /* slept, or a signal came: the caller reads the clock again either way */
+  }
+  struct timespec ts = {0, (long)ns};
+  nanosleep(&ts, NULL);
+}
+
+static void
+azur_hidden_pace(CAMetalLayer *layer) {
+  int fps = azur_hidden_fps();
+  if (!fps)
+    return;
+  struct azur_hidden_slot *slot = NULL;
+  for (int i = 0; i < AZUR_HIDDEN_SLOTS && !slot; i++)
+    if (atomic_load(&azur_hidden_slots[i].layer) == (void *)layer)
+      slot = &azur_hidden_slots[i];
+  if (!slot)
+    return;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  int hidden = atomic_load(&slot->hidden);
+  /* ask the main thread again: twice a second while visible, 20 times a second while hidden so the
+   * first frames after the window comes back are not held */
+  if (now - slot->last_poll_ns >= (hidden ? 50000000ull : 500000000ull)) {
+    slot->last_poll_ns = now;
+    azur_hidden_poll(slot, layer);
+  }
+  if (!hidden) {
+    if (slot->pacing) {
+      slot->pacing = 0;
+      @autoreleasepool {
+        NSLog(@"azur hidden-fps: window visible again");
+      }
+    }
+    slot->hidden_since_ns = 0;
+    slot->last_frame_ns = now;
+    return;
+  }
+  if (!slot->hidden_since_ns)
+    slot->hidden_since_ns = now;
+  if (now - slot->hidden_since_ns < 1000000000ull) { /* a brief cover (Space switch, Mission Control) is left alone */
+    slot->last_frame_ns = now;
+    return;
+  }
+  int rate = now - slot->hidden_since_ns < 60000000000ull ? fps * 2 : fps;
+  if (slot->pacing != rate) {
+    slot->pacing = rate;
+    @autoreleasepool {
+      NSLog(@"azur hidden-fps: window not visible, %d frames a second", rate);
+    }
+  }
+  uint64_t interval = 1000000000ull / (uint64_t)rate, due = slot->last_frame_ns + interval;
+  int waited = 0;
+  while (now < due && atomic_load(&slot->hidden)) {
+    waited = 1;
+    uint64_t left = due - now;
+    azur_hidden_sleep(slot, left > 20000000ull ? 20000000ull : left); /* in slices, to see the window come back */
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - slot->last_poll_ns >= 50000000ull) {
+      slot->last_poll_ns = now;
+      azur_hidden_poll(slot, layer);
+    }
+  }
+  /* a frame that waited counts from when it was due, so the waits' overshoot does not lower the rate */
+  slot->last_frame_ns = waited && now - due < interval ? due : now;
+  if (now - slot->last_beat_ns >= 1000000000ull) {
+    slot->last_beat_ns = now;
+    azur_hidden_beat();
+  }
+}
+
+static NTSTATUS
+_MetalLayer_nextDrawable(void *obj) {
+  struct unixcall_generic_obj_obj_ret *params = obj;
+  azur_hidden_pace((CAMetalLayer *)params->handle);
+  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+  return STATUS_SUCCESS;
+}
+""")
+
+patch(unix, "hidden-fps watch",
+      """    if (view) {
+      params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
+    }
+""",
+      """    if (view) {
+      params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
+      azur_hidden_watch((void *)(uintptr_t)params->ret_layer, (void *)view); /* azur hidden-fps */
+    }
+""")
+
+patch(unix, "hidden-fps unwatch",
+      """  if (pfn_macdrv_view_release_metal_view)
+    pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+""",
+      """  azur_hidden_unwatch((void *)(uintptr_t)params->handle); /* azur hidden-fps */
+  if (pfn_macdrv_view_release_metal_view)
+    pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+""")
+
+# A minimized window with a blit-model swap chain never reaches nextDrawable: Present returns
+# DXGI_STATUS_OCCLUDED right away, so that path is paced in d3d11.dll itself.
+swapchain = "src/d3d11/d3d11_swapchain.cpp"
+patch(swapchain, "hidden-fps includes",
+      '#include <atomic>\n#include <cfloat>\n#include <format>\n',
+      '#include <algorithm>\n#include <atomic>\n#include <cfloat>\n#include <chrono>\n#include <cstdlib>\n#include <format>\n')
+
+patch(swapchain, "hidden-fps occluded",
+      """    if (hr == DXGI_STATUS_OCCLUDED) {
+      // flush commands without presenting
+      device_context_->Commit();
+      return hr;
+    }
+""",
+      """    if (hr == DXGI_STATUS_OCCLUDED) {
+      // flush commands without presenting
+      device_context_->Commit();
+      if (int hidden_fps = AzurHiddenFps()) { /* azur hidden-fps: nothing is presented, so nothing else paces the game */
+        lock.unlock();
+        AzurHiddenWait(hidden_fps);
+      }
+      return hr;
+    }
+""")
+
+patch(swapchain, "hidden-fps helpers",
+      """  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
+""",
+      """  /* azur hidden-fps: see runtime/patches/dxmt-apply.py (11) in azur-promilia-launcher.
+   * A minimized window with a blit-model swap chain gets DXGI_STATUS_OCCLUDED and no present at all,
+   * so the game ran as fast as it could. With DXMT_HIDDEN_FPS=N those calls are paced to 2N a second
+   * for the first minute and to N after that (every other hidden window is paced the same way in
+   * winemetal.so, where a frame takes its drawable). */
+  static int AzurHiddenFps() {
+    static const int fps = [] {
+      const char *v = getenv("DXMT_HIDDEN_FPS");
+      int n = v && *v ? atoi(v) : 0;
+      return n > 0 && n <= 1000 ? n : 0;
+    }();
+    return fps;
+  }
+
+  static void AzurHiddenBeat() {
+    /* DXMT_HIDDEN_BEAT is a unix path; Wine opens it as \\\\?\\unix\\<path> */
+    static const std::wstring path = [] {
+      std::string v = env::getEnvVar("DXMT_HIDDEN_BEAT");
+      if (v.empty() || v[0] != '/')
+        return std::wstring();
+      std::wstring w = L"\\\\\\\\?\\\\unix" + str::tows(v.c_str());
+      std::replace(w.begin(), w.end(), L'/', L'\\\\');
+      return w;
+    }();
+    if (path.empty())
+      return;
+    HANDLE file = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+      return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    SetFileTime(file, nullptr, nullptr, &now);
+    CloseHandle(file);
+  }
+
+  /* macOS delays the ordinary timed waits of an app none of whose windows can be seen, and Wine's
+   * Sleep() is one: from about half a minute on it came back up to 75 ms late, and a minimized window
+   * paced with it made 5.6 to 6.2 calls a second instead of 15. A waitable timer is counted by
+   * wineserver, which is not such an app: 0.6 to 1.0 ms late on average in the same runs. */
+  void AzurHiddenSleep(std::chrono::nanoseconds time) {
+    if (!azur_hidden_timer_)
+      azur_hidden_timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)(time.count() / 100);
+    DWORD ms = (DWORD)(time.count() / 1000000);
+    if (azur_hidden_timer_ && due.QuadPart < 0 &&
+        SetWaitableTimer(azur_hidden_timer_, &due, 0, nullptr, nullptr, FALSE))
+      WaitForSingleObject(azur_hidden_timer_, ms + 100); /* the limit only counts if the timer is lost */
+    else
+      Sleep(ms);
+  }
+
+  void AzurHiddenWait(int fps) {
+    using clock = std::chrono::steady_clock;
+    auto now = clock::now();
+    if (now - azur_hidden_last_ > std::chrono::seconds(1)) { /* the first skipped present in a while */
+      azur_hidden_since_ = now;
+      azur_hidden_rate_ = 0;
+    }
+    int rate = now - azur_hidden_since_ < std::chrono::seconds(60) ? fps * 2 : fps;
+    if (rate != azur_hidden_rate_) {
+      azur_hidden_rate_ = rate;
+      Logger::err(std::format("azur hidden-fps: window minimized, {} frames a second", rate));
+    }
+    auto interval = std::chrono::nanoseconds(1000000000ll / rate);
+    auto due = azur_hidden_last_ + interval;
+    if (now < due) {
+      AzurHiddenSleep(due - now);
+      now = clock::now();
+      /* count from when the call was due, so the waits' overshoot does not lower the rate */
+      azur_hidden_last_ = now - due < interval ? due : now;
+    } else {
+      azur_hidden_last_ = now;
+    }
+    if (now - azur_hidden_beat_ >= std::chrono::seconds(1)) {
+      azur_hidden_beat_ = now;
+      AzurHiddenBeat();
+    }
+  }
+
+  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
+""")
+
+patch(swapchain, "hidden-fps timer close",
+      """    native_view_ = {};
+    CloseHandle(present_semaphore_);
+""",
+      """    native_view_ = {};
+    CloseHandle(present_semaphore_);
+    if (azur_hidden_timer_) /* azur hidden-fps */
+      CloseHandle(azur_hidden_timer_);
+""")
+
+patch(swapchain, "hidden-fps members",
+      """  int preferred_max_frame_rate = 0;
+  HUDState hud;
+""",
+      """  int preferred_max_frame_rate = 0;
+  std::chrono::steady_clock::time_point azur_hidden_last_{}, azur_hidden_since_{}, azur_hidden_beat_{}; /* azur hidden-fps */
+  int azur_hidden_rate_ = 0;
+  HANDLE azur_hidden_timer_ = nullptr;
+  HUDState hud;
 """)
 
 print("all dxmt patches applied")
