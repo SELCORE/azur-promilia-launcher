@@ -163,7 +163,7 @@ struct TroubleNotice: View {
                 if t.kind != "safe" {
                     Button("안전하게 켜기") { m.playSafe() }
                         .controlSize(.small)
-                        .disabled(m.acting || m.gameRunning)
+                        .disabled(m.acting || m.gameRunning || m.startBlockedReason != nil)
                         .help("AVX2, 세마포어 재사용, CPU 코어 수 제한, HDR, 업스케일을 이번 한 번만 빼고"
                               + (m.engine == "default" ? "" : ", 엔진도 이번만 기본 엔진으로 바꿔서")
                               + " 넥슨 플러그부터 새로 켜요. 저장된 설정은 그대로예요.")
@@ -544,8 +544,17 @@ final class LauncherModel: ObservableObject {
     @Published var engineTarget: String?
     @Published var enginePackageBytes: Double = 0   // 엔진 꾸러미
     @Published var engineRuntimeBytes: Double = 0   // 기본 엔진의 파일을 꺼낼 런타임 압축 (받아 둔 것이 없을 때만)
+    /// 엔진을 바꾸는 중: 받을 파일 확인부터 다 깔 때까지, 시험 엔진의 실험 다시 켜기도. 엔진 받기 화면은 이 값으로 진행을 보여 줘요.
     @Published var engineChanging = false
     @Published var engineError: String?
+    /// 게임이나 넥슨 플러그를 지금 켜면 안 되는 까닭 (nil이면 켜도 돼요). 게임시작, 메뉴 막대, 안전하게 켜기, 넥슨 플러그 켜기가 모두 봐요.
+    /// 엔진을 바꾸거나 런타임을 고치는 중에 켜면 반쯤 바뀐 파일로 켜지거나, 게임시작이 켜기 전에 하는 엔진 맞추기(engine_sync)와 겹쳐요.
+    var startBlockedReason: String? {
+        if engineChanging { return "엔진을 바꾸는 중이에요. 다 바뀐 뒤에 켜 주세요." }
+        if engineTarget != nil { return "엔진 받기 화면이 떠 있어요. 다운로드하거나 취소한 뒤에 켜 주세요." }
+        if busy { return "다른 작업을 하는 중이에요. 끝난 뒤에 켜 주세요." }
+        return nil
+    }
     /// 안전하게 켠 넥슨 플러그의 띠. engine: 설정의 엔진, safeEngine: 그때 깔린 엔진 (live의 safe_engine)
     static func safeSessionText(engine: String, safeEngine: String) -> String {
         let swapped = engine != "default" && safeEngine == "default"
@@ -858,7 +867,7 @@ final class LauncherModel: ObservableObject {
         // 런처를 열면 바로 게임 시작 (설정), 앱을 연 처음 한 번만
         // 응용 프로그램 폴더 밖에서 켜졌으면(옮기기 안내 중) 바로 시작하지 않아요
         let placed = InstallLocation.isInApplications || UserDefaults.standard.bool(forKey: "allowAnyLocation")
-        if !autoPlayed, autoPlay, placed, state == .ready, !running {
+        if !autoPlayed, autoPlay, placed, state == .ready, !running, startBlockedReason == nil {
             autoPlayed = true
             play()
         }
@@ -1181,6 +1190,7 @@ final class LauncherModel: ObservableObject {
     /// 안전하게 켜기: 실험 설정을 이번 한 번만 빼고 엔진도 그 판만 기본 엔진으로, 넥슨 플러그부터 새로 켜요 (azurctl.sh play --safe)
     func playSafe() {
         guard !acting else { return }
+        if let why = startBlockedReason { notice = why; return }
         dismissTrouble()
         acting = true
         Task {
@@ -1421,12 +1431,19 @@ final class LauncherModel: ObservableObject {
     /// 엔진 고르기. 받을 파일이 있으면 엔진 받기 화면을 띄우고(다운로드를 눌러야 받아요), 없으면 바로 바꿔요.
     func pickEngine(_ to: String) {
         guard !busy, !loading, !engineChanging, engineTarget == nil, to != engine else { return }
-        if running {
+        if running || acting {
             notice = "게임과 넥슨 플러그를 모두 끈 뒤에 엔진을 바꿀 수 있어요."
             return
         }
+        // 받을 파일을 확인할 때부터 엔진 바꾸기예요. 그동안 게임시작과 다른 작업을 막아요
+        // (확인이 끝나고 바로 바꿀 때, 그 사이에 누른 게임시작의 엔진 맞추기와 겹치지 않게).
+        busy = true
+        engineChanging = true
         Task {
             let (status, out) = await ctlRun("engine-plan", to, timeout: 120)
+            // 아래는 기다림 없이 이어져서, 풀었다가 changeEngine이 다시 잡는 사이에 다른 일이 끼지 않아요.
+            busy = false
+            engineChanging = false
             guard status == 0 else { errorText = out.trimmingCharacters(in: .whitespacesAndNewlines); return }
             var kv: [String: Double] = [:]
             for word in out.split(whereSeparator: { $0 == " " || $0.isNewline }) {
@@ -1466,8 +1483,9 @@ final class LauncherModel: ObservableObject {
 
     /// 받을 파일 없이 엔진 바꾸기: 전에 쓰던 엔진의 파일을 지우고 새 엔진을 깔아요. 못 바꾸면 스크립트가 원래 엔진으로 되돌려요.
     func changeEngine(_ to: String) {
-        guard !busy else { return }
+        guard !busy, !acting else { return }
         busy = true
+        engineChanging = true
         engine = to
         progress = "\(Self.engineTitle(to)) 엔진으로 바꾸는 중…"
         Task {
@@ -1475,6 +1493,7 @@ final class LauncherModel: ObservableObject {
             let text = Self.engineResult(out)
             if status != 0 { errorText = text } else { errorText = nil; notice = text }
             busy = false
+            engineChanging = false
             progress = ""
             await loadSettings()
         }
@@ -1482,8 +1501,9 @@ final class LauncherModel: ObservableObject {
 
     /// 굳거나 충돌해서 꺼 둔 시험 엔진의 실험을 다시 켜요 (azurctl.sh engine test가 TEST_AUTO_OFF를 지워요).
     func testExperimentOn() {
-        guard !busy, !running else { return }
+        guard !busy, !running, !acting else { return }
         busy = true
+        engineChanging = true
         Task {
             let (status, out) = await ctlRun("engine", "test", timeout: 120)
             if status != 0 { errorText = Self.engineResult(out) } else {
@@ -1492,13 +1512,14 @@ final class LauncherModel: ObservableObject {
                 notice = "시험 엔진의 실험을 다시 켰어요. 다음에 게임을 켤 때부터 적용돼요."
             }
             busy = false
+            engineChanging = false
         }
     }
 
     /// 엔진 받기 화면의 다운로드: 받는 동안 그 화면에 진행을 보여 주고, 다 깔리면 화면을 닫아요.
     func startEngineDownload() {
         guard let to = engineTarget, !engineChanging, !busy else { return }
-        if running {
+        if running || acting {
             engineError = "게임과 넥슨 플러그를 모두 끈 뒤에 다시 눌러 주세요."
             return
         }
@@ -1606,6 +1627,7 @@ final class LauncherModel: ObservableObject {
 
     func launchPlug() {
         guard !acting else { return }
+        if let why = startBlockedReason { notice = why; return }
         acting = true
         Task {
             let (status, out) = await ctlRun("plug", timeout: 120)
@@ -1622,7 +1644,10 @@ final class LauncherModel: ObservableObject {
     /// 감시가 3초 안에 다시 내려서 로그인할 수 없었어요.
     func showPlug() {
         guard !acting else { return }
-        if !plugRunning { launchPlug(); Task { await bringPlugForward() }; return }
+        if !plugRunning {
+            if let why = startBlockedReason { notice = why; return }
+            launchPlug(); Task { await bringPlugForward() }; return
+        }
         acting = true
         Task {
             _ = await ctlRun("show-plug", timeout: 30)
@@ -1641,6 +1666,7 @@ final class LauncherModel: ObservableObject {
     /// 넥슨 플러그를 켜고 로그인되면 바로 게임을 실행해요 (azurctl.sh play).
     func play() {
         guard !acting else { return }
+        if let why = startBlockedReason { notice = why; return }
         acting = true
         Task {
             let (status, out) = await ctlRun("play", timeout: 120)
@@ -1790,6 +1816,17 @@ final class LauncherModel: ObservableObject {
     /// 넥슨 플러그가 꺼져 있으면 켜면서 넘겨요.
     func openPlugURL(_ url: String) {
         Task {
+            // 엔진을 바꾸는 등 런처가 작업 중이면 넥슨 플러그를 켜지 않아요 (startBlockedReason).
+            // 로그인 결과를 버리지 않게 끝날 때까지(30분까지) 기다렸다가 넘겨요.
+            var waited = 0
+            while !plugRunning, startBlockedReason != nil, waited < 1800 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                waited += 1
+            }
+            if !plugRunning, let why = startBlockedReason {
+                errorText = "브라우저 로그인 결과를 넥슨 플러그에 넘기지 못했어요. \(why)"
+                return
+            }
             let (status, out) = await ctlRun("open-url", url, timeout: 120)
             if status != 0 {
                 errorText = "브라우저 로그인 결과를 넥슨 플러그에 넘기지 못했어요.\n"
@@ -2745,7 +2782,7 @@ struct ContentView: View {
                         Button(m.plugRunning ? "넥슨 플러그 보기" : "넥슨 플러그만 열기") {
                             m.showPlug()
                         }
-                        .disabled(m.acting)
+                        .disabled(m.acting || (!m.plugRunning && m.startBlockedReason != nil))
                         Button("종료") { m.stop() }.disabled(m.acting || !(m.running || m.stale))
                         Button("스크린샷") { m.openScreenshots() }
                             .help("게임 중 ⌘⇧9로 게임 화면을 저장해요. 누르면 저장한 폴더를 열어요.")
@@ -2857,6 +2894,9 @@ struct ContentView: View {
         case .ready:
             if m.gameRunning {
                 BigButton(title: "게임 실행 중", enabled: false) {}
+            } else if m.startBlockedReason != nil {
+                // 엔진을 바꾸거나 런처가 다른 작업을 하는 동안에는 켜지 않아요 (startBlockedReason)
+                BigButton(title: m.engineChanging || m.engineTarget != nil ? "엔진 바꾸는 중…" : "작업 중…", enabled: false) {}
             } else if m.stage == "needlogin" {
                 BigButton(title: m.acting ? "여는 중…" : "넥슨 플러그에서 로그인", enabled: !m.acting) { m.showPlug() }
             } else if m.stage != "none" && !m.acting {
@@ -3321,7 +3361,7 @@ struct SettingsPanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(m.busy || m.state != .ready || m.engineChoices.isEmpty || m.running)
+            .disabled(m.busy || m.acting || m.state != .ready || m.engineChoices.isEmpty || m.running)
             if m.busy && m.progress.contains("엔진") {
                 // 받을 파일 없이 바꿀 때도 10초쯤 걸려요 (런타임 압축에서 파일을 꺼내요). 그동안 하는 일을 보여 줘요.
                 HStack(spacing: 6) {
@@ -3330,7 +3370,7 @@ struct SettingsPanel: View {
                 }
             } else if m.engineChoices.isEmpty {
                 engineNote("이 버전에는 지금 런타임에 맞는 다른 엔진이 없어요.")
-            } else if m.running {
+            } else if m.running || m.acting {
                 engineNote("게임과 넥슨 플러그를 모두 끈 뒤에 바꿀 수 있어요.")
             } else if m.engine != m.engineInstalled && !m.busy {
                 engineNote("다음에 게임을 켤 때 \(LauncherModel.engineTitle(m.engine)) 엔진으로 바뀌어요.")
@@ -3339,7 +3379,7 @@ struct SettingsPanel: View {
                 HStack(spacing: 8) {
                     engineNote("시험 엔진의 실험을 켠 채 게임이 굳거나 충돌해서 다음 실행부터 껐어요. 기록 폴더의 hang·crash 파일을 이슈에 붙여 주시면 원인을 찾을게요.")
                     PanelButton(title: "다시 켜기") { m.testExperimentOn() }
-                        .disabled(m.busy || m.running)
+                        .disabled(m.busy || m.running || m.acting)
                 }
             }
             if recommendLite && m.engine != "lite" {
@@ -3777,11 +3817,11 @@ struct MenuBarContent: View {
         if let t = m.playTimeLine { Text("플레이 시간 · \(t)") }
         Divider()
         Button("게임 바로 시작") { m.play() }
-            .disabled(m.acting || m.gameRunning || m.state != .ready)
+            .disabled(m.acting || m.gameRunning || m.state != .ready || m.startBlockedReason != nil)
         Button(m.plugRunning ? "넥슨 플러그 앞으로" : "넥슨 플러그만 실행") {
             m.showPlug()
         }
-        .disabled(m.acting || m.state != .ready)
+        .disabled(m.acting || m.state != .ready || (!m.plugRunning && m.startBlockedReason != nil))
         Button("스크린샷 (⌘⇧9)") { m.takeScreenshot() }
             .disabled(!m.gameRunning)
         Button("게임 강제 종료 (⌃⌥⌘G)") { m.forceQuitGame() }
