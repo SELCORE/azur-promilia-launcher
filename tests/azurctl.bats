@@ -746,6 +746,173 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   cmp "$TMP/other-orig.bin" "$TMP/other.bin"
 }
 
+@test "scrub-home.py: 임시 폴더 이름에 든 홈 폴더 경로(/를 -로 적은 것)도 바꾸고, 폴더를 주면 그 안의 파일을 모두 봐요" {
+  local tool="$BATS_TEST_DIRNAME/../runtime/scrub-home.py" d="$TMP/rt"
+  mkdir -p "$d/lib/sub"
+  printf 'MZ\0/private/tmp/tool-501/-Users-somebody1-Library-Application-Support-Tool/s1/scratchpad/wine-src/dlls/a.c\0[/private/tmp/tool-501/-Users-somebody1-Library/x.h\0/Users/somebody1/b.o\0' > "$d/lib/sub/mod.dll"
+  printf 'no paths here\n' > "$d/lib/plain.txt"
+  cp -R "$d" "$TMP/rt-orig"
+  touch -t 202501020304.05 "$d/lib/sub/mod.dll"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 files, 1 changed, 3 home paths replaced, 0 signed again, 0 need a look"* ]] || false
+  grep -a -q '/private/tmp/tool-501/-Users-azurbuild-Library-Application-Support-Tool/s1/scratchpad/wine-src/dlls/a.c' "$d/lib/sub/mod.dll"
+  run grep -r -a -q somebody1 "$d"
+  [ "$status" -ne 0 ]
+  # 길이와 다른 바이트는 그대로예요 (세 군데 × 여덟 글자). 파일 시각도 그대로라서 다시 묶어도 바뀐 파일만 달라져요
+  [ "$(cmp -l "$TMP/rt-orig/lib/sub/mod.dll" "$d/lib/sub/mod.dll" | wc -l | tr -d ' ')" = 24 ]
+  [ "$(stat -f %Sm -t %Y%m%d%H%M.%S "$d/lib/sub/mod.dll")" = 202501020304.05 ]
+  cmp "$TMP/rt-orig/lib/plain.txt" "$d/lib/plain.txt"
+  # 다른 계정의 폴더(somebody12)나 이름 한가운데에 든 것은 그 모양이 아니라서 바꾸지 않고, 남았다고 알리며 1로 끝나요.
+  # 링크가 가리키는 곳과 파일 이름에 든 것도 알려요 (바꾸지는 않아요).
+  printf -- '-Users-somebody12-Library\0x-Users-somebody1-Library\0' > "$d/lib/other.bin"
+  cp "$d/lib/other.bin" "$TMP/other-orig.bin"
+  ln -s /Users/somebody1/elsewhere "$d/lib/link"
+  : > "$d/lib/notes-somebody1.txt"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$d"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"other.bin: 0 home paths replaced, 2 other mentions"* ]] || false
+  [[ "$output" == *"link: the folder name is in the link's target"* ]] || false
+  [[ "$output" == *"notes-somebody1.txt: the folder name is in this name"* ]] || false
+  [[ "$output" == *"4 files, 0 changed, 0 home paths replaced, 0 signed again, 3 need a look"* ]] || false
+  cmp "$TMP/other-orig.bin" "$d/lib/other.bin"
+}
+
+@test "scrub-home.py --sign: 바뀐 파일의 코드 서명을 다시 만들어요 (서명이 없던 파일은 그대로 둬요)" {
+  command -v clang >/dev/null && command -v codesign >/dev/null || skip "clang이나 codesign이 없어요"
+  local tool="$BATS_TEST_DIRNAME/../runtime/scrub-home.py" d="$TMP/libs"
+  mkdir -p "$d"
+  printf 'const char *where(void) { return "/Users/somebody1/azur-runtime-build/x.c"; }\n' > "$TMP/lib.c"
+  # x86_64로 링크하면 서명이 붙지 않아요 (런타임의 Wine 모듈과 같아요). 서명은 따로 붙여요 (런타임의 lib/*.dylib과 같아요).
+  clang -arch x86_64 -dynamiclib -o "$d/unsigned.dylib" "$TMP/lib.c" 2>/dev/null || skip "x86_64 라이브러리를 만들 수 없어요"
+  cp "$d/unsigned.dylib" "$d/signed.dylib"
+  codesign --force --sign - "$d/signed.dylib"
+  cp "$d/signed.dylib" "$TMP/left.dylib"
+  # --sign 없이: 경로는 바꾸지만 서명은 안 맞는 채로 두고, 다시 서명하라고 알려요
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$TMP/left.dylib"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *": 1 home paths replaced, 0 other mentions of the folder name left, its code signature has to be made again"* ]] || false
+  run codesign -v "$TMP/left.dylib"
+  [ "$status" -ne 0 ]
+  # --sign: 서명이 있던 파일만 다시 서명해요
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" --sign "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 files, 2 changed, 2 home paths replaced, 1 signed again, 0 need a look"* ]] || false
+  codesign -v "$d/signed.dylib"
+  run codesign -d "$d/unsigned.dylib"
+  [ "$status" -ne 0 ]
+  run grep -a -q somebody1 "$d/signed.dylib" "$d/unsigned.dylib"
+  [ "$status" -ne 0 ]
+}
+
+# 가짜 런타임 폴더를 build-runtime.sh의 작업 폴더에 만들어요: fake_built_runtime <WORK>
+# 파일 하나에 빌드한 맥의 경로가 두 모양으로 들어 있고, 확장 속성에도 들어 있어요.
+fake_built_runtime() {
+  mkdir -p "$1/dist/wine/bin" "$1/dist/wine/lib/wine/x86_64-windows" "$1/dist/wine/share/wine"
+  printf '#!/bin/sh\necho wine-fake\n' > "$1/dist/wine/bin/wine"
+  chmod +x "$1/dist/wine/bin/wine"
+  printf 'MZ\0/Users/somebody1/azur-runtime-build/wine-src/dlls/a.c\0/private/tmp/t/-Users-somebody1-Library-X/s/a.h\0' \
+    > "$1/dist/wine/lib/wine/x86_64-windows/a.dll"
+  printf 'same in every package\n' > "$1/dist/wine/share/wine/wine.inf"
+  xattr -w com.example.built-in /Users/somebody1/azur-runtime-build "$1/dist/wine/bin/wine"
+}
+# 압축 안의 머리말을 한 줄로: 소유자·그룹 이름 목록, "._" 파일 수, 확장 속성이 든 머리말 수
+tar_headers() {
+  python3 -I -c 'import sys, tarfile
+ms = tarfile.open(sys.argv[1]).getmembers()
+print(sorted({(m.uname, m.gname) for m in ms}), sum(m.name.split("/")[-1].startswith("._") for m in ms),
+      sum(1 for m in ms for k in m.pax_headers if "xattr" in k))' "$1"
+}
+
+@test "build-runtime.sh package: 꾸러미에 빌드한 맥의 경로, 소유자 이름, macOS 메타데이터가 들어가지 않아요" {
+  local script="$BATS_TEST_DIRNAME/../runtime/build-runtime.sh" w="$TMP/work"
+  local tgz="$w/out/azur-runtime-cx26.3.0-dxmt0.80-p99.tar.xz"
+  [[ "$w" != *" "* ]] || skip "임시 폴더 경로에 공백이 있어요"
+  fake_built_runtime "$w"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p99 VARIANT= KEEP_BUILD_PATHS= bash "$script" package
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"4 files, 1 changed, 2 home paths replaced"* ]] || false
+  # 압축을 푼 바이트 어디에도 그 이름이 없어요: 파일 내용, tar 머리말, 확장 속성
+  [ "$(xz -dc "$tgz" | LC_ALL=C grep -a -c somebody1)" = 0 ]
+  [ "$(tar_headers "$tgz")" = "[('', '')] 0 0" ]
+  mkdir "$TMP/x" && tar -xJf "$tgz" -C "$TMP/x"
+  grep -a -q '/Users/azurbuild/azur-runtime-build/wine-src/dlls/a.c' "$TMP/x/wine/lib/wine/x86_64-windows/a.dll"
+  grep -a -q '/private/tmp/t/-Users-azurbuild-Library-X/s/a.h' "$TMP/x/wine/lib/wine/x86_64-windows/a.dll"
+  [ -x "$TMP/x/wine/bin/wine" ]
+  grep -q 'revision p99' "$TMP/x/wine/SOURCES.txt"
+  (cd "$w/out" && shasum -a 256 -c "$(basename "$tgz").sha256")
+  # 이름이 다른 모양으로 남으면 묶지 않아요. 전에 묶은 압축도 남겨 두지 않아요 (그걸 결과로 잘못 알지 않게).
+  printf 'built by somebody1\n' > "$w/dist/wine/share/wine/note.txt"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p99 VARIANT= KEEP_BUILD_PATHS= bash "$script" package
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"note.txt: 0 home paths replaced, 1 other mentions"* ]] || false
+  [[ "$output" == *"nothing packed"* ]] || false
+  [ ! -e "$tgz" ] && [ ! -e "$tgz.sha256" ]
+  # KEEP_BUILD_PATHS=1 (GitHub의 러너): 파일은 빌드한 그대로 묶어요. 소유자 이름과 메타데이터는 이때도 안 들어가요.
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p99 VARIANT= KEEP_BUILD_PATHS=1 bash "$script" package
+  [ "$status" -eq 0 ]
+  [ "$(tar_headers "$tgz")" = "[('', '')] 0 0" ]
+  [ "$(xz -dc "$tgz" | LC_ALL=C grep -a -c 'built by somebody1')" = 1 ]
+}
+
+@test "build-runtime.sh repack-clean: 예전에 묶은 런타임을 파일은 그대로 두고 경로와 소유자 이름만 빼서 다시 묶어요" {
+  local script="$BATS_TEST_DIRNAME/../runtime/build-runtime.sh" w="$TMP/work" old="$TMP/old"
+  local tgz="$w/out/azur-runtime-cx26.3.0-dxmt0.80-p98.tar.xz"
+  [[ "$w" != *" "* ]] || skip "임시 폴더 경로에 공백이 있어요"
+  fake_built_runtime "$old"
+  printf 'old sources\n' > "$old/dist/wine/SOURCES.txt"
+  tar -cJf "$TMP/old.tar.xz" -C "$old/dist" wine   # 예전 방식: 소유자 이름과 "._" 파일이 들어가요
+  [ "$(tar_headers "$TMP/old.tar.xz")" != "[('', '')] 0 0" ]
+  mkdir -p "$w"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p98 VARIANT= KEEP_BUILD_PATHS= bash "$script" repack-clean "$TMP/old.tar.xz"
+  [ "$status" -eq 0 ]
+  [ "$(xz -dc "$tgz" | LC_ALL=C grep -a -c somebody1)" = 0 ]
+  [ "$(tar_headers "$tgz")" = "[('', '')] 0 0" ]
+  mkdir "$TMP/x" && tar -xJf "$tgz" -C "$TMP/x"
+  # 파일 목록이 같고, 경로가 없던 파일은 바이트까지 같아요. 바뀐 파일은 이름 글자만 달라요 (두 군데 × 여덟 글자)
+  [ "$(cd "$TMP/x" && find wine | sort)" = "$(cd "$old/dist" && find wine | sort)" ]
+  cmp "$old/dist/wine/bin/wine" "$TMP/x/wine/bin/wine"
+  cmp "$old/dist/wine/share/wine/wine.inf" "$TMP/x/wine/share/wine/wine.inf"
+  [ "$(cmp -l "$old/dist/wine/lib/wine/x86_64-windows/a.dll" "$TMP/x/wine/lib/wine/x86_64-windows/a.dll" | wc -l | tr -d ' ')" = 16 ]
+  grep -q 'revision p98' "$TMP/x/wine/SOURCES.txt"
+  run env WORK="$w" bash "$script" repack-clean
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"usage: repack-clean"* ]] || false
+}
+
+@test "build-runtime.sh overlay: 엔진 꾸러미에 바꿔 넣는 파일도 빌드한 맥의 경로를 빼고 묶어요" {
+  local script="$BATS_TEST_DIRNAME/../runtime/build-runtime.sh" w="$TMP/work"
+  local tgz="$w/out/azur-engine-overlay-p97-test.tar.xz" so="dxmt/x86_64-unix/winemetal.so"
+  [[ "$w" != *" "* ]] || skip "임시 폴더 경로에 공백이 있어요"
+  fake_built_runtime "$TMP/b"   # 기본 런타임: 꾸러미에 넣지 않는 파일(a.dll)에는 경로가 그대로 있어요
+  mkdir -p "$TMP/b/dist/wine/lib/wine/x86_64-unix" "$w/dxmt-install/x86_64-unix"
+  echo metal > "$TMP/b/dist/wine/lib/wine/x86_64-unix/winemetal.so"
+  tar -cJf "$TMP/base.tar.xz" -C "$TMP/b/dist" wine
+  printf 'metal\0/Users/somebody1/azur-runtime-build/dxmt/llvm/x.cpp\0' > "$w/dxmt-install/x86_64-unix/winemetal.so"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p97 VARIANT=test KEEP_BUILD_PATHS= bash "$script" overlay "$TMP/base.tar.xz" "$so"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"winemetal.so: 1 home paths replaced, 0 other mentions"* ]] || false
+  [ "$(xz -dc "$tgz" | LC_ALL=C grep -a -c somebody1)" = 0 ]
+  [ "$(tar_headers "$tgz")" = "[('', '')] 0 0" ]
+  [ "$(tar -tJf "$tgz" | LC_ALL=C sort | tr '\n' ' ')" = "wine/SOURCES.txt wine/lib/wine/x86_64-unix/winemetal.so wine/share/wine/azur-engine.env " ]
+  mkdir "$TMP/x" && tar -xJf "$tgz" -C "$TMP/x"
+  grep -a -q '/Users/azurbuild/azur-runtime-build/dxmt/llvm/x.cpp' "$TMP/x/wine/lib/wine/x86_64-unix/winemetal.so"
+  (cd "$w/out" && shasum -a 256 -c "$(basename "$tgz").sha256")
+  # 빌드해 둔 파일(dxmt-install)은 그대로예요. 바꾸는 것은 꾸러미에 넣을 사본이에요
+  grep -a -q '/Users/somebody1/azur-runtime-build/dxmt/llvm/x.cpp' "$w/dxmt-install/x86_64-unix/winemetal.so"
+  # 이름이 다른 모양으로 남으면 묶지 않고, 전에 묶은 꾸러미도 남겨 두지 않아요
+  printf 'metal\0built by somebody1\0' > "$w/dxmt-install/x86_64-unix/winemetal.so"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p97 VARIANT=test KEEP_BUILD_PATHS= bash "$script" overlay "$TMP/base.tar.xz" "$so"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"nothing packed"* ]] || false
+  [ ! -e "$tgz" ] && [ ! -e "$tgz.sha256" ]
+  # 바꿔 넣는 파일이 없는 꾸러미(기본값 파일과 SOURCES.txt만)도 소유자 이름 없이 묶어요
+  run env AZUR_SCRUB_HOME=/Users/somebody1 WORK="$w" PATCH_REV=p97 VARIANT=test KEEP_BUILD_PATHS= bash "$script" overlay "$TMP/base.tar.xz"
+  [ "$status" -eq 0 ]
+  [ "$(tar -tJf "$tgz" | LC_ALL=C sort | tr '\n' ' ')" = "wine/SOURCES.txt wine/share/wine/azur-engine.env " ]
+  [ "$(tar_headers "$tgz")" = "[('', '')] 0 0" ]
+}
+
 @test "감시는 백그라운드 우선순위로 내려가고(효율 코어), Wine을 띄울 때는 되돌려요" {
   command -v taskpolicy >/dev/null || skip "taskpolicy가 없어요"
   run lib eval 'ps -o pri= -p $$ | tr -d " "; bg_self; ps -o pri= -p $$ | tr -d " "; sh -c "ps -o pri= -p \$\$" | tr -d " "; ( fg_self; sh -c "ps -o pri= -p \$\$" | tr -d " " ); ps -o pri= -p $$ | tr -d " "'

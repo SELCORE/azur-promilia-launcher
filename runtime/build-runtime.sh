@@ -21,7 +21,10 @@
 #           When the standard runtime has every switch, name no files: the package is the defaults file.
 #           On top of p13 the low-spec engine needs dxmt-apply.py 11, which p13 was built without:
 #           run 'dxmt' and name dxmt/x86_64-unix/winemetal.so dxmt/x86_64-windows/d3d11.dll)
+#        PATCH_REV=<new revision> runtime/build-runtime.sh repack-clean <runtime .tar.xz>
+#          (the same files packed again without what a package must not carry: see scrub_build_paths, pack_tar)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
+#        KEEP_BUILD_PATHS=1: pack the files as they were built (see scrub_build_paths)
 #        VARIANT (default none): another engine from the same binaries. The package gets
 #        share/wine/azur-engine.env (runtime/patches/apply.py 12) and "-<variant>" at the end of its name.
 #          lite  low-spec engine: fewer controller reports, texture uploads sent every 16 MB
@@ -351,6 +354,19 @@ cmd_repack_files() {
   fi
 }
 
+# Pack an existing runtime again with no file replaced. What changes is what cmd_package takes out
+# (scrub_build_paths, pack_tar) and SOURCES.txt, which names the new revision: give it as PATCH_REV.
+# The programs are the same byte for byte apart from the replaced folder name and, in lib/*.dylib, the
+# code signature made again for it.
+cmd_repack_clean() {
+  local base="${1:?usage: repack-clean <runtime .tar.xz>}"
+  say "Unpacking $base"
+  rm -rf "$WORK/dist"; mkdir -p "$WORK/dist"
+  tar -xJf "$base" -C "$WORK/dist"
+  [ -x "$DIST/bin/wine" ] || die "no wine/ in $base"
+  cmd_package
+}
+
 # overlay <runtime .tar.xz> [<file>...]: like repack-files, but packs only what differs from that
 # runtime (the replaced files, share/wine/azur-engine.env and SOURCES.txt). The launcher's engine
 # picker puts these on top of the standard runtime. Packing again changes the checksum (file times).
@@ -361,13 +377,34 @@ cmd_overlay() { OVERLAY_ONLY=1 cmd_repack_files "$@"; }
 pack_overlay() { # <path under dist>...
   local name="azur-engine-overlay-${PATCH_REV}-${VARIANT}" out="$WORK/out"
   mkdir -p "$out"
+  rm -f "$out/$name.tar.xz" "$out/$name.tar.xz.sha256"   # an archive of an earlier run must not stay if this one stops
+  [ $# -eq 0 ] || (cd "$WORK/dist" && scrub_build_paths "$@")
   say "Packing $name.tar.xz"
-  # No owner names and no macOS metadata (AppleDouble files, extended attributes) in the archive: it should
-  # not show where it was packed.
-  (cd "$WORK/dist" && COPYFILE_DISABLE=1 tar --numeric-owner --no-xattrs -cJf "$out/$name.tar.xz" "$@" \
-     wine/share/wine/azur-engine.env wine/SOURCES.txt)
+  pack_tar "$out/$name.tar.xz" "$@" wine/share/wine/azur-engine.env wine/SOURCES.txt
   (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
   ls -la "$out/$name.tar.xz"; cat "$out/$name.tar.xz.sha256"
+}
+
+# What is built on your own Mac carries its paths: the debug information of Wine's modules, the __FILE__
+# strings of the LLVM in winemetal.so, the "from <path>" line of the headers widl writes. Under a home
+# folder those paths name the account. scrub-home.py puts another name of the same length there, so
+# nothing else in a file changes, and signs again the files whose signature that breaks (lib/*.dylib).
+# It fails when the name is left in any other spelling, and then nothing is packed.
+# KEEP_BUILD_PATHS=1 skips this: on GitHub's runners (they build in /Users/runner, a word the check for
+# what is left also finds in other places) or to debug a build of your own with its real source paths.
+scrub_build_paths() { # <file or folder>...
+  if [ -n "${KEEP_BUILD_PATHS:-}" ]; then echo "KEEP_BUILD_PATHS is set: build paths stay in the files"; return 0; fi
+  say "Replacing build-machine paths"
+  python3 -I "$HERE/scrub-home.py" --sign "$@" \
+    || die "the home folder's name is left in the files named above (or one could not be signed again): nothing packed"
+}
+
+# No owner names and no macOS metadata (AppleDouble files, extended attributes) in the archive: it should
+# not show where it was packed. Up to p13 every header of the runtime archive named the owner, and every
+# file came with a second "._" member.
+pack_tar() { # <archive> <path under dist>...
+  local archive="$1"; shift
+  (cd "$WORK/dist" && COPYFILE_DISABLE=1 tar --numeric-owner --no-xattrs -cJf "$archive" "$@")
 }
 
 # The other engines are the same build with other defaults (runtime/patches/apply.py 12).
@@ -412,10 +449,12 @@ cmd_package() {
   [ -x "$DIST/bin/wine" ] || die "run build first"
   local name="azur-runtime-cx${CX_VER}-dxmt${DXMT_VER#v}-${PATCH_REV}${VARIANT:+-$VARIANT}" out="$WORK/out"
   mkdir -p "$out"
+  rm -f "$out/$name.tar.xz" "$out/$name.tar.xz.sha256"   # an archive of an earlier run must not stay if this one stops
   write_engine_defaults
   write_sources
+  scrub_build_paths "$DIST"
   say "Packing $name.tar.xz"
-  (cd "$WORK/dist" && tar -cJf "$out/$name.tar.xz" wine)
+  pack_tar "$out/$name.tar.xz" wine
   (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
   ls -la "$out"; cat "$out/$name.tar.xz.sha256"
 }
@@ -443,6 +482,7 @@ case "${1:-all}" in
   bundle) cmd_bundle ;; package) cmd_package ;; dxmt) cmd_dxmt ;; repack) shift; cmd_repack "$@" ;;
   repack-server) shift; cmd_repack_server "$@" ;;
   repack-files) shift; cmd_repack_files "$@" ;;
+  repack-clean) shift; cmd_repack_clean "$@" ;;
   overlay) shift; cmd_overlay "$@" ;;
   all) cmd_deps; cmd_fetch; cmd_configure; cmd_build; cmd_dxmt; cmd_bundle; cmd_package ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 1 ;;

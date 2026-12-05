@@ -33,7 +33,7 @@ jobs:
         run: bats tests/
 
       - name: Python syntax
-        run: python3 -m py_compile extract_zip.py rename_font.py runtime/patches/apply.py runtime/patches/dxmt-apply.py
+        run: python3 -m py_compile extract_zip.py rename_font.py runtime/patches/apply.py runtime/patches/dxmt-apply.py runtime/scrub-home.py
 
       - name: Build the app
         run: |
