@@ -358,8 +358,8 @@ ENGINE_NAMES="lite test dxmt d3dmetal"
 # 저사양 꾸러미 p14-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와 d3d11.dll이
 # 들어 있어요. 기본 런타임 p13은 그 패치 없이 빌드한 것이라서요 (기본 런타임을 그 패치로 다시 빌드하면 다시 2KB가 돼요).
 ENGINE_LITE_REV="p14-lite"
-ENGINE_LITE_SHA256="4bd9d510e66a35865b7a8a0b4463663a899024a9b3f0cd941bd6a074be53bd31"
-ENGINE_LITE_BYTES=9589956
+ENGINE_LITE_SHA256="eea7edd37a0bded549b9423f05ad1deeeeceefae89d0a7a3e7e6edeab9117e3a"
+ENGINE_LITE_BYTES=9586220
 ENGINE_TEST_REV="p13-test"
 ENGINE_TEST_SHA256="0dd7ced52191c8150c68938a5f2e820c4822040693be9f327ecedf82e37e898f"
 ENGINE_TEST_BYTES=1372

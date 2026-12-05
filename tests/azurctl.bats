@@ -720,6 +720,32 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   grep -qx "DXMT_HIDDEN_FPS=0" <<< "$output"
 }
 
+@test "scrub-home.py: 직접 빌드한 파일의 홈 폴더 경로를 같은 길이로 바꾸고, 이름이 다른 데 남으면 1로 끝나요" {
+  local tool="$BATS_TEST_DIRNAME/../runtime/scrub-home.py"
+  printf 'abc\0/Users/somebody1/azur-runtime-build/llvm/x.cpp\0mid "/Users/somebody1"\0end' > "$TMP/lib.bin"
+  cp "$TMP/lib.bin" "$TMP/orig.bin"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$TMP/lib.bin"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *": 2 home paths replaced, 0 other mentions"* ]] || false
+  [ "$(wc -c < "$TMP/lib.bin")" = "$(wc -c < "$TMP/orig.bin")" ]
+  grep -a -q '/Users/azurbuild/azur-runtime-build/llvm/x.cpp' "$TMP/lib.bin"
+  run grep -a -q somebody1 "$TMP/lib.bin"
+  [ "$status" -ne 0 ]
+  # 바뀐 것은 이름 두 군데뿐이에요 (somebody1 → azurbuild: 아홉 글자 가운데 여덟 글자가 달라요)
+  [ "$(cmp -l "$TMP/orig.bin" "$TMP/lib.bin" | wc -l | tr -d ' ')" = 16 ]
+  # 다시 돌려도 그대로예요
+  cp "$TMP/lib.bin" "$TMP/once.bin"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$TMP/lib.bin"
+  [ "$status" -eq 0 ]
+  cmp "$TMP/once.bin" "$TMP/lib.bin"
+  # 홈 폴더 경로가 아닌 곳에 이름이 있으면 그 파일은 그대로 두고 1로 끝나요 (다른 계정의 폴더 somebody12 도 안 건드려요)
+  printf 'built by somebody1\0/Users/somebody12/keep\0' > "$TMP/other.bin"
+  cp "$TMP/other.bin" "$TMP/other-orig.bin"
+  run env AZUR_SCRUB_HOME=/Users/somebody1 python3 -I "$tool" "$TMP/other.bin"
+  [ "$status" -eq 1 ]
+  cmp "$TMP/other-orig.bin" "$TMP/other.bin"
+}
+
 @test "감시는 백그라운드 우선순위로 내려가고(효율 코어), Wine을 띄울 때는 되돌려요" {
   command -v taskpolicy >/dev/null || skip "taskpolicy가 없어요"
   run lib eval 'ps -o pri= -p $$ | tr -d " "; bg_self; ps -o pri= -p $$ | tr -d " "; sh -c "ps -o pri= -p \$\$" | tr -d " "; ( fg_self; sh -c "ps -o pri= -p \$\$" | tr -d " " ); ps -o pri= -p $$ | tr -d " "'

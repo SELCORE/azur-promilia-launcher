@@ -362,7 +362,10 @@ pack_overlay() { # <path under dist>...
   local name="azur-engine-overlay-${PATCH_REV}-${VARIANT}" out="$WORK/out"
   mkdir -p "$out"
   say "Packing $name.tar.xz"
-  (cd "$WORK/dist" && tar -cJf "$out/$name.tar.xz" "$@" wine/share/wine/azur-engine.env wine/SOURCES.txt)
+  # No owner names and no macOS metadata (AppleDouble files, extended attributes) in the archive: it should
+  # not show where it was packed.
+  (cd "$WORK/dist" && COPYFILE_DISABLE=1 tar --numeric-owner --no-xattrs -cJf "$out/$name.tar.xz" "$@" \
+     wine/share/wine/azur-engine.env wine/SOURCES.txt)
   (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
   ls -la "$out/$name.tar.xz"; cat "$out/$name.tar.xz.sha256"
 }
