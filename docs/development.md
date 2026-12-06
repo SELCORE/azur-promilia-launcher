@@ -24,6 +24,8 @@ bats tests/
 
 ## 런타임 직접 빌드하기
 
+기본 엔진과 저사양 엔진의 구성, 스위치, 고치는 법은 [engines.md](engines.md)에 따로 적어 뒀어요.
+
 GitHub Actions의 **build-runtime** 워크플로를 실행하면 Wine + DXMT 런타임이 만들어져요. 맥에서 직접 빌드하려면 이렇게 하세요.
 
 ```bash
