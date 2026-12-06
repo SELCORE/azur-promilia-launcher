@@ -30,14 +30,15 @@
 #          lite  low-spec engine: fewer controller reports, texture uploads sent every 16 MB
 #                (dxmt-apply.py 10, in the standard d3d11.dll from p13), device reads without the memory
 #                lock, display description cache, fewer frames while the game window cannot be seen
-#                (dxmt-apply.py 11, in winemetal.so and d3d11.dll)
+#                (dxmt-apply.py 11, in winemetal.so and d3d11.dll), initializations that DXMT would skip
+#                made again (dxmt-apply.py 12, in d3d11.dll)
 #          test  test engine: the next experiments (p13: QueryPerformanceCounter without a system call)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p14}"   # bump when runtime/patches changes (p14: dxmt-apply.py 11; the standard runtime is p13r2: p13 packed again)
+PATCH_REV="${PATCH_REV:-p15}"   # bump when runtime/patches changes (p15: dxmt-apply.py 12; the standard runtime is p13r2: p13 packed again)
 VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -430,6 +431,10 @@ DXMT_STAGING_CAP_MB=16
 # second from one second on, 15 a second from one minute on. macOS does not slow such a window, and the
 # frame cap is not kept for it either (dxmt-apply.py 11). The launcher sets 0 after a hang with it.
 DXMT_HIDDEN_FPS=15
+# A texture or buffer initialization that DXMT could not queue at once (command heap full, zero buffer
+# grown, no upload block) is made again instead of being skipped, and an upload that failed on the GPU
+# is named in the d3d11 log (dxmt-apply.py 12). The launcher sets 0 after a hang with it.
+DXMT_INIT_GUARD=1
 EOF
       ;;
     test) cat > "$f" <<'EOF'

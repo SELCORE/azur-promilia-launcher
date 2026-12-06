@@ -473,9 +473,14 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   fake_engine_home
   local w="$AZUR_HOME/wine" so="lib/wine/x86_64-unix/winemetal.so"
   cp "$w/.azur-manifest" "$TMP/manifest.before"
+  # 굳어서 꺼 둔 기록은 저사양 엔진을 새로 깔면 지워져요 (다시 켜져요)
+  touch "$AZUR_HOME/.staging-cap-auto-off" "$AZUR_HOME/.hidden-fps-auto-off" "$AZUR_HOME/.init-guard-auto-off"
   run az_fake cmd_engine lite
   [ "$status" -eq 0 ]
   [[ "$output" == *"저사양 엔진"*"파일 2개"* ]] || false
+  [ ! -e "$AZUR_HOME/.staging-cap-auto-off" ]
+  [ ! -e "$AZUR_HOME/.hidden-fps-auto-off" ]
+  [ ! -e "$AZUR_HOME/.init-guard-auto-off" ]
   [ "$(cat "$w/$so")" = "lite-metal" ]
   [ -f "$w/share/wine/azur-engine.env" ]
   [ "$("$AZ" get engine)" = "lite" ]
@@ -758,6 +763,26 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [ "$(lib hidden_fps_state)" = engine ]
   AZUR_SAFE=1 run launch_env
   grep -qx "DXMT_HIDDEN_FPS=0" <<< "$output"
+}
+
+@test "저사양 엔진: 빠진 초기화 다시 하기는 굳어서 꺼 둔 기록이 있거나 안전하게 켤 때만 0을 넘겨요 (직접 정한 값이 이겨요)" {
+  env_wine
+  unset DXMT_INIT_GUARD
+  echo "lite $(lib eval 'echo "$ENGINE_LITE_REV"')" > "$AZUR_HOME/wine/.azur-engine"
+  run launch_env
+  [[ "$output" != *"DXMT_INIT_GUARD="* ]] || false      # 평소: 엔진의 기본값 파일(1)에 맡겨요
+  echo "2026-12-07 00:00:00 hang-x.txt" > "$AZUR_HOME/.init-guard-auto-off"
+  run launch_env
+  grep -qx "DXMT_INIT_GUARD=0" <<< "$output"
+  DXMT_INIT_GUARD=1 run launch_env
+  grep -qx "DXMT_INIT_GUARD=1" <<< "$output"
+  [ "$(lib init_guard_state)" = auto-off ]
+  rm -f "$AZUR_HOME/.init-guard-auto-off"
+  [ "$(lib init_guard_state)" = engine ]
+  DXMT_INIT_GUARD=0 run lib init_guard_state
+  [ "$output" = 0 ]
+  AZUR_SAFE=1 run launch_env
+  grep -qx "DXMT_INIT_GUARD=0" <<< "$output"
 }
 
 @test "scrub-home.py: 직접 빌드한 파일의 홈 폴더 경로를 같은 길이로 바꾸고, 이름이 다른 데 남으면 1로 끝나요" {
@@ -1340,11 +1365,14 @@ stall_script() {
   local L="$AZUR_HOME/logs/stalls.log"
   grep -q '멈춤? 게임 기록이 43초째 그대로고 CPU도 0%예요, 안 보여서 낮춘 프레임은 16초 전까지 나왔어요' "$L"
   [ "$(grep -c '굳었어요. 진단: hang-test.txt' "$L")" = 1 ]
-  # 저사양 엔진의 두 스위치를 다음 실행부터 꺼요
+  # 저사양 엔진의 세 스위치를 다음 실행부터 꺼요
   grep -q '저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서' "$L"
   grep -q '저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서' "$L"
+  grep -q '저사양 엔진의 빠진 초기화 다시 하기를 켠 채 굳어서' "$L"
   [ -s "$AZUR_HOME/.staging-cap-auto-off" ]
   [ -s "$AZUR_HOME/.hidden-fps-auto-off" ]
+  [ -s "$AZUR_HOME/.init-guard-auto-off" ]
+  grep -q '빠진 초기화 다시 하기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요' "$AZUR_HOME/logs/hang-test.txt"
   grep -q '안 보일 때 프레임 낮추기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요' "$AZUR_HOME/logs/hang-test.txt"
 }
 

@@ -342,6 +342,18 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 #                    않고 프레임 상한도 그때는 안 들어서, 시험 창(60Hz, 상한 60)이 가려지면 60 → 120 FPS로 오히려 올랐어요.
 #                    낮춘 동안은 DXMT가 HIDDEN_BEAT 파일을 1초마다 건드려서 감시가 굳은 게임과 구별해요 (stall_tick).
 #                    켠 채 게임이 굳으면 감시가 다음 실행부터 꺼요(HIDDEN_AUTO_OFF).
+#                  + 빠진 초기화 다시 하기 (DXMT 12번 패치, DXMT_INIT_GUARD=1): DXMT는 텍스처나 버퍼를 처음 채울 자리를
+#                    못 잡으면 밀린 일을 GPU로 보낸 뒤 그 채우기를 건너뛰어요 (명령 힙 1MB가 찼을 때, 0으로 채울 버퍼를
+#                    키울 때, Metal이 업로드 블록이나 그 버퍼를 안 줬을 때). 켜면 건너뛰지 않고 두 번까지 다시 해요.
+#                    시험 프로그램에서 BC7 256x256 텍스처 3,000개를 한 프레임에 만들면 되읽은 387,000줄 가운데 5줄이
+#                    틀렸는데 0줄이 됐어요 (16MB씩 나눠 보내면 명령 힙이 차기 전에 보내서 그 시험은 원래도 안 틀려요).
+#                    Metal이 업로드 블록을 한 번 안 주면 원본은 그 빈 블록을 링에 둔 채 계속 돌려 써서 그 뒤 업로드가
+#                    되풀이해서 빠져요: 시험용으로 블록 하나를 거절시키면 라운드마다 65,600줄 가운데 약 6,000줄, 16MB
+#                    상한에서는 약 23,000줄이 틀렸고, 켜면 0줄이에요 (빈 블록은 링에서 빼고, 보낸 묶음을 2초까지 기다려
+#                    끝난 블록을 다시 써요). 진짜 맥에서 Metal이 블록을 거절하는 일이 있는지는 아직 몰라요.
+#                    GPU에서 실패한 업로드는 d3d11 기록에 "azur init-guard: upload N failed"로 남겨요 (원래는 안 남아요).
+#                    실제 게임에서 화면이 달라지는지는 아직 못 봤어요. 켠 채 게임이 굳으면 감시가 다음 실행부터
+#                    꺼요(INIT_GUARD_AUTO_OFF).
 #                  + 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기, 화면 색 정보를 2초 동안 기억하기.
 #                  M5 Pro 실제 게임에서 재니(DualSense 연결, 그때는 초당 100번 제한, 같은 자리 3분씩, 2026-12-03)
 #                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고,
@@ -356,11 +368,12 @@ runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-run
 ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
 ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13r2-engines"
 ENGINE_NAMES="lite test dxmt d3dmetal"
-# 저사양 꾸러미 p14-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와 d3d11.dll이
-# 들어 있어요. 기본 런타임 p13은 그 패치 없이 빌드한 것이라서요 (기본 런타임을 그 패치로 다시 빌드하면 다시 2KB가 돼요).
-ENGINE_LITE_REV="p14-lite"
-ENGINE_LITE_SHA256="eea7edd37a0bded549b9423f05ad1deeeeceefae89d0a7a3e7e6edeab9117e3a"
-ENGINE_LITE_BYTES=9586220
+# 저사양 꾸러미 p15-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와, 11번과
+# 12번 패치(빠진 초기화 다시 하기)가 든 d3d11.dll이 들어 있어요. 기본 런타임 p13은 그 패치들 없이 빌드한 것이라서요
+# (기본 런타임을 그 패치들로 다시 빌드하면 다시 2KB가 돼요). winemetal.so는 p14-lite에 든 것과 같은 파일이에요.
+ENGINE_LITE_REV="p15-lite"
+ENGINE_LITE_SHA256="a3594620cf4da93e82edddeff942f4c0af7e088834c8be8f98f7cd934399be16"
+ENGINE_LITE_BYTES=9595104
 ENGINE_TEST_REV="p13r2-test"
 ENGINE_TEST_SHA256="6a2e084c625fe2a0493ed5258e9a556eb77c610824c5b4b2ea83523e7781bff8"
 ENGINE_TEST_BYTES=1128
@@ -663,9 +676,9 @@ engine_apply() { # <엔진>  기본 엔진의 파일을 지우고 그 엔진의 
     return 1
   fi
   printf '%s %s\n%s\n' "$1" "$E_REV" "$list" > "$ENGINE_MARK"
-  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기와 안 보일 때 프레임 낮추기의 자동 끄기 기록을 지워서 다시 켜요
-  # (또 굳으면 감시가 다시 꺼요).
-  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF" "$HIDDEN_AUTO_OFF"; fi
+  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기, 안 보일 때 프레임 낮추기, 빠진 초기화 다시 하기의 자동 끄기 기록을
+  # 지워서 다시 켜요 (또 굳으면 감시가 다시 꺼요).
+  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF" "$HIDDEN_AUTO_OFF" "$INIT_GUARD_AUTO_OFF"; fi
   echo "기본 엔진의 파일을 지우고 $E_TITLE 엔진($E_REV)을 깔았어요 (파일 $(printf '%s\n' "$list" | grep -c .)개)."
 }
 
@@ -2087,6 +2100,10 @@ HIDDEN_BEAT="$APP_HOME/.hidden-fps-beat"   # 안 보여서 프레임을 낮춘 �
 hidden_fps_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_HIDDEN_FPS 값 | engine(엔진 기본값: 저사양 15, 그 밖은 꺼짐)
   if [ -f "$HIDDEN_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_HIDDEN_FPS:-engine}"; fi
 }
+INIT_GUARD_AUTO_OFF="$APP_HOME/.init-guard-auto-off"   # 저사양 엔진의 빠진 초기화 다시 하기를 켠 채 굳어서 끈 시각과 진단 파일
+init_guard_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_INIT_GUARD 값 | engine(엔진 기본값: 저사양 1, 그 밖은 꺼짐)
+  if [ -f "$INIT_GUARD_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_INIT_GUARD:-engine}"; fi
+}
 # ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
 # 넥슨이 게임, 넥슨 플러그, NGM, 보안 모듈을 바꾸면 Wine에서 깨질 수 있어요. 그때 "무엇이 바뀌었고 그 뒤로 어떻게
 # 됐는지"를 바로 알 수 있게 이 맥에만 적어 둬요 (어디에도 보내지 않아요. 문제 보고와 진단 파일에만 들어가요).
@@ -2337,7 +2354,7 @@ crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이
     set +e +o pipefail
     echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
-    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) proxy=$(setting http_proxy)"
+    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)"
     echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
     if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
       echo; echo "## 게임 엔진(Unity)의 충돌 기록"
@@ -2441,7 +2458,7 @@ hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   {
     echo "### 게임 진단 ($why) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
-    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) proxy=$(setting http_proxy)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
+    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
     # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
     local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
     if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
@@ -2733,6 +2750,14 @@ stall_tick() { # <게임 pid> <지금> <Player.log>
     echo "$(date '+%F %T') 저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
     echo "안 보일 때 프레임 낮추기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
     lite_off="${lite_off:+$lite_off, }안 보일 때 프레임 낮추기"
+  fi
+  # 저사양 엔진의 빠진 초기화 다시 하기(DXMT_INIT_GUARD)도 같아요. 다시 하는 횟수는 두 번까지이고 보낸 묶음을 기다리는
+  # 것도 묶음 하나에 2초까지라 이것 때문에 굳을 길은 못 찾았지만, 원인이 다른 데 있어도 안전한 쪽으로 꺼요.
+  if [ "$(engine_installed)" = lite ] && [ ! -f "$INIT_GUARD_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_INIT_GUARD:-}" != 0 ]; then
+    echo "$(date '+%F %T') ${diag##*/}" > "$INIT_GUARD_AUTO_OFF"
+    echo "$(date '+%F %T') 저사양 엔진의 빠진 초기화 다시 하기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
+    echo "빠진 초기화 다시 하기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
+    lite_off="${lite_off:+$lite_off, }빠진 초기화 다시 하기"
   fi
   if [ -n "$lite_off" ]; then off_note="${off_note} 저사양 엔진의 ${lite_off}도 다음부터 꺼 둘게요."; fi
   osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
@@ -3052,6 +3077,12 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
   # DXMT_HIDDEN_BEAT는 낮춘 동안 DXMT가 1초마다 건드릴 파일이에요 (stall_tick이 굳은 게임과 구별해요).
   local hiddenfps=""
   { [ -f "$HIDDEN_AUTO_OFF" ] || [ -n "$safe" ]; } && hiddenfps=0
+  # 빠진 초기화 다시 하기 (DXMT 12번 패치, 저사양 엔진의 기본값 파일이 1로 켜요): DXMT는 텍스처나 버퍼를 초기화할
+  # 자리를 못 잡으면 밀린 일을 GPU로 보낸 뒤 그 초기화를 건너뛰어요. 켜면 건너뛰지 않고 다시 하고, GPU에서 실패한
+  # 업로드를 d3d11 기록에 남겨요. 켠 채 굳은 적이 있거나(INIT_GUARD_AUTO_OFF) 안전하게 켤 때는 0을 넘겨 꺼요.
+  # DXMT_INIT_GUARD를 직접 주면 그 값이 이겨요. 다른 엔진에서는 이 값이 없어서 원래대로 돌아요.
+  local initguard=""
+  { [ -f "$INIT_GUARD_AUTO_OFF" ] || [ -n "$safe" ]; } && initguard=0
   # 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env, p13은 WINE_AZUR_QPC_USER=1): 안전하게 켤 때와, 켠 채 굳거나
   # 충돌해서 감시가 끈 뒤(TEST_AUTO_OFF)에는 그 파일을 읽지 않게 해요. AZUR_NO_ENGINE_DEFAULTS를 직접 주면 그 값이 이겨요.
   local nodefaults="${AZUR_NO_ENGINE_DEFAULTS:-}"
@@ -3114,6 +3145,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
     WINE_AZUR_SEMAPHORE_REUSE="${WINE_AZUR_SEMAPHORE_REUSE:-$semreuse}" WINE_AZUR_VPROT_FAST="${WINE_AZUR_VPROT_FAST:-$vprotfast}" \
     ${stagecap:+DXMT_STAGING_CAP_MB=${DXMT_STAGING_CAP_MB:-$stagecap}} ${nodefaults:+AZUR_NO_ENGINE_DEFAULTS=$nodefaults} \
     ${hiddenfps:+DXMT_HIDDEN_FPS=${DXMT_HIDDEN_FPS:-$hiddenfps}} DXMT_HIDDEN_BEAT="$HIDDEN_BEAT" \
+    ${initguard:+DXMT_INIT_GUARD=${DXMT_INIT_GUARD:-$initguard}} \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
     ${proxy:+http_proxy=http://$proxy https_proxy=http://$proxy HTTP_PROXY=http://$proxy HTTPS_PROXY=http://$proxy no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
@@ -3677,7 +3709,7 @@ plist, label, out, rcf, script, *args = sys.argv[1:]
 env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
           "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ", "AZUR_DISPLAY_SCALE",
-          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB", "DXMT_HIDDEN_FPS",
+          "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB", "DXMT_HIDDEN_FPS", "DXMT_INIT_GUARD",
           "WINE_AZUR_QPC_USER", "AZUR_NO_ENGINE_DEFAULTS"):
     if os.environ.get(k):
         env[k] = os.environ[k]
