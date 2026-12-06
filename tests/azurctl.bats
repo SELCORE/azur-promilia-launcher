@@ -328,6 +328,46 @@ launch_env() { # 가짜 Wine을 한 번 띄우고 받은 환경을 출력해요
   [[ "$output" == *"WINENCPU=4"* ]] || false
 }
 
+@test "http_proxy: 켜고 주소가 있을 때만 프록시 환경을 넘겨요" {
+  env_wine
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
+  run launch_env
+  [[ "$output" != *"http_proxy="* ]] || false
+  # 켜기만 하고 주소가 없으면 넘기지 않아요
+  "$AZ" set http_proxy 1
+  run launch_env
+  [[ "$output" != *"http_proxy="* ]] || false
+  # http://와 끝의 /는 떼고 저장해요
+  "$AZ" set http_proxy_host http://127.0.0.1:8080/
+  [ "$("$AZ" get http_proxy_host)" = "127.0.0.1:8080" ]
+  run launch_env
+  [[ "$output" == *"http_proxy=http://127.0.0.1:8080"* ]] || false
+  [[ "$output" == *"https_proxy=http://127.0.0.1:8080"* ]] || false
+  [[ "$output" == *"HTTPS_PROXY=http://127.0.0.1:8080"* ]] || false
+  # 끄면 주소가 남아 있어도 넘기지 않아요
+  "$AZ" set http_proxy 0
+  run launch_env
+  [[ "$output" != *"http_proxy="* ]] || false
+  # 주소는 비울 수 있어요
+  "$AZ" set http_proxy_host ""
+  [ -z "$("$AZ" get http_proxy_host)" ]
+}
+
+@test "http_proxy: 이상한 주소는 거절해요" {
+  run "$AZ" set http_proxy_host 127.0.0.1
+  [ "$status" -ne 0 ]
+  run "$AZ" set http_proxy_host "127.0.0.1:99999"
+  [ "$status" -ne 0 ]
+  run "$AZ" set http_proxy_host "a b:80"
+  [ "$status" -ne 0 ]
+  run "$AZ" set http_proxy 2
+  [ "$status" -ne 0 ]
+  run "$AZ" set fps ""
+  [ "$status" -ne 0 ]
+  run "$AZ" set http_proxy_host proxy.local:3128
+  [ "$status" -eq 0 ]
+}
+
 @test "cpu_limit: 1이나 글자는 거절해요" {
   run "$AZ" set cpu_limit 1
   [ "$status" -ne 0 ]
