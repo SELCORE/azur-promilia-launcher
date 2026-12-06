@@ -90,7 +90,7 @@ Azur Promilia on an M5 Pro; reported upstream for an M5 MacBook Air in 3Shain/dx
    (the 1 MB command heap fills, flushInternal() and `continue` leave the do/while(0)): read back, 1,100
    BC7 256x256 textures had 1 wrong row and 3,000 had 5. The cap sends the batch before the heap fills
    unless the levels average under ~1.7 KB, so those runs read back clean with 16; the drop itself is
-   not fixed here. Opt-in: unset or 0 is upstream behaviour; the low-spec engine sets 16.
+   not fixed here (12 does that). Opt-in: unset or 0 is upstream behaviour; the low-spec engine sets 16.
 
 11. hidden-fps (src/winemetal/unix/winemetal_unix.c, src/d3d11/d3d11_swapchain.cpp)
    macOS does not slow a game whose window cannot be seen, and DXMT's frame cap is not kept for such a
@@ -140,6 +140,69 @@ Azur Promilia on an M5 Pro; reported upstream for an M5 MacBook Air in 3Shain/dx
    Not checked: the real game (which swap chain it uses, what it does of its own when unseen, whether a
    load behind another window stays within the bound above), a hidden app (Cmd-H), a locked or sleeping
    screen, a recording or stream of the unseen window (it would get the paced frames).
+
+12. init-guard (src/dxmt/dxmt_resource_initializer.{hpp,cpp}, src/dxmt/dxmt_ring_bump_allocator.hpp)
+   The first contents of a texture or buffer (the data given at creation, or zeros) are queued by loops of
+   the form do { RETAIN; ALLOC_...; fill in the command } while (0). When an allocation in such a loop
+   fails, its macro sends what is pending to the GPU and leaves with `continue`, which ends a do/while(0):
+   the initialization at hand is never queued, and nothing is logged. Three ways there:
+     a. the 1 MB command heap is full: over ~9,300 texture levels between two command chunks (see 10);
+     b. the zero buffer has to grow: a texture created without data that is larger than any before it is
+        not zero-filled (allocateZeroBuffer sends the batch, forgets its buffer and returns nothing);
+     c. Metal gives no buffer (newBuffer returns nil) for a 32 MB staging block or for the zero buffer.
+   In c more goes wrong, by the code: the copy command of that upload is already linked into the batch and
+   is encoded as the heap left it (the command of an earlier batch at that offset). The block without a
+   buffer stays in the staging ring, so every upload that lands in it is dropped until it counts as full,
+   and again each time the ring comes round to it, to the end of the process. A refused zero buffer is
+   remembered as present, so no texture up to that size is zero-filled any more, and a fill of no buffer
+   is encoded each time.
+   With DXMT_INIT_GUARD=1 the pass is made again after the forced flush, twice at most. A command that was
+   linked but not filled in is encoded as a no-op. A block that came without a buffer leaves the ring's
+   rotation at once (it is freed like an ad-hoc block), and before the pass is made again the uploads sent
+   so far are waited for, 2 s at most and not a second time for a batch that did not finish, so that a
+   block whose uploads are done is reused when Metal still gives none. A refused zero buffer is asked for
+   again. The upload command buffers are kept until they finish, and one that failed is named in the log;
+   upstream never looks at them (only render command buffers get "Device error at frame"). The queue has
+   two of them, and one that is kept may still count as taken, so at most one that has not finished is
+   kept when the next is asked for; with two, the older one is waited for, where upstream waits as well
+   (inside commandBuffer()).
+   Lines in <exe>_d3d11.log, error level, the 1st, 2nd, 4th, 8th ... of each kind:
+     azur init-guard: initialization repeated after a forced flush (<why>, N so far)
+     azur init-guard: initialization dropped after two more passes (<why>, N so far)
+     azur init-guard: upload <batch> failed (N so far): <Metal's error>
+     azur init-guard: upload <batch> not finished after 2 s        (every time)
+   <why> is "command heap full", "zero buffer grew to N KB", "no upload block of N KB" or "no zero buffer
+   of N KB".
+   Measured with test exes (runtime p13r2, DXMT 0.80, M5 Pro, macOS 27; textures created with their data
+   in one frame and read back; rows that differ from what was uploaded, switch off -> on):
+     a. BC7 256x256 with mips x1,100 / x2,048 / x3,000 (141,900 / 264,192 / 387,000 rows)
+          1 / 1 / 5 -> 0 / 0 / 0, with one or two "command heap full" passes. With DXMT_STAGING_CAP_MB=16
+          the heap never fills (0 rows, no line).
+     c. BC7 2048x2048 x64, three times over (65,600 rows a time), staging blocks refused by a test hook:
+          the 3rd                       6,270 /  5,638 /  5,894 -> 0 / 0 / 0
+          the 2nd, cap 16              23,864 / 23,448 / 22,552 -> 0 / 0 / 0
+          the 3rd and all after it     29,299 / 30,025 / 30,687 -> 0 / 0 / 0   (two blocks taking turns)
+          the 2nd and all after, cap 16
+                                       36,003 / 46,958 / 41,576 -> 0 / 0 / 0   (one block)
+          the same two with the wait cut to nothing by the hook: 992 / 976 / 992 and 272 / 912 / 784
+          (16 / 2,560 / 288 in another run), each with "not finished" and "dropped" lines
+          every block (x16 1024x1024, 8,208 rows): all rows wrong either way, on with "dropped" lines
+     b. 64 RGBA textures without data, each larger than the one before: all read back as zero with and
+        without the switch (macOS hands out zeroed texture memory in this test), so only the log shows
+        it: one "zero buffer grew" pass for every texture after the first. A zero buffer refused by the
+        hook was asked for again and given; upstream went on without a crash.
+   Cost: none that could be measured. BC7 256x256 x3,000, 14 runs each way in three sets (off-on,
+   on-off-off-on and off-on-on-off in turn): created in 269-349 ms (median 310) off and 282-386 ms
+   (median 304.5) on; a run and the one after it differ by -36 to +113 ms (on minus off, median +7).
+   BC7 2048x2048 x64 with cap 16, four runs each: 83-118 ms (median 100) off and 84-117 ms (median 93.5)
+   on. Metal memory the same in both (282.9 MB at the peak and 1.6-1.7 MB after release; 439.4 and
+   97.4 MB with the cap). With the switch on the zero buffer stays as large as the largest texture level
+   created without data (upstream ends up with the size of the texture after the one it skipped).
+   Opt-in: unset or 0 is upstream behaviour (the added code only notes why a pass ended); the low-spec
+   engine sets 1, and the launcher sets 0 for the next start after a hang with it on (p15).
+   Not checked: the real game (its log will say whether it ever gets here), whether Metal ever refuses a
+   buffer on a Mac that is short of memory, an upload that really fails on the GPU (the "failed" line
+   was only made by the hook, with no error text), a wait that really runs out.
 
 Running it again on a patched tree is fine.
 """
@@ -1141,6 +1204,264 @@ patch(swapchain, "hidden-fps members",
   int azur_hidden_rate_ = 0;
   HANDLE azur_hidden_timer_ = nullptr;
   HUDState hud;
+""")
+
+# ---------------------------------------------------------------- 12. init-guard
+# None of these may change text inside what 10 put in (its "already applied" check looks for that text whole).
+def macro_line(text):
+    # one line of a multi-line macro as clang-format left it: the backslash in column 120
+    return text.ljust(119) + "\\\n"
+
+
+patch(init_hpp, "init-guard includes",
+      '#include "dxmt_texture.hpp"\n',
+      '#include "dxmt_texture.hpp"\n#include <deque> /* azur init-guard */\n#include <string>\n#include <utility>\n')
+
+patch(init_hpp, "init-guard nop",
+      """      ptr->next.set(nullptr);
+      *p = (T *)ptr;
+""",
+      """      ptr->next.set(nullptr);
+      if (init_guard_) /* azur init-guard: a command that is never filled in must not be encoded as it lies */
+        ptr->type = WMTBlitCommandNop;
+      *p = (T *)ptr;
+""")
+
+patch(init_hpp, "init-guard members",
+      """  dxmt::mutex mutex_;
+
+  void *cpu_command_heap;
+""",
+      """  dxmt::mutex mutex_;
+
+  // azur init-guard: see runtime/patches/dxmt-apply.py (12) in azur-promilia-launcher. false = upstream behaviour
+  bool init_guard_ = false;
+  bool retry_pending_ = false; // an ALLOC_*/RETAIN macro sent what was pending and left its loop
+  int retry_reason_ = 0;       // 0 command heap full, 1 zero buffer grew, 2 no upload block, 3 no zero buffer
+  size_t retry_bytes_ = 0;     // what the allocation that failed had asked for (reasons 1 to 3)
+  int retry_count_ = 0;        // passes made again for the initialization at hand
+  uint64_t retry_total_[4] = {};
+  uint64_t drop_total_ = 0;
+  uint64_t wait_given_up_ = 0; // the batch that a wait for a staging block has timed out on
+  uint64_t fail_total_ = 0;    // upload command buffers that ended with an error
+  std::deque<std::pair<uint64_t, WMT::Reference<WMT::CommandBuffer>>> sent_uploads_;
+  bool retryInit();
+  void noUploadBlock(size_t size);
+  void checkSentUploads(size_t keep);
+
+  void *cpu_command_heap;
+""")
+
+patch("src/dxmt/dxmt_ring_bump_allocator.hpp", "init-guard retire block",
+      """  Allocator allocator_;
+};
+
+class GpuPrivateBufferBlockAllocator {
+""",
+      """  Allocator allocator_;
+
+public:
+  // azur init-guard: see runtime/patches/dxmt-apply.py (12) in azur-promilia-launcher.
+  // The newest block came without a buffer (Metal refused it). Left as it is, it is handed out until it
+  // counts as full, and again every time the ring comes round to it. Marked like this it never fits again
+  // and is freed as an ad-hoc block, so the next allocate() takes a finished block or asks Metal once more.
+  void
+  retire_newest_block() {
+    std::lock_guard<mutex> lock(mutex_);
+    if (!fifo.empty())
+      fifo.back().allocated_size = fifo.back().total_size = 1;
+  }
+};
+
+class GpuPrivateBufferBlockAllocator {
+""")
+
+patch(init_cpp, "init-guard block reason",
+      macro_line("  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {") + macro_line("    flushInternal();"),
+      macro_line("  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {")
+      + macro_line("    noUploadBlock(size); /* azur init-guard */") + macro_line("    flushInternal();"))
+
+patch(init_cpp, "init-guard macros",
+      macro_line("    flushInternal();") + macro_line("    continue;"),
+      macro_line("    flushInternal();") + macro_line("    retry_pending_ = true; /* azur init-guard */")
+      + macro_line("    continue;"),
+      count=5)
+
+# every one of them (count 0): v0.80 has five of these loops and the development branch, on which
+# dxmt-main-apply.py runs this file, a sixth (initDepthStencilWithData)
+patch(init_cpp, "init-guard loops",
+      "  } while (0);\n",
+      "  } while (retryInit()); /* azur init-guard: was while (0), see dxmt-apply.py (12) */\n",
+      count=0)
+
+patch(init_cpp, "init-guard switch",
+      """  upload_queue_event_ = device.newSharedEvent();
+""",
+      """  upload_queue_event_ = device.newSharedEvent();
+  // azur init-guard: see runtime/patches/dxmt-apply.py (12) in azur-promilia-launcher.
+  init_guard_ = env::getEnvVar("DXMT_INIT_GUARD") == "1";
+""")
+
+patch(init_cpp, "init-guard zero reason",
+      """      flushInternal(); // keep a reference of old zero buffer
+      zero_buffer_size_ = 0;
+      return {};
+""",
+      """      flushInternal(); // keep a reference of old zero buffer
+      zero_buffer_size_ = 0;
+      retry_reason_ = 1, retry_bytes_ = size; /* azur init-guard */
+      return {};
+""")
+
+patch(init_cpp, "init-guard no zero buffer fill",
+      """    fill->type = WMTBlitCommandFillBuffer;
+    fill->buffer = zero_buffer_;
+""",
+      """    fill->type = WMTBlitCommandFillBuffer;
+    if (init_guard_ && !zero_buffer_) /* azur init-guard: Metal gave no buffer, so there is nothing to fill */
+      fill->type = WMTBlitCommandNop;
+    fill->buffer = zero_buffer_;
+""")
+
+patch(init_cpp, "init-guard no zero buffer",
+      """    fill->value = 0;
+  }
+  return zero_buffer_;
+""",
+      """    fill->value = 0;
+  }
+  if (!zero_buffer_) { /* azur init-guard: Metal gave no buffer; the caller gives up, and the log says why */
+    retry_reason_ = 3, retry_bytes_ = size;
+    if (init_guard_)
+      zero_buffer_size_ = 0; // ask Metal again next time (upstream: no zero fill up to this size from now on)
+  }
+  return zero_buffer_;
+""")
+
+patch(init_cpp, "init-guard functions",
+      """std::uint64_t
+ResourceInitializer::flushInternal() {
+""",
+      """// azur init-guard: see runtime/patches/dxmt-apply.py (12) in azur-promilia-launcher.
+// The loops around the ALLOC_*/RETAIN macros end with this instead of "while (0)". A macro that could
+// not allocate has sent what was pending and jumped here with `continue`; upstream then left the loop,
+// and the initialization at hand was never queued. With DXMT_INIT_GUARD=1 the pass is made again, twice
+// at most, now that the heaps are empty.
+bool
+ResourceInitializer::retryInit() {
+  static const char *const reasons[] = {
+      "command heap full", "zero buffer grew to", "no upload block of", "no zero buffer of"
+  };
+  if (!retry_pending_) {
+    retry_count_ = 0;
+    return false;
+  }
+  retry_pending_ = false;
+  int reason = retry_reason_;
+  size_t bytes = retry_bytes_;
+  retry_reason_ = 0;
+  retry_bytes_ = 0;
+  if (!init_guard_)
+    return false;
+  bool again = retry_count_ < 2;
+  retry_count_ = again ? retry_count_ + 1 : 0;
+  auto n = again ? ++retry_total_[reason] : ++drop_total_;
+  if ((n & (n - 1)) == 0) { // the 1st, 2nd, 4th, 8th ... time
+    std::string what = reasons[reason];
+    if (reason)
+      what += " " + std::to_string((bytes + 1023) >> 10) + " KB";
+    if (again)
+      ERR("azur init-guard: initialization repeated after a forced flush (", what, ", ", n, " so far)");
+    else
+      ERR("azur init-guard: initialization dropped after two more passes (", what, ", ", n, " so far)");
+  }
+  if (again && reason == 2) {
+    // Metal had no staging block to give. Everything sent so far (the macro's flush included) is waited
+    // for, two seconds at most, so that the pass made again can take a block whose uploads have finished.
+    // A batch that was not done in that time is not waited for again (no stall for every texture after it).
+    uint64_t sent = current_seq_id_ - 1;
+    if (upload_queue_event_.signaledValue() >= wait_given_up_) {
+      upload_queue_event_.waitUntilSignaledValue(sent, 2000);
+      if (upload_queue_event_.signaledValue() < sent) {
+        wait_given_up_ = sent;
+        ERR("azur init-guard: upload ", sent, " not finished after 2 s");
+      }
+    }
+    cached_coherent_seq_id = upload_queue_event_.signaledValue();
+  }
+  return again;
+}
+
+// ALLOC_GPU got no buffer: the staging ring's newest block is one that Metal refused. Upstream leaves it in
+// the ring, so every upload that lands in it is skipped, and again each time the ring comes round to it.
+void
+ResourceInitializer::noUploadBlock(size_t size) {
+  retry_reason_ = 2;
+  retry_bytes_ = size;
+  if (init_guard_)
+    gpu_command_heap_allocator.retire_newest_block();
+}
+
+// Upload command buffers that have been sent are kept until they finish, so that one that failed is named
+// in the log (the 1st, 2nd, 4th, 8th ... of them). Upstream never looks at them again; only render command
+// buffers get "Device error at frame". `keep` is how many that have not finished may stay: the oldest
+// beyond that are waited for.
+void
+ResourceInitializer::checkSentUploads(size_t keep) {
+  while (!sent_uploads_.empty()) {
+    auto &sent = sent_uploads_.front();
+    if (sent.second.status() < WMTCommandBufferStatusCompleted) {
+      if (sent_uploads_.size() <= keep)
+        break;
+      sent.second.waitUntilCompleted();
+    }
+    if (sent.second.status() == WMTCommandBufferStatusError) {
+      auto n = ++fail_total_;
+      if ((n & (n - 1)) == 0) {
+        auto pool = WMT::MakeAutoreleasePool();
+        ERR("azur init-guard: upload ", sent.first, " failed (", n, " so far): ",
+            sent.second.error().description().getUTF8String());
+      }
+    }
+    sent_uploads_.pop_front();
+  }
+}
+
+std::uint64_t
+ResourceInitializer::flushInternal() {
+""")
+
+patch(init_cpp, "init-guard before send",
+      """  auto seq_id = current_seq_id_++;
+  auto cmdbuf = upload_queue_.commandBuffer();
+""",
+      """  auto seq_id = current_seq_id_++;
+  // azur init-guard: the queue has kResourceInitializerChunks command buffers, and one that is still kept
+  // in sent_uploads_ may count as taken. So at most one that has not finished is kept across this call;
+  // with two, upstream waits here as well (inside commandBuffer()) until the older one is done.
+  if (init_guard_)
+    checkSentUploads(kResourceInitializerChunks - 1);
+  auto cmdbuf = upload_queue_.commandBuffer();
+""")
+
+patch(init_cpp, "init-guard sent",
+      """  cmdbuf.commit();
+  reset();
+""",
+      """  cmdbuf.commit();
+  if (init_guard_) /* azur init-guard */
+    sent_uploads_.emplace_back(seq_id, cmdbuf);
+  reset();
+""")
+
+patch(init_cpp, "init-guard idle check",
+      """  if (idle()) {
+    gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+""",
+      """  if (idle()) {
+    if (init_guard_) /* azur init-guard: only looks, never waits */
+      checkSentUploads(sent_uploads_.size());
+    gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
 """)
 
 print("all dxmt patches applied")
