@@ -11,6 +11,7 @@
 #     hdr(0/1) hdr_peak(2 은은하게 / 4 보통 / 8 강하게) sem_reuse(0/1, 실험) quit_key(0/1, ⌃⌥⌘G 게임 강제 종료)
 #     auto_quit(0/1, 굳은 게임을 60초 뒤 자동으로 끄기) game_mode_force(0/1, 게임 중 게임 모드 강제로 켜기)
 #     frame_log(0/1, 프레임 기록. frames on/off와 같아요)
+#     http_proxy(0/1) http_proxy_host(호스트:포트, 예: 127.0.0.1:8080. 비우려면 ""): 게임 통신을 HTTP 프록시로 보내요. 런처 앱 자체에는 쓰지 않아요
 #     vprot_fast(0/1, 실험, 런타임 p13부터: Wine의 메모리 장부를 한꺼번에 정리해요. 켠 채 굳거나 충돌하면 자동으로 꺼요)
 #     cpu_limit(0 전체 / 2 이상: 게임에 알릴 CPU 코어 수, 실험) engine(default 기본 / lite 저사양 / test 시험 / dxmt DXMT 개발판 / d3dmetal 받아 둔 GPTK의 D3DMetal)
 #     upscale(0 끔 / 1.5 / 2: 게임 창 크기에 그 배수를 곱한 크기로 MetalFX가 키워서 내보내요. 켜면 Retina 모드는 꺼요.
@@ -1060,9 +1061,9 @@ cmd_import_crossover() { # [보틀 이름]  CrossOver 보틀에 받아 둔 게�
 
 # ---- 설정 (settings.conf, key=value) ----
 SETTINGS="$APP_HOME/settings.conf"
-SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale game_mode_force auto_quit frame_log vprot_fast"
+SETTING_KEYS="metal_hud retina left_cmd_ctrl game_hangul game_mode minimize_plug after_game avx2 battery_fps menu_bar screenshot_key auto_play custom_fps fps hdr hdr_peak sem_reuse quit_key cpu_limit engine upscale game_mode_force auto_quit frame_log vprot_fast http_proxy http_proxy_host"
 setting_default() {
-  case "$1" in fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse|auto_quit) echo 1 ;; after_game) echo restore ;; engine) echo default ;; *) echo 0 ;; esac
+  case "$1" in fps) echo 60 ;; hdr_peak) echo 4 ;; game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|quit_key|sem_reuse|auto_quit) echo 1 ;; after_game) echo restore ;; engine) echo default ;; http_proxy_host) echo "" ;; *) echo 0 ;; esac
 }
 setting() { # key
   local v; v="$(grep -E "^$1=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)" || true
@@ -1075,14 +1076,23 @@ cmd_settings() {
 }
 cmd_get() { setting "${1:?설정 이름}"; }
 cmd_set() { # key value
-  local k="${1:?설정 이름}" v="${2:?값}"
+  local k="${1:?설정 이름}" v="${2-}"
+  # 프록시 주소만 비울 수 있어요 (프록시를 안 쓸 때)
+  [ -n "$v" ] || [ "$k" = http_proxy_host ] || die "$k 의 값을 넣어 주세요."
   case "$k" in
     after_game) [[ "$v" =~ ^(restore|quit|none)$ ]] || die "after_game 은 restore, quit, none 중 하나예요." ;;
-    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_fps|hdr|sem_reuse|quit_key|game_mode_force|auto_quit|frame_log|vprot_fast) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
+    metal_hud|retina|left_cmd_ctrl|game_hangul|game_mode|minimize_plug|avx2|battery_fps|menu_bar|screenshot_key|auto_play|custom_fps|hdr|sem_reuse|quit_key|game_mode_force|auto_quit|frame_log|vprot_fast|http_proxy) [[ "$v" =~ ^[01]$ ]] || die "$k 는 0 또는 1이에요." ;;
     hdr_peak) [[ "$v" =~ ^(2|4|8)$ ]] || die "hdr_peak 는 2, 4, 8 중 하나예요." ;;
     fps) [[ "$v" =~ ^[0-9]{2,3}$ ]] && [ "$v" -ge 30 ] || die "fps 는 30 이상의 숫자예요." ;;
     cpu_limit) [[ "$v" =~ ^[0-9]{1,2}$ ]] && { [ "$v" = 0 ] || [ "$v" -ge 2 ]; } || die "cpu_limit 은 0(전체) 또는 2 이상의 숫자예요." ;;
     upscale) [[ "$v" =~ ^(0|1\.5|2)$ ]] || die "upscale 은 0(끔), 1.5, 2 중 하나예요." ;;
+    http_proxy_host)
+      # http://를 붙여 넣거나 끝에 /가 붙어도 받아요. 저장은 호스트:포트로만 해요.
+      v="${v#http://}"; v="${v%/}"
+      if [ -n "$v" ]; then
+        [[ "$v" =~ ^[A-Za-z0-9.-]+:([0-9]{1,5})$ ]] && [ "${BASH_REMATCH[1]}" -ge 1 ] && [ "${BASH_REMATCH[1]}" -le 65535 ] \
+          || die "프록시 주소는 호스트:포트 모양으로 넣어 주세요 (예: 127.0.0.1:8080)."
+      fi ;;
     engine) [[ "$v" =~ ^(default|lite|test|dxmt|d3dmetal)$ ]] || die "engine 은 default(기본), lite(저사양), test(시험), dxmt(DXMT 개발판), d3dmetal(D3DMetal) 중 하나예요."
             [ "$v" = default ] || engine_spec "$v" || die "이 버전에는 지금 런타임에 맞는 그 엔진이 없어요: $v" ;;
     *) die "알 수 없는 설정: $k" ;;
@@ -2327,7 +2337,7 @@ crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이
     set +e +o pipefail
     echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
-    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state)"
+    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) proxy=$(setting http_proxy)"
     echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
     if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
       echo; echo "## 게임 엔진(Unity)의 충돌 기록"
@@ -2431,7 +2441,7 @@ hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   {
     echo "### 게임 진단 ($why) $(date '+%F %T')"
     echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
-    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
+    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) proxy=$(setting http_proxy)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
     # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
     local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
     if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
@@ -3069,6 +3079,11 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
       *) hdr_peak=3; hdr_sat=1.1;  hdr_pmin=0.85 ;;  # 보통
     esac
   fi
+  # HTTP 프록시: 넥슨 플러그 -> NGM -> 게임으로 이어지는 Wine 환경에만 넣어요. 런처 앱(소식, 업데이트, 런타임 받기)은
+  # 이 환경을 쓰지 않아서 프록시를 거치지 않아요. 게임(Unity의 curl)과 Wine의 winhttp/wininet이 http_proxy를 읽어요.
+  # 넥슨 플러그와 NGM도 같은 환경을 받아서 일부 통신은 함께 거칠 수 있어요. 실험 설정이 아니라 안전하게 켤 때도 넣어요.
+  local proxy=""
+  [ "$(setting http_proxy)" = 1 ] && proxy="$(setting http_proxy_host)"
   # 프레임 기록 요약에 적을 이번 실행의 성능 관련 값
   if [ -n "$frames" ]; then
     {
@@ -3100,6 +3115,7 @@ wine_launch() { # <기록 파일> <Windows 프로그램> [인자...]  넥슨 플
     ${stagecap:+DXMT_STAGING_CAP_MB=${DXMT_STAGING_CAP_MB:-$stagecap}} ${nodefaults:+AZUR_NO_ENGINE_DEFAULTS=$nodefaults} \
     ${hiddenfps:+DXMT_HIDDEN_FPS=${DXMT_HIDDEN_FPS:-$hiddenfps}} DXMT_HIDDEN_BEAT="$HIDDEN_BEAT" \
     ${hdr:+DXMT_AUTO_HDR=1 DXMT_AUTO_HDR_PEAK=$hdr_peak DXMT_AUTO_HDR_SATURATION=$hdr_sat DXMT_AUTO_HDR_PAPER_MIN=$hdr_pmin} \
+    ${proxy:+http_proxy=http://$proxy https_proxy=http://$proxy HTTP_PROXY=http://$proxy HTTPS_PROXY=http://$proxy no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1} \
     "$WINE_DIR/bin/wine" "$@" >"$log" 2>&1 &
 }
 

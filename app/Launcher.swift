@@ -715,6 +715,9 @@ final class LauncherModel: ObservableObject {
     private var autoPlayed = false
     @Published var customFps = false
     @Published var fps = "60"
+    /// 게임 통신을 보낼 HTTP 프록시 (켜기, 호스트:포트)
+    @Published var httpProxy = false
+    @Published var httpProxyHost = ""
 
     // 다운로드 상태 (none|downloading|stalled|stopped|installed)
     @Published var downloadState = "none"
@@ -1400,6 +1403,8 @@ final class LauncherModel: ObservableObject {
         autoPlay = kv["auto_play"] == "1"
         customFps = kv["custom_fps"] == "1"
         fps = kv["fps"] ?? "60"
+        httpProxy = kv["http_proxy"] == "1"
+        httpProxyHost = kv["http_proxy_host"] ?? ""
     }
 
     func save(_ key: String, _ value: String) {
@@ -3293,6 +3298,10 @@ struct SettingsPanel: View {
             row("왼쪽 ⌘를 Ctrl로", "왼쪽 Command 키를 Ctrl 키처럼 써요.",
                 $m.leftCmdCtrl, restart: true) { m.save("left_cmd_ctrl", $0) }
         }
+
+        section("네트워크") {
+            proxyRow
+        }
     }
 
     /// 설치된 런타임 이름 (wine/.azur-runtime). 없으면 nil
@@ -3702,6 +3711,41 @@ struct SettingsPanel: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
+    /// HTTP 프록시: 켜기 스위치 아래에 주소 칸. 게임이 켜질 때의 Wine 환경에만 들어가고 런처 앱 자체는 거치지 않아요.
+    var proxyRow: some View {
+        let empty = m.httpProxyHost.trimmingCharacters(in: .whitespaces).isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                label("HTTP 프록시",
+                      "게임의 통신을 이 프록시로 보내요. 런처 자체(소식, 업데이트, 런타임 받기)에는 쓰지 않아요. 넥슨 플러그와 NGM도 같은 Wine 환경을 받아서 일부 통신은 함께 거칠 수 있어요.",
+                      restart: true)
+                Spacer(minLength: 8)
+                toggle($m.httpProxy) { m.save("http_proxy", $0) }
+            }
+            TextField("127.0.0.1:8080", text: Binding(get: { m.httpProxyHost },
+                                                       set: { m.httpProxyHost = $0; edited.insert("http_proxy_host") }))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12).monospacedDigit())
+                .autocorrectionDisabled()
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.black.opacity(0.15)))
+                .onSubmit { commitProxyHost() }
+            if m.httpProxy && empty {
+                Text("프록시 주소(호스트:포트)를 넣어야 써요.")
+                    .font(.system(size: 11)).foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    func commitProxyHost() {
+        edited.remove("http_proxy_host")
+        let v = m.httpProxyHost.trimmingCharacters(in: .whitespaces)
+        m.httpProxyHost = v
+        m.save("http_proxy_host", v)
+    }
+
     /// 이 화면의 주사율과, 낮게 묶을 때 고르게 보이는 값(주사율을 나누어떨어뜨리는 값)을 알려 줘요.
     var fpsHint: String {
         let hz = AppDelegate.displayHz
@@ -3730,6 +3774,7 @@ struct SettingsPanel: View {
     func commitNumbers() {
         for key in edited.sorted() {
             if key == "fps" { commit(key, m.fps) }
+            if key == "http_proxy_host" { commitProxyHost() }
         }
     }
 }
