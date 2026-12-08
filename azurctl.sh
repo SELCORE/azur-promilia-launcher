@@ -3474,16 +3474,22 @@ cmd_status_code() { # 앱이 쓰는 한 단어 상태: ready | setup
   fi
 }
 
-# 이 맥에 이미 있는 재료를 찾아서 setup 옵션으로 출력해요 (다운로드를 줄이려고).
-#  - CrossOver "Azur Promilia" 보틀의 WebView2 런타임과 이미 받은 게임
+# 이 맥에 이미 있는 재료를 찾아요 (다운로드를 줄이려고): CrossOver "Azur Promilia" 보틀의 WebView2 런타임과
+# 이미 받은 게임. 찾은 것은 SRC_WV2(폴더)와 SRC_BOTTLE(보틀 이름)에 넣고, 없으면 비워 둬요.
+detect_sources() {
+  local b="$HOME/Library/Application Support/CrossOver/Bottles/Azur Promilia/drive_c"
+  SRC_WV2="" SRC_BOTTLE=""
+  [ -d "$b/Program Files (x86)/Microsoft/EdgeWebView/Application" ] && SRC_WV2="$b/Program Files (x86)/Microsoft/EdgeWebView"
+  [ -f "$b/Nexon/AzurPromilia/AzurPromilia.exe" ] && SRC_BOTTLE="Azur Promilia"
+  return 0
+}
+# 찾은 재료를 setup 옵션으로 출력해요 (사람이 보고 복사해 쓰는 용도. 공백이 든 경로는 \로 감싸요).
+# 런처는 이 출력을 셸로 다시 읽지 않고 `setup --auto-sources`를 써요.
 cmd_detect_sources() {
-  local b="$HOME/Library/Application Support/CrossOver/Bottles/Azur Promilia/drive_c" out=""
-  if [ -d "$b/Program Files (x86)/Microsoft/EdgeWebView/Application" ]; then
-    out+="--webview2-from $(printf '%q' "$b/Program Files (x86)/Microsoft/EdgeWebView") "
-  fi
-  if [ -f "$b/Nexon/AzurPromilia/AzurPromilia.exe" ]; then
-    out+="--import-crossover $(printf '%q' "Azur Promilia") "
-  fi
+  local out=""
+  detect_sources
+  [ -n "$SRC_WV2" ] && out+="--webview2-from $(printf '%q' "$SRC_WV2") "
+  [ -n "$SRC_BOTTLE" ] && out+="--import-crossover $(printf '%q' "$SRC_BOTTLE") "
   echo "$out"
 }
 
@@ -3496,21 +3502,27 @@ cmd_setup_plan() { # 앱의 준비 화면이 쓰는 목록: 처음인지(fresh=1
     { [ -f "$c" ] && [ "$(sha_of "$c")" = "$RUNTIME_SHA256" ]; } || need+="runtime "
   fi
   { [ -d "$DRIVE_C/windows" ] && mono_current; } || need+="mono "
-  { [ -d "$DRIVE_C/windows" ] && [ -n "$(webview2_version 2>/dev/null)" ]; } || [ -n "$(cmd_detect_sources | grep -o -- --webview2-from)" ] || need+="webview2 "
+  { [ -d "$DRIVE_C/windows" ] && [ -n "$(webview2_version 2>/dev/null)" ]; } || { detect_sources; [ -n "$SRC_WV2" ]; } || need+="webview2 "
   [ -f "$PLUG_DIR/NexonPlug.exe" ] || need+="plug "
   ngm_present || need+="ngm "
   echo "need=${need% }"
 }
-cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossover BOTTLE]
-  local runtime_from="" wv2_from="" import_bottle=""
+cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossover BOTTLE] [--auto-sources]
+  local runtime_from="" wv2_from="" import_bottle="" auto=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --runtime-from) runtime_from="$2"; shift 2 ;;
       --webview2-from) wv2_from="$2"; shift 2 ;;
       --import-crossover) import_bottle="$2"; shift 2 ;;
+      --auto-sources) auto=1; shift ;;   # CrossOver 보틀에 있는 것을 직접 찾아 써요 (직접 준 옵션이 먼저예요)
       *) die "알 수 없는 옵션: $1" ;;
     esac
   done
+  if [ "$auto" = 1 ]; then
+    detect_sources
+    [ -n "$wv2_from" ] || wv2_from="$SRC_WV2"
+    [ -n "$import_bottle" ] || import_bottle="$SRC_BOTTLE"
+  fi
   command -v python3 >/dev/null || die "python3가 필요해요. 터미널에서 xcode-select --install"
   prefetch_start
   if ! runtime_current; then

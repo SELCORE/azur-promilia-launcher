@@ -21,7 +21,8 @@ jobs:
       LANG: C
       LC_ALL: C
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to a commit (the comment names its version): a tag can be moved, a commit cannot.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install tools
         run: brew install shellcheck bats-core
@@ -45,7 +46,7 @@ jobs:
           test -f "$RUNNER_TEMP/zipcheck/Azur Promilia Launcher.app/Contents/Info.plist"
 
       - name: Keep the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Azur-Promilia-Launcher
           path: |

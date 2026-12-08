@@ -2,16 +2,19 @@ name: build-runtime
 
 # Builds the launcher's Wine runtime from CodeWeavers' CrossOver source + upstream DXMT.
 # Run it from the Actions tab. If "release_tag" is set, the tarball is attached to that release.
+# Actions are pinned to a commit (the comment names its version): a tag can be moved, a commit cannot.
+# The sources are pinned in runtime/build-runtime.sh ("Pinned sources"); a version that is not
+# written there stops the build until its sha256 and commit are added.
 
 on:
   workflow_dispatch:
     inputs:
       cx_version:
-        description: CrossOver source version
+        description: CrossOver source version (must be pinned in runtime/build-runtime.sh)
         default: "26.3.0"
         type: string
       dxmt_version:
-        description: DXMT release tag (github.com/3Shain/dxmt)
+        description: DXMT release tag (github.com/3Shain/dxmt; must be pinned in runtime/build-runtime.sh)
         default: "v0.80"
         type: string
       runner:
@@ -40,7 +43,7 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Environment
         run: |
@@ -66,7 +69,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: logs
           path: |
@@ -75,7 +78,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: azur-runtime
           path: runtime-work/out/*
@@ -85,7 +88,8 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}   # read as a variable, never pasted into the script text
         run: |
-          gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 || \
-            gh release create "${{ inputs.release_tag }}" --prerelease --title "${{ inputs.release_tag }}" --notes "Wine runtime built from CrossOver ${CX_VER} source + DXMT ${DXMT_VER}. See SOURCES.txt inside the tarball."
-          gh release upload "${{ inputs.release_tag }}" runtime-work/out/* --clobber
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --prerelease --title "$RELEASE_TAG" --notes "Wine runtime built from CrossOver ${CX_VER} source + DXMT ${DXMT_VER}. See SOURCES.txt inside the tarball."
+          gh release upload "$RELEASE_TAG" runtime-work/out/* --clobber

@@ -24,6 +24,8 @@
 #        PATCH_REV=<new revision> runtime/build-runtime.sh repack-clean <runtime .tar.xz>
 #          (the same files packed again without what a package must not carry: see scrub_build_paths, pack_tar)
 # Env:   CX_VER (default 26.3.0), DXMT_VER (default v0.80), WORK (default ./runtime-work), JOBS
+#        CX_SHA256, DXMT_SHA256, DXMT_COMMIT: for a version this script has no pinned value for (see
+#        "Pinned sources" below). Every download and clone is checked before it is unpacked or built.
 #        KEEP_BUILD_PATHS=1: pack the files as they were built (see scrub_build_paths)
 #        VARIANT (default none): another engine from the same binaries. The package gets
 #        share/wine/azur-engine.env (runtime/patches/apply.py 12) and "-<variant>" at the end of its name.
@@ -68,12 +70,56 @@ fetch_url() { # out url [mirror...]
   die "could not download ${out##*/}"
 }
 
-# Official source releases of the x86_64 libraries (name|url|sha256 checked after download is printed)
+# Pinned sources. A download is used only if its sha256 is the one written here, and a git clone only
+# if its HEAD is the commit written here (a tag or a file on a server can be replaced; these cannot).
+# The values are the ones the first runtime was built from (build-runtime workflow run of 2026-11-25,
+# which printed them) and match what the publishers list. To build another version, check the new
+# file against its publisher, then add a line here or give CX_SHA256 / DXMT_SHA256 / DXMT_COMMIT.
+pinned_sha256() { # <file name>  prints nothing for a file that is not pinned
+  case "$1" in
+    crossover-sources-26.3.0.tar.gz) echo ac99c8ca4b3848f3e81784135f023df266b61c2345726ea55a50b3e030dd6872 ;;
+    dxmt-v0.80-builtin.tar.gz)       echo 8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d ;;
+  esac
+}
+pinned_commit() { # <repository>@<tag>  prints nothing for a tag that is not pinned
+  case "$1" in
+    dxmt@v0.80)          echo 589adb780354b461645b29999cefaf533594ee99 ;;
+    llvm@llvmorg-15.0.7) echo 8dfdcc7b7bf66834a761bd8de445840ef68e4d1a ;;
+  esac
+}
+CX_SHA256="${CX_SHA256:-$(pinned_sha256 "crossover-sources-${CX_VER}.tar.gz")}"
+DXMT_SHA256="${DXMT_SHA256:-$(pinned_sha256 "dxmt-${DXMT_VER}-builtin.tar.gz")}"
+DXMT_COMMIT="${DXMT_COMMIT:-$(pinned_commit "dxmt@${DXMT_VER}")}"
+LLVM_TAG=llvmorg-15.0.7
+LLVM_COMMIT="$(pinned_commit "llvm@$LLVM_TAG")"
+
+# Stops unless the file has the pinned sha256. A file that does not match is renamed, so it is
+# neither unpacked now nor taken for a finished download by the next run.
+check_sha256() { # <file> <sha256> <how to give one for another version>
+  local f="$1" want="$2" got
+  [ -n "$want" ] || die "${f##*/} has no pinned sha256: check the file against its publisher, then $3"
+  got="$(shasum -a 256 "$f" | cut -d' ' -f1)"
+  if [ "$got" != "$want" ]; then
+    mv -f "$f" "$f.rejected"
+    die "${f##*/} is not the pinned file (sha256 $got, expected $want). Not unpacked; kept as ${f##*/}.rejected"
+  fi
+  echo "${f##*/} sha256 ok: $got"
+}
+# Stops unless the clone's HEAD is the pinned commit (submodules are fixed by that commit's tree).
+check_commit() { # <clone> <commit> <name> <how to give one for another version>
+  local got
+  [ -n "$2" ] || die "$3 has no pinned commit: check the tag against its publisher, then $4"
+  got="$(git -C "$1" rev-parse HEAD)"
+  [ "$got" = "$2" ] || die "$3 is not the pinned commit (HEAD $got, expected $2). Not built; the clone is in $1"
+  echo "$3 commit ok: $got"
+}
+
+# Official source releases of the x86_64 libraries: name|sha256|url[|mirror...]
 LIB_SOURCES="
-gmp|https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
-nettle|https://ftp.gnu.org/gnu/nettle/nettle-3.10.1.tar.gz
-gnutls|https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.9.tar.xz|https://mirrors.dotsrc.org/gcrypt/gnutls/v3.8/gnutls-3.8.9.tar.xz
-freetype|https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz|https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz
+gmp|a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898|https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+nettle|b0fcdd7fc0cdea6e80dcf1dd85ba794af0d5b4a57e26397eee3bc193272d9132|https://ftp.gnu.org/gnu/nettle/nettle-3.10.1.tar.gz
+gnutls|69e113d802d1670c4d5ac1b99040b1f2d5c7c05daec5003813c049b5184820ed|https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.9.tar.xz|https://mirrors.dotsrc.org/gcrypt/gnutls/v3.8/gnutls-3.8.9.tar.xz
+freetype|0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289|https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz|https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz
 "
 
 x86_env() {
@@ -84,14 +130,15 @@ x86_env() {
 
 build_lib() { # name  (configure args follow)
   local name="$1"; shift
-  local urls; urls="$(printf '%s\n' "$LIB_SOURCES" | awk -F'|' -v n="$name" '$1==n{for(i=2;i<=NF;i++)print $i}')"
+  local urls; urls="$(printf '%s\n' "$LIB_SOURCES" | awk -F'|' -v n="$name" '$1==n{for(i=3;i<=NF;i++)print $i}')"
+  local sha; sha="$(printf '%s\n' "$LIB_SOURCES" | awk -F'|' -v n="$name" '$1==n{print $2}')"
   local url="${urls%%$'\n'*}"
   local tarball="$WORK/dl/${url##*/}" dir="$WORK/libsrc/$name"
   [ -f "$X86/.done-$name" ] && { echo "$name: already built"; return 0; }
   mkdir -p "$WORK/dl" "$WORK/libsrc"
   # shellcheck disable=SC2086
   fetch_url "$tarball" $urls
-  echo "$name source sha256: $(shasum -a 256 "$tarball" | cut -d' ' -f1)"
+  check_sha256 "$tarball" "$sha" "write it in LIB_SOURCES"
   rm -rf "$dir"; mkdir -p "$dir"; tar -xf "$tarball" -C "$dir" --strip-components 1
   say "Building $name (x86_64)"
   ( cd "$dir" && x86_env \
@@ -120,7 +167,7 @@ cmd_fetch() {
   mkdir -p "$WORK"
   local tgz="$WORK/crossover-sources-${CX_VER}.tar.gz"
   [ -f "$tgz" ] || { say "Downloading $SRC_URL"; fetch_url "$tgz" "$SRC_URL"; }
-  echo "crossover-sources-${CX_VER}.tar.gz sha256: $(shasum -a 256 "$tgz" | cut -d' ' -f1)"
+  check_sha256 "$tgz" "$CX_SHA256" "give it as CX_SHA256"
   say "Extracting sources/wine"
   rm -rf "$SRC" "$WORK/sources"
   tar -xzf "$tgz" -C "$WORK" sources/wine
@@ -208,7 +255,7 @@ add_dxmt_upstream() {
   say "Adding DXMT $DXMT_VER (upstream release)"
   local d="$WORK/dxmt"; rm -rf "$d"; mkdir -p "$d"
   fetch_url "$d/dxmt.tar.gz" "$DXMT_URL"
-  echo "dxmt-${DXMT_VER}-builtin.tar.gz sha256: $(shasum -a 256 "$d/dxmt.tar.gz" | cut -d' ' -f1)"
+  check_sha256 "$d/dxmt.tar.gz" "$DXMT_SHA256" "give it as DXMT_SHA256"
   tar -xzf "$d/dxmt.tar.gz" -C "$d"
   local root; root="$(dirname "$(find "$d" -type d -name x86_64-windows | head -1)")"
   [ -d "$root/x86_64-windows" ] && [ -f "$root/x86_64-unix/winemetal.so" ] || die "unexpected DXMT layout: $(find "$d" -maxdepth 3 | head)"
@@ -248,7 +295,8 @@ cmd_dxmt() {
   PATH="$(dirname "$ARM_BREW"):$PATH"; export PATH
   if [ ! -f "$llvm/lib/libLLVMCore.a" ]; then
     say "Building LLVM 15.0.7 (x86_64) for DXMT"
-    [ -d "$WORK/llvm-project" ] || git clone -q --depth 1 --branch llvmorg-15.0.7 https://github.com/llvm/llvm-project.git "$WORK/llvm-project"
+    [ -d "$WORK/llvm-project" ] || git clone -q --depth 1 --branch "$LLVM_TAG" https://github.com/llvm/llvm-project.git "$WORK/llvm-project"
+    check_commit "$WORK/llvm-project" "$LLVM_COMMIT" "LLVM $LLVM_TAG" "write it in pinned_commit"
     cmake -B "$WORK/llvm-build" -S "$WORK/llvm-project/llvm" -DCMAKE_INSTALL_PREFIX="$llvm" \
       -DCMAKE_OSX_ARCHITECTURES=x86_64 -DLLVM_HOST_TRIPLE=x86_64-apple-darwin -DLLVM_ENABLE_ASSERTIONS=On \
       -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off \
@@ -262,6 +310,7 @@ cmd_dxmt() {
   export MACOSX_DEPLOYMENT_TARGET=14.0
   rm -rf "$src"
   git clone -q --depth 1 --branch "$DXMT_VER" --recurse-submodules --shallow-submodules https://github.com/3Shain/dxmt.git "$src"
+  check_commit "$src" "$DXMT_COMMIT" "DXMT $DXMT_VER" "give it as DXMT_COMMIT"
   python3 -I "$HERE/patches/dxmt-apply.py" "$src"
   rm -rf "$WORK/dxmt-install"
   ( cd "$src" \
@@ -470,14 +519,15 @@ This runtime was built by runtime/build-runtime.sh in https://github.com/SELCORE
 
 Wine:  CodeWeavers CrossOver ${CX_VER} source (LGPL-2.1-or-later), with the small patches
        in runtime/patches/apply.py (revision ${PATCH_REV}${VARIANT:+, engine variant ${VARIANT}: see share/wine/azur-engine.env})
-       ${SRC_URL}
+       ${SRC_URL}${CX_SHA256:+
+       sha256 ${CX_SHA256}}
 DXMT:  ${DXMT_VER} by Feifan He for CodeWeavers (LGPL-2.1-or-later)
-       https://github.com/3Shain/dxmt/tree/${DXMT_VER}
+       https://github.com/3Shain/dxmt/tree/${DXMT_VER}${DXMT_COMMIT:+ (commit ${DXMT_COMMIT})}
        64-bit DLLs and winemetal.so built from that source with the GPU hang fixes and
        auto HDR in runtime/patches/dxmt-apply.py; 32-bit DLLs, nvapi64 and nvngx from the
        upstream release
 Bundled libraries, built from their official source releases by the same script:
-$(printf '%s\n' "$LIB_SOURCES" | awk -F'|' 'NF>=2{print "  "$1": "$2}')
+$(printf '%s\n' "$LIB_SOURCES" | awk -F'|' 'NF>=3{print "  "$1": "$3" (sha256 "$2")"}')
   (GMP, Nettle, GnuTLS: LGPL; FreeType: FreeType License)
 EOF
 }

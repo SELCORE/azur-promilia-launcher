@@ -2,8 +2,8 @@
 
 | 명령어 | 하는 일 |
 |---|---|
-| `./azurctl.sh setup` | 모두 준비해요. 옵션: `--runtime-from <tar.xz>`, `--webview2-from <폴더>`, `--import-crossover <보틀>` |
-| `./azurctl.sh detect-sources` | CrossOver 보틀에서 재사용할 수 있는 WebView2와 게임을 찾아 setup 옵션으로 출력해요 |
+| `./azurctl.sh setup` | 모두 준비해요. 옵션: `--runtime-from <tar.xz>`, `--webview2-from <폴더>`, `--import-crossover <보틀>`, `--auto-sources`(CrossOver 보틀에 있는 WebView2와 게임을 직접 찾아 써요. 런처가 쓰는 옵션이에요) |
+| `./azurctl.sh detect-sources` | CrossOver 보틀에서 재사용할 수 있는 WebView2와 게임을 찾아 setup 옵션 모양으로 보여 줘요 |
 | `./azurctl.sh plug` | 넥슨 플러그를 켜요 |
 | `./azurctl.sh stop` | 이 런처의 Wine 프로세스를 모두 종료해요 |
 | `./azurctl.sh status` | 설치 상태를 보여줘요 |

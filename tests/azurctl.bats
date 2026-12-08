@@ -122,7 +122,7 @@ fake_game() {
 
 # ---- 공백이 든 경로 (CrossOver 보틀이 있는 맥에서 준비가 실패하던 버그) ----
 
-@test "detect-sources: eval로 읽으면 공백 경로가 쪼개지지 않아요" {
+@test "detect-sources: 출력을 셸이 읽어도 공백 경로가 쪼개지지 않아요 (사람이 복사해 쓰는 용도)" {
   export HOME="$TMP/home"
   local wv="$HOME/Library/Application Support/CrossOver/Bottles/Azur Promilia/drive_c/Program Files (x86)/Microsoft/EdgeWebView"
   mkdir -p "$wv/Application"
@@ -134,6 +134,47 @@ fake_game() {
 }
 
 # ---- 준비 화면의 받을 목록 ----
+
+# 런처의 준비 화면은 `setup --auto-sources`를 써요. 찾은 경로를 셸 글로 다시 읽지 않아서(eval 없음)
+# 경로에 공백, 괄호, 따옴표, $( )가 있어도 글자 그대로 넘어가요.
+# setup_stubbed <setup 인자...>: 무거운 단계를 빈 함수로 바꾸고, WebView2 설치와 게임 가져오기가 받은 인자를 적어요.
+setup_stubbed() {
+  AZ="$AZ" bash -c 'AZUR_LIB_ONLY=1 source "$AZ"
+    prefetch_start() { :; }; runtime_current() { return 0; }; wserver() { :; }; cmd_init_prefix() { :; }
+    mono_current() { return 0; }; webview2_version() { :; }; cmd_install_plug() { :; }; ngm_present() { return 0; }
+    cmd_configure() { :; }; cmd_install_fonts() { :; }; restore_kept_game() { :; }; say() { :; }
+    cmd_install_webview2() { printf "WV2 %s|%s|%s\n" "$#" "${1:-}" "${2:-}"; }
+    cmd_import_crossover() { printf "IMPORT %s|%s\n" "$#" "${1:-}"; }
+    cmd_setup "$@"' _ "$@"
+}
+
+@test "setup --auto-sources: CrossOver 보틀의 WebView2와 게임을 직접 찾아 쓰고, 경로를 셸 글로 읽지 않아요" {
+  export HOME="$TMP/ho'me \$(touch \"$TMP/pwned\") \"q\""
+  local c="$HOME/Library/Application Support/CrossOver/Bottles/Azur Promilia/drive_c"
+  local wv="$c/Program Files (x86)/Microsoft/EdgeWebView"
+  mkdir -p "$wv/Application" "$c/Nexon/AzurPromilia"
+  : > "$c/Nexon/AzurPromilia/AzurPromilia.exe"
+  run setup_stubbed --auto-sources
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "WV2 2|--from|$wv" ]
+  [ "${lines[1]}" = "IMPORT 1|Azur Promilia" ]
+  [ ! -e "$TMP/pwned" ]
+  # 직접 준 옵션이 찾은 것보다 먼저예요
+  run setup_stubbed --auto-sources --webview2-from "/x y/EdgeWebView"
+  [ "${lines[0]}" = "WV2 2|--from|/x y/EdgeWebView" ]
+  [ "${lines[1]}" = "IMPORT 1|Azur Promilia" ]
+  # 옵션이 없으면 찾지 않아요 (전과 같아요)
+  run setup_stubbed
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "WV2 0||" ]
+  [ "${#lines[@]}" = 1 ]
+  # 보틀이 없으면 --auto-sources도 받아서 준비해요
+  export HOME="$TMP/empty-home"; mkdir -p "$HOME"
+  run setup_stubbed --auto-sources
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "WV2 0||" ]
+  [ "${#lines[@]}" = 1 ]
+}
 
 @test "setup-plan: 빈 폴더면 처음 준비이고 다 받아야 해요" {
   export HOME="$TMP/home"; mkdir -p "$HOME"
@@ -905,6 +946,10 @@ print(sorted({(m.uname, m.gname) for m in ms}), sum(m.name.split("/")[-1].starts
   grep -a -q '/private/tmp/t/-Users-azurbuild-Library-X/s/a.h' "$TMP/x/wine/lib/wine/x86_64-windows/a.dll"
   [ -x "$TMP/x/wine/bin/wine" ]
   grep -q 'revision p99' "$TMP/x/wine/SOURCES.txt"
+  # 무엇으로 빌드했는지: 소스 주소 옆에 고정한 sha256과 커밋이 적혀요
+  grep -q 'sha256 ac99c8ca4b3848f3e81784135f023df266b61c2345726ea55a50b3e030dd6872' "$TMP/x/wine/SOURCES.txt"
+  grep -q 'tree/v0.80 (commit 589adb780354b461645b29999cefaf533594ee99)' "$TMP/x/wine/SOURCES.txt"
+  grep -q 'gmp: https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz (sha256 a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898)' "$TMP/x/wine/SOURCES.txt"
   (cd "$w/out" && shasum -a 256 -c "$(basename "$tgz").sha256")
   # 이름이 다른 모양으로 남으면 묶지 않아요. 전에 묶은 압축도 남겨 두지 않아요 (그걸 결과로 잘못 알지 않게).
   printf 'built by somebody1\n' > "$w/dist/wine/share/wine/note.txt"
@@ -2305,4 +2350,29 @@ SH
   "$AZ" set vprot_fast 0; rm -f "$AZUR_HOME/.vprot-fast-auto-off"
   lib vprot_fast_auto_off "$AZUR_HOME/logs/crash-20261205-010000.txt" 굳어서
   [ ! -f "$AZUR_HOME/.vprot-fast-auto-off" ]
+}
+
+@test "build-runtime.sh fetch: 고정한 sha256과 다른 소스는 풀지 않고, 고정값이 없는 버전은 값을 줘야 받아들여요" {
+  local script="$BATS_TEST_DIRNAME/../runtime/build-runtime.sh" w="$TMP/work"
+  [[ "$w" != *" "* ]] || skip "임시 폴더 경로에 공백이 있어요"
+  mkdir -p "$w"
+  # 이미 받아 둔 파일이 있으면 네트워크를 쓰지 않아요. 내용이 다르면 풀지 않고 이름을 바꿔 둬요.
+  printf 'not the real source\n' > "$w/crossover-sources-26.3.0.tar.gz"
+  run env WORK="$w" CX_VER=26.3.0 CX_SHA256= bash "$script" fetch
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is not the pinned file"* ]] || false
+  [ ! -e "$w/crossover-sources-26.3.0.tar.gz" ] && [ -f "$w/crossover-sources-26.3.0.tar.gz.rejected" ]
+  [ ! -d "$w/wine-src" ]
+  # 고정값이 없는 버전은 값을 주기 전에는 풀지 않아요
+  mkdir -p "$TMP/s/sources/wine"; echo wine-99 > "$TMP/s/sources/wine/VERSION"
+  tar -czf "$w/crossover-sources-99.0.0.tar.gz" -C "$TMP/s" sources
+  run env WORK="$w" CX_VER=99.0.0 CX_SHA256= bash "$script" fetch
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"has no pinned sha256"* ]] || false
+  [[ "$output" == *"CX_SHA256"* ]] || false
+  [ ! -d "$w/wine-src" ] && [ -f "$w/crossover-sources-99.0.0.tar.gz" ]
+  # 준 값과 같으면 풀어요 (가짜 소스라 그 뒤 패치 단계는 실패해요)
+  run env WORK="$w" CX_VER=99.0.0 CX_SHA256="$(shasum -a 256 "$w/crossover-sources-99.0.0.tar.gz" | cut -d' ' -f1)" bash "$script" fetch
+  [[ "$output" == *"crossover-sources-99.0.0.tar.gz sha256 ok"* ]] || false
+  [[ "$output" == *"Wine source: wine-99"* ]] || false
 }

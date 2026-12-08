@@ -119,7 +119,7 @@ struct HangPromptView: View {
                 Text((m.reportIsCrash
                       ? "진단에는 런처·런타임 버전, 몇몇 설정, 넥슨·게임 구성 요소 버전, 최근 실행 결과, 충돌한 위치(모듈 이름과 주소), 게임 기록의 오류 줄이 들어 있어요."
                       : "진단에는 런처·런타임 버전, 몇몇 설정, 넥슨·게임 구성 요소 버전, 최근 실행 결과, 굳은 순간의 스레드 상태가 들어 있어요.")
-                     + " 맥 사용자 이름과 경로는 가려져 있고, 계정 정보는 들어 있지 않아요. 누르기 전에는 아무것도 보내지 않아요.")
+                     + " 맥 사용자 이름과 경로는 가려져 있고, 계정 정보는 들어 있지 않아요. 올리기 전에 '내용 보기'로 한 번 훑어보세요. 누르기 전에는 아무것도 보내지 않아요.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("내용 보기") { m.viewHangReport() }
@@ -1339,7 +1339,7 @@ final class LauncherModel: ObservableObject {
             if let url = URL(string: "https://github.com/\(repo)/issues/new?template=bug_report.yml") {
                 NSWorkspace.shared.open(url)
             }
-            notice = "문제 보고 내용을 클립보드에 복사했어요. 열린 GitHub 이슈 양식의 \"런처 보고 내용\" 칸에 붙여 넣어 주세요.\n로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 같은 내용이 logs/report.md에도 저장돼요."
+            notice = "문제 보고 내용을 클립보드에 복사했어요. 열린 GitHub 이슈 양식의 \"런처 보고 내용\" 칸에 붙여 넣어 주세요.\nGitHub 이슈는 누구나 볼 수 있어요. 등록하기 전에 한 번 훑어보고, 보이고 싶지 않은 줄은 지워도 돼요.\n로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 맥 기종, 설정, CPU를 많이 쓰는 프로그램 이름, 최근 기록은 들어 있어요. 같은 내용이 logs/report.md에도 저장돼요."
         }
     }
 
@@ -1610,8 +1610,8 @@ final class LauncherModel: ObservableObject {
         setupTitle = "준비를 시작해요…"
         Task {
             let (status, out) = await shell(
-                // detect-sources는 공백을 \로 감싼 경로(printf %q)를 내놔요. eval로 읽어야 "Application Support" 같은 경로가 안 쪼개져요.
-                ["-c", "eval \"set -- $(\"$0\" detect-sources)\"; \"$0\" setup \"$@\"", ctl],
+                // CrossOver 보틀에 있는 WebView2와 게임은 azurctl이 직접 찾아 써요. 경로를 셸 글로 다시 읽지 않아요(eval 없음).
+                [ctl, "setup", "--auto-sources"],
                 timeout: nil,
                 onLine: { line in
                     Task { @MainActor [weak self] in self?.handleProgressLine(line) }
@@ -3204,7 +3204,7 @@ struct SettingsPanel: View {
                 if m.newVersion != nil { m.selfUpdate() } else { m.checkNow() }
             }
             .disabled(m.updating || m.updateCheckNote == "확인하는 중…")
-            actionRow("문제 보고", "상태와 기록(개인정보는 가려요)을 복사하고 보고 양식을 열어요.") { m.report() }
+            actionRow("문제 보고", "상태와 기록(개인정보는 가려요)을 복사하고 보고 양식을 열어요. 올린 이슈는 누구나 볼 수 있어요.") { m.report() }
             groupLine
             actionRow("런처 지우기…", "Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.", destructive: true) {
                 confirmUninstall = true
