@@ -75,6 +75,14 @@ p13 runtime's with the DXMT paragraph rewritten; the same 12 files. On copies of
 DXMT dev -> default (without starting Wine) gives back p13's files exactly, and a windowless D3D11 test (device,
 96 MB of textures with initial data read back, a clear) passed on 64 and 32 bit, with and without
 DXMT_STAGING_CAP_MB=16.
+The package azur-engine-overlay-dxmt-main-41cb137-p15.tar.xz (2026-12-09, p13r2 runtime, 11496008 bytes, sha256
+fd14dd0cce5f27d6d25d0469a39305a88fa7f07a0dfab9afb852e285428ef88e, ENGINE_DXMT_REV dxmt-main-41cb137-p15): a clean
+41cb137 with this file and dxmt-apply.py as of p15 (so 11 hidden-fps and 12 init-guard are in, off unless their
+variables are set), against the p13r2 runtime as the Wine SDK. A second run of this file changed nothing. Same 12
+files; SOURCES.txt is p13r2's with the DXMT paragraph rewritten. Packed after runtime/scrub-home.py --sign, numeric
+owners, no metadata, xz -9e. On a copy of p13r2 (AZUR_HOME): default -> DXMT dev -> default gives back p13r2's
+3,695 files exactly, and the windowless probe (96 textures with initial data read back, a clear) passed on 64 and
+32 bit, with no variable, DXMT_INIT_GUARD=1, and DXMT_INIT_GUARD=1 DXMT_STAGING_CAP_MB=16. Not run in the game.
 """
 import os
 import sys

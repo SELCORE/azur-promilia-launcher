@@ -382,12 +382,14 @@ ENGINE_TEST_BYTES=1128
 #   새 문제가 생길 수도 있어요. 우리 수정(자동 HDR, GPU 멈춤 방지 등)은 runtime/patches/dxmt-main-apply.py로 옮겨 얹었어요.
 #   시험 창(D3D11, 64비트·32비트)에서 화면 내보내기·업스케일·자동 HDR·주사율 상한이 도는 것을 확인했고,
 #   실제 게임은 M5 Pro 한 대에서 2026-12-03부터 써 봤어요. 꾸러미가 받는 곳이 달라서 주소를 따로 둬요.
-#   p13 런타임용 꾸러미는 41cb137에 늦은 프레임 추적(dxmt-main-apply.py 9)과 0.80 쪽 패치 9·10(기록 바로 쓰기,
-#   업로드 나눠 보내기, 기본 꺼짐)을 더한 거예요. 프레임 기록을 켜면 늦은 프레임마다 "azur spike" 줄을 남겨요.
-ENGINE_DXMT_REV="dxmt-main-41cb137-p13r2"
-ENGINE_DXMT_SHA256="b79111765cb3b2665ee18517d65ea93822da5a0c029d82012b5144392123a873"
-ENGINE_DXMT_BYTES=11486256
-ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p13r2"
+#   꾸러미는 41cb137에 늦은 프레임 추적(dxmt-main-apply.py 9)과 0.80 쪽 패치 9·10(기록 바로 쓰기, 업로드 나눠 보내기,
+#   기본 꺼짐)을 더한 거예요. 프레임 기록을 켜면 늦은 프레임마다 "azur spike" 줄을 남겨요.
+#   p15 꾸러미(2026-12-09, p13r2 런타임 기준)는 0.80 쪽 11·12(안 보일 때 프레임 낮추기, 빠진 초기화 다시 하기)의 코드도
+#   들어 있지만 이 엔진에서는 꺼져 있어요 (DXMT_HIDDEN_FPS, DXMT_INIT_GUARD를 직접 주면 켜져요).
+ENGINE_DXMT_REV="dxmt-main-41cb137-p15"
+ENGINE_DXMT_SHA256="fd14dd0cce5f27d6d25d0469a39305a88fa7f07a0dfab9afb852e285428ef88e"
+ENGINE_DXMT_BYTES=11496008
+ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p15"
 # 직접 받아 둔 꾸러미를 두는 폴더: 여기에 체크섬이 맞는 꾸러미가 있으면 받지 않고 그걸 써요 (인터넷 없이 깔 때, 올리기 전에 써 볼 때).
 ENGINE_LOCAL_DIR="$APP_HOME/engine-packages"
 # D3DMetal (d3dmetal): 그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요 (64비트 D3D10/11/12).

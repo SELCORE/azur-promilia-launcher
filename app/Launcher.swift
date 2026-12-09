@@ -727,6 +727,10 @@ final class LauncherModel: ObservableObject {
     @Published var newVersionURL: URL?
     /// 새 버전 릴리스의 바뀐 점(릴리스 노트의 "바뀐 점" 부분), 업데이트 zip 크기(바이트)
     @Published var newVersionNotes = ""
+    /// 지금 버전 뒤로 나온 릴리스들의 "다시 받는 것" 가운데 실제로 받는 줄 (없으면 빈 목록)
+    @Published var newVersionDownloads: [String] = []
+    /// 그 릴리스들이 모두 "다시 받는 것"을 적어 두었는지 (그래야 "더 받을 것은 없어요"라고 말할 수 있어요)
+    @Published var newVersionDownloadsKnown = false
     @Published var newVersionBytes: Double = 0
     /// 업데이트 화면 (무엇이 바뀌는지, 무엇을 받는지 보여 주고 업데이트를 눌러야 시작)
     @Published var showUpdate = false
@@ -1048,6 +1052,13 @@ final class LauncherModel: ObservableObject {
         req.timeoutInterval = 10
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        // 지금 버전보다 새 앱 릴리스를 모두 모아요 (목록은 최근 것부터). 버전을 건너뛰어도 그 사이에 바뀐 점과
+        // 다시 받는 것을 놓치지 않게요.
+        let newer: [(version: String, body: String)] = list.compactMap { rel in
+            guard let tag = rel["tag_name"] as? String, tag.hasPrefix("v"), (rel["draft"] as? Bool) != true else { return nil }
+            let v = String(tag.dropFirst())
+            return isNewer(v, than: appVersion) ? (v, rel["body"] as? String ?? "") : nil
+        }
         for rel in list {
             guard let tag = rel["tag_name"] as? String, tag.hasPrefix("v"),
                   (rel["draft"] as? Bool) != true else { continue }
@@ -1055,7 +1066,10 @@ final class LauncherModel: ObservableObject {
             if isNewer(v, than: appVersion) {
                 newVersion = v
                 newVersionURL = URL(string: rel["html_url"] as? String ?? "")
-                newVersionNotes = Self.changesSection(rel["body"] as? String ?? "")
+                let notes = Self.releaseNotes(newer)
+                newVersionNotes = notes.text
+                newVersionDownloads = notes.downloads
+                newVersionDownloadsKnown = notes.known
                 let assets = rel["assets"] as? [[String: Any]] ?? []
                 newVersionBytes = (assets.first { ($0["name"] as? String) == "Azur-Promilia-Launcher.zip" }?["size"] as? NSNumber)?.doubleValue ?? 0
                 // 런처를 열었을 때 새 버전이 있으면 업데이트 화면을 한 번 띄워요 (버전마다 한 번, 게임 중이 아닐 때)
@@ -1248,6 +1262,34 @@ final class LauncherModel: ObservableObject {
         let query = c?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         c?.percentEncodedQuery = query
         return c?.url
+    }
+
+    /// 새 릴리스 여러 개(최근 것부터)의 노트를 업데이트 화면에 보일 글로 묶어요.
+    ///  - text: 하나면 그 릴리스의 "바뀐 점", 여럿이면 "## v버전" 제목 아래 각각의 "바뀐 점" ("다시 받는 것"은 빼요)
+    ///  - downloads: 각 릴리스의 "### 다시 받는 것" 가운데 실제로 받는 줄 ("없어요", "…과 같아요" 줄은 빼요).
+    ///    여럿이면 줄 앞에 버전을 붙여요.
+    ///  - known: 모든 릴리스가 "다시 받는 것"을 적어 두었는지 (옛 릴리스에는 없어서, 없으면 받을 게 없다고 하지 않아요)
+    static func releaseNotes(_ newer: [(version: String, body: String)]) -> (text: String, downloads: [String], known: Bool) {
+        var parts: [String] = [], downloads: [String] = [], known = !newer.isEmpty
+        for (v, body) in newer {
+            let changes = changesSection(body)
+            var kept: [String] = [], inDownloads = false, sawDownloads = false
+            for l in changes.components(separatedBy: "\n") {
+                if l.hasPrefix("### ") { inDownloads = l.contains("다시 받는 것"); sawDownloads = sawDownloads || inDownloads
+                    if inDownloads { continue } }
+                if inDownloads {
+                    let t = l.trimmingCharacters(in: .whitespaces)
+                    guard t.hasPrefix("- ") else { continue }
+                    let item = String(t.dropFirst(2))
+                    if item.hasPrefix("없어요") || item.range(of: #"과 같아요\.?$"#, options: .regularExpression) != nil { continue }
+                    downloads.append(newer.count > 1 ? "v\(v): \(item)" : item)
+                } else { kept.append(l) }
+            }
+            if !sawDownloads { known = false }
+            let text = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            parts.append(newer.count > 1 ? "## v\(v)\n" + text : text)
+        }
+        return (parts.joined(separator: "\n\n"), downloads, known)
     }
 
     /// 릴리스 노트에서 "## 바뀐 점" 부분만 (다음 "## " 제목 전까지). 없으면 앞부분.
@@ -2425,6 +2467,13 @@ struct ContentView: View {
         for raw in md.components(separatedBy: "\n") {
             var line = raw
             var heading = false
+            if line.hasPrefix("## ") {   // 버전을 건너뛰어 릴리스가 여럿일 때 버전마다 붙는 제목
+                var part = AttributedString(String(line.dropFirst(3)))
+                part.font = .system(size: 15, weight: .heavy)
+                if !out.characters.isEmpty { out.append(AttributedString("\n")) }
+                out.append(part); out.append(AttributedString("\n"))
+                continue
+            }
             if line.hasPrefix("### ") { line = String(line.dropFirst(4)); heading = true }
             else if line.hasPrefix("- ") { line = "•  " + line.dropFirst(2) }
             else if line.hasPrefix("  - ") { line = "     ◦  " + line.dropFirst(4) }
@@ -2450,6 +2499,24 @@ struct ContentView: View {
                 Spacer(minLength: 8)
                 Text(m.newVersionBytes > 0 ? Self.size(m.newVersionBytes) : "약 2MB")
                     .font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            }
+            if !m.newVersionDownloads.isEmpty {
+                Text("업데이트한 뒤 처음 켤 때 더 받는 것").font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color(hex: "#ffcc80")).padding(.top, 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(m.newVersionDownloads.enumerated()), id: \.offset) { _, d in
+                            Text((try? AttributedString(markdown: "•  " + d)) ?? AttributedString("•  " + d))
+                                .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.85))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 96)
+            } else if m.newVersionDownloadsKnown {
+                Text("더 받을 것은 없어요. 런타임과 엔진은 그대로예요.")
+                    .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.7))
             }
             Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
             Text("받은 파일이 GitHub에 올라간 것과 같은지(체크섬), 서명이 맞는지 확인한 뒤 바꿔요. 업데이트하면 런처가 잠깐 꺼졌다가 다시 열려요. 설정과 게임은 그대로예요.")
