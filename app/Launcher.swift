@@ -1266,7 +1266,7 @@ final class LauncherModel: ObservableObject {
 
     /// 새 릴리스 여러 개(최근 것부터)의 노트를 업데이트 화면에 보일 글로 묶어요.
     ///  - text: 하나면 그 릴리스의 "바뀐 점", 여럿이면 "## v버전" 제목 아래 각각의 "바뀐 점" ("다시 받는 것"은 빼요)
-    ///  - downloads: 각 릴리스의 "### 다시 받는 것" 가운데 실제로 받는 줄 ("없어요", "…과 같아요" 줄은 빼요).
+    ///  - downloads: 각 릴리스의 "### 다시 받는 것" 가운데 실제로 받는 줄 ("없어요", "…과/와 같아요" 줄은 빼요).
     ///    여럿이면 줄 앞에 버전을 붙여요.
     ///  - known: 모든 릴리스가 "다시 받는 것"을 적어 두었는지 (옛 릴리스에는 없어서, 없으면 받을 게 없다고 하지 않아요)
     static func releaseNotes(_ newer: [(version: String, body: String)]) -> (text: String, downloads: [String], known: Bool) {
@@ -1281,7 +1281,7 @@ final class LauncherModel: ObservableObject {
                     let t = l.trimmingCharacters(in: .whitespaces)
                     guard t.hasPrefix("- ") else { continue }
                     let item = String(t.dropFirst(2))
-                    if item.hasPrefix("없어요") || item.range(of: #"과 같아요\.?$"#, options: .regularExpression) != nil { continue }
+                    if item.hasPrefix("없어요") || item.range(of: #"[과와] 같아요\.?$"#, options: .regularExpression) != nil { continue }
                     downloads.append(newer.count > 1 ? "v\(v): \(item)" : item)
                 } else { kept.append(l) }
             }
