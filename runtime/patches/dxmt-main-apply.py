@@ -8,8 +8,18 @@ no longer match. On main:
     after checking that the upstream code is really there; our stricter marshal guards (2) are
     re-applied on top of upstream's;
   - auto-hdr (5): the function constant indices moved to a shared header, ours is defined beside it;
-  - display-desc-cache (7): upstream now releases the ColorSync objects itself, only the cache is ours.
+  - display-desc-cache (7): upstream now releases the ColorSync objects itself, only the cache is ours;
+  - hidden-fps (11) applies as it is (41cb137 with it built for 64 and 32 bit on 2026-12-07; not run). In
+    src/d3d11/d3d11_swapchain.cpp it adds <algorithm>, which spike-trace (9, below) needs too and finds
+    already there, and it puts its helpers right before UpdateStatistics, which is why spike-trace's
+    block goes right after Present1 and not there.
 Any other hunk that fails to apply stops the build.
+
+Running it again on a patched tree is fine. A hunk is taken as applied while its whole new text is in the
+file, so a hunk of this file must not put its lines inside the new text of a dxmt-apply.py hunk: two hunks
+that insert before the same line do that, and the next run then adds both again (seen with 11 and 9 on
+2026-12-07). After changing either file, run this one twice on a clean main checkout: the second run must
+apply nothing and leave the tree as it was (diff -r).
 
 Ours on main only:
 9. spike-trace (src/dxmt/dxmt_statistics.hpp, dxmt_command_queue.cpp, src/d3d11/d3d11_swapchain.cpp,
@@ -99,9 +109,10 @@ def read(rel):
     return open(os.path.join(src, rel), encoding="utf-8").read()
 
 
-def sub(rel, name, old, new, count=1):
+def sub(rel, name, old, new, count=1, done=None):
+    # done: the part of `new` that shows the hunk is in, when a dxmt-apply.py hunk may have put it there
     text = read(rel)
-    if new in text:
+    if (done or new) in text:
         print(f"{rel}: {name} already applied")
         return
     n = text.count(old)
@@ -354,9 +365,12 @@ sub(ctx, "spike-trace compute pipeline wait",
     "      azur_get_pipeline(enc, pso, &ComputePipeline); // may block (azur spike-trace times it)\n")
 
 swapchain = "src/d3d11/d3d11_swapchain.cpp"
+# (<algorithm> for AzurSpikeTrace. dxmt-apply.py's 11 rewrites the same include lines first and adds it too
+# ("hidden-fps includes"), so with 11 there is nothing left to do here; without 11 this hunk adds it.)
 sub(swapchain, "spike-trace include",
     "#include <atomic>\n#include <cfloat>\n#include <format>\n",
-    "#include <algorithm>\n#include <atomic>\n#include <cfloat>\n#include <format>\n")
+    "#include <algorithm>\n#include <atomic>\n#include <cfloat>\n#include <format>\n",
+    done="#include <algorithm>\n")
 sub(swapchain, "spike-trace present call",
     "    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);\n\n    device_context_->PrepareFlush();\n",
     "    /* azur spike-trace (9): when the game called Present, for the \"azur spike\" lines */\n"
@@ -375,9 +389,14 @@ sub(swapchain, "spike-trace call",
     "        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());\n"
     "        if (azur_trace_enabled()) /* azur spike-trace (9) */\n"
     "          this->AzurSpikeTrace(ctx.queue(), ctx.currentFrameId());\n", 2)
+# (right after Present1, not right before UpdateStatistics: dxmt-apply.py's 11 inserts its helpers before that
+# line ("hidden-fps helpers"), and with this block between the two both hunks went in again on the next run.
+# A tree patched before 11 has the block in this same place.)
+present1_end = "    cmd_queue.PresentBoundary();\n\n    return hr;\n  };\n"
 sub(swapchain, "spike-trace lines",
-    "  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {\n",
-    """  /* azur spike-trace: see runtime/patches/dxmt-main-apply.py in azur-promilia-launcher (9).
+    present1_end,
+    present1_end + """
+  /* azur spike-trace: see runtime/patches/dxmt-main-apply.py in azur-promilia-launcher (9).
    * Runs on the encode thread for every presented frame when DXMT_PACING_LOG=1. A frame that took more
    * than twice the median of the last 128 and at least 20ms gets an "azur spike" line (local time, so it
    * can be matched with the Metal HUD log) saying where the time went; every 60 frames an "azur trace"
@@ -487,7 +506,5 @@ sub(swapchain, "spike-trace lines",
       line_spikes = 0;
     }
   }
-
-  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
 """)
 print("all dxmt patches applied to main (skipped as upstream/ported: %s)" % ", ".join(sorted(set(missed))))
