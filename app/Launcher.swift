@@ -740,6 +740,8 @@ final class LauncherModel: ObservableObject {
     @Published var updateError: String?
     /// 업데이트한 뒤 처음 켜졌을 때 창 위에 보여 주는 결과 (알림 창은 창이 뜨기 전이라 안 떠서 띠로 보여 줘요)
     @Published var updateDone: String?
+    /// 업데이트할 때 남겨 둔 이전 런처의 버전 (있으면 설정에서 되돌릴 수 있어요)
+    @Published var previousVersion: String?
     /// 설정의 "지금 확인" 결과 한 줄 (확인 중이면 "확인하는 중…")
     @Published var updateCheckNote: String?
     // 알림 창
@@ -761,6 +763,7 @@ final class LauncherModel: ObservableObject {
 
     init() {
         consumeUpdateResult()
+        loadPreviousVersion()
         // 상태 확인은 한 줄로 차례대로 돌려요. 앞의 확인이 끝나기 전에 다음 확인이 겹쳐 쌓이지 않아요.
         pollTask = Task { [weak self] in
             await self?.refresh()
@@ -1341,6 +1344,44 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    /// 업데이트할 때 남겨 둔 이전 런처 (azurctl.sh self-update가 ~/Library/Caches/…/previous에 zip으로 남겨요)
+    var previousDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/local.azur-promilia-launcher/previous")
+    }
+
+    func loadPreviousVersion() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: previousDir.appendingPathComponent("launcher.zip").path),
+              let v = try? String(contentsOf: previousDir.appendingPathComponent("version"), encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              v.range(of: #"^[0-9]+(\.[0-9]+){1,3}$"#, options: .regularExpression) != nil, v != appVersion
+        else { previousVersion = nil; return }
+        previousVersion = v
+    }
+
+    /// 설정의 "이전 버전으로 되돌리기": 남겨 둔 런처로 바꾸고(azurctl.sh self-rollback), 이 앱이 꺼지면 다시 열어요.
+    func rollbackLauncher() {
+        guard let v = previousVersion, !updating else { return }
+        if gameRunning {
+            notice = "게임을 끈 뒤에 되돌려 주세요. 게임 중에는 런처를 바꾸지 않아요."
+            return
+        }
+        updating = true
+        Task {
+            let pid = String(ProcessInfo.processInfo.processIdentifier)
+            let (rc, out) = await shell([ctl, "self-rollback", "--app", Bundle.main.bundlePath, "--wait-pid", pid], timeout: 120)
+            if rc == 0, out.contains("self-update: ready") {
+                NSApp.terminate(nil)
+                return
+            }
+            updating = false
+            let why = out.split(whereSeparator: \.isNewline).last { $0.hasPrefix("오류: ") }
+            notice = "v\(v)으로 되돌리지 못했어요: " + (why.map { String($0.dropFirst(4)) } ?? "알 수 없는 문제가 생겼어요.")
+            loadPreviousVersion()
+        }
+    }
+
     /// 업데이트한 뒤 처음 켜졌으면 결과(.update/result)를 읽어 알려 줘요. 이때는 "열면 바로 게임 시작"을 건너뛰어요.
     private func consumeUpdateResult() {
         // 0.5.3.1부터는 내장 디스크 캐시에, 그 전 런처는 런처 데이터의 .update에 결과를 남겨요.
@@ -1353,7 +1394,7 @@ final class LauncherModel: ObservableObject {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.hasPrefix("ok ") {
             try? FileManager.default.removeItem(at: dir)
-            updateDone = "런처를 v\(appVersion)로 업데이트했어요."
+            updateDone = "런처를 v\(appVersion)로 업데이트했어요. 문제가 있으면 설정 → 빠른 작업에서 이전 버전으로 되돌릴 수 있어요."
         } else {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("result"))
             updateDone = "런처를 업데이트하지 못했어요: " + String(line.dropFirst(5))
@@ -1369,19 +1410,109 @@ final class LauncherModel: ObservableObject {
         return false
     }
 
-    /// 문제 보고: 상태와 로그(개인정보 가림)를 모아 클립보드에 복사하고 GitHub 이슈 양식을 열어요.
+    /// 문제 보고 미리 보기의 한 부분 ("#### " 제목 하나와 그 아래 줄들). 맨 앞 요약은 title이 빈칸이고 늘 넣어요.
+    struct ReportSection: Identifiable {
+        let id: Int
+        let title: String
+        let body: String
+        var include = true
+    }
+    /// 문제 보고 미리 보기 화면 (보낼 내용을 보여 주고, 부분을 빼거나 글을 고친 뒤 복사해요)
+    @Published var reportSections: [ReportSection] = []
+    @Published var reportText = ""
+    @Published var showReport = false
+    @Published var reportPreparing = false
+
+    /// "#### " 제목으로 나눠요. 제목 앞부분(요약)은 title이 빈칸이에요.
+    static func reportSplit(_ text: String) -> [ReportSection] {
+        var out: [ReportSection] = [], title = "", lines: [String] = []
+        func push() {
+            let body = lines.joined(separator: "\n")
+            if !title.isEmpty || !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                out.append(ReportSection(id: out.count, title: title, body: body))
+            }
+        }
+        for l in text.components(separatedBy: "\n") {
+            if l.hasPrefix("#### ") { push(); title = String(l.dropFirst(5)); lines = [l] } else { lines.append(l) }
+        }
+        push()
+        return out
+    }
+
+    static func reportJoin(_ sections: [ReportSection]) -> String {
+        sections.filter { $0.include || $0.title.isEmpty }.map(\.body).joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    /// 문제 보고: 상태와 로그(개인정보 가림)를 모아 미리 보기 화면을 열어요. 복사는 사용자가 확인한 뒤에 해요.
     func report() {
+        guard !reportPreparing else { return }
+        reportPreparing = true
         Task {
             let (_, out) = await shell(["-c", "AZUR_APP_VERSION=\"$1\" \"$0\" report", ctl, appVersion], timeout: 90)
-            let file = appHome.appendingPathComponent("logs/report.md")
-            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? out.write(to: file, atomically: true, encoding: .utf8)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(out, forType: .string)
-            if let url = URL(string: "https://github.com/\(repo)/issues/new?template=bug_report.yml") {
-                NSWorkspace.shared.open(url)
+            reportPreparing = false
+            reportSections = Self.reportSplit(out)
+            reportText = Self.reportJoin(reportSections)
+            showReport = true
+        }
+    }
+
+    /// 미리 보기에서 부분을 넣거나 빼면 글을 다시 만들어요 (직접 고친 내용은 이때 사라져요).
+    func toggleReportSection(_ id: Int) {
+        guard let i = reportSections.firstIndex(where: { $0.id == id }) else { return }
+        reportSections[i].include.toggle()
+        reportText = Self.reportJoin(reportSections)
+    }
+
+    /// 미리 보기의 "복사하고 양식 열기": 보이는 글 그대로 복사하고 logs/report.md에도 남겨요.
+    func sendReport() {
+        let out = reportText
+        let file = appHome.appendingPathComponent("logs/report.md")
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? out.write(to: file, atomically: true, encoding: .utf8)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(out, forType: .string)
+        if let url = URL(string: "https://github.com/\(repo)/issues/new?template=bug_report.yml") {
+            NSWorkspace.shared.open(url)
+        }
+        showReport = false
+        notice = "문제 보고 내용을 클립보드에 복사했어요. 열린 GitHub 이슈 양식의 \"런처 보고 내용\" 칸에 붙여 넣어 주세요. 같은 내용이 logs/report.md에도 저장돼요."
+    }
+
+    /// 저장 공간 정리: 지워도 되는 것 (azurctl.sh cleanup의 "item <이름> <바이트> <설명>" 줄)
+    struct CleanupItem: Identifiable { let id: String; let bytes: Int64; let label: String }
+    @Published var cleanupItems: [CleanupItem] = []
+    @Published var showCleanup = false
+
+    static func byteText(_ b: Int64) -> String {
+        b >= 1_073_741_824 ? String(format: "%.1fGB", Double(b) / 1_073_741_824)
+            : b >= 1_048_576 ? String(format: "%.0fMB", Double(b) / 1_048_576) : "1MB 미만"
+    }
+
+    func scanCleanup() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            let (_, out) = await ctlRun("cleanup", timeout: 120)
+            busy = false
+            cleanupItems = out.split(whereSeparator: \.isNewline).compactMap { l in
+                let f = l.split(separator: " ", maxSplits: 3).map(String.init)
+                guard f.count == 4, f[0] == "item", let b = Int64(f[2]) else { return nil }
+                return CleanupItem(id: f[1], bytes: b, label: f[3])
             }
-            notice = "문제 보고 내용을 클립보드에 복사했어요. 열린 GitHub 이슈 양식의 \"런처 보고 내용\" 칸에 붙여 넣어 주세요.\nGitHub 이슈는 누구나 볼 수 있어요. 등록하기 전에 한 번 훑어보고, 보이고 싶지 않은 줄은 지워도 돼요.\n로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 맥 기종, 설정, CPU를 많이 쓰는 프로그램 이름, 최근 기록은 들어 있어요. 같은 내용이 logs/report.md에도 저장돼요."
+            if cleanupItems.isEmpty { notice = "정리할 것이 없어요." } else { showCleanup = true }
+        }
+    }
+
+    func applyCleanup() {
+        guard !busy else { return }
+        if gameRunning { notice = "게임을 끈 뒤에 정리해 주세요."; return }
+        busy = true
+        Task {
+            let (_, out) = await shell([ctl, "cleanup", "--apply"] + cleanupItems.map(\.id), timeout: 600)
+            busy = false
+            cleanupItems = []
+            notice = out.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
@@ -2086,6 +2217,8 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: m.showUpdate)
         .overlay { if m.engineTarget != nil { engineScreen.transition(.opacity) } }
         .animation(.easeInOut(duration: 0.25), value: m.engineTarget)
+        .overlay { if m.showReport { reportScreen.transition(.opacity) } }
+        .animation(.easeInOut(duration: 0.25), value: m.showReport)
         .preferredColorScheme(.dark)
         .alert("알림", isPresented: Binding(get: { m.notice != nil }, set: { if !$0 { m.notice = nil } })) {
             Button("확인") { m.notice = nil }
@@ -2282,6 +2415,49 @@ struct ContentView: View {
     // MARK: 업데이트 화면 (처음 준비 화면과 같은 모양)
 
     /// 엔진 받기 화면: 받을 파일이 있는 엔진을 골랐을 때 떠요. 받을 것을 알리고, 다운로드를 눌러야 받아요.
+    // MARK: 문제 보고 미리 보기
+
+    var reportScreen: some View {
+        HStack(alignment: .top, spacing: 24) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("문제 보고 미리 보기").font(.system(size: 24, weight: .bold))
+                Text("GitHub 이슈는 누구나 볼 수 있어요. 보내기 전에 훑어보고, 보이고 싶지 않은 부분은 빼거나 오른쪽에서 줄을 지워 주세요.")
+                    .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 맥 기종, 설정, CPU를 많이 쓰는 프로그램 이름, 최근 기록은 들어 있어요.")
+                    .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("넣을 부분").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7)).padding(.top, 4)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("요약 (런처·macOS 버전, 맥, 설정)", isOn: .constant(true)).disabled(true)
+                        ForEach(m.reportSections.filter { !$0.title.isEmpty }) { s in
+                            Toggle(s.title, isOn: Binding(get: { s.include }, set: { _ in m.toggleReportSection(s.id) }))
+                        }
+                    }
+                    .toggleStyle(.checkbox).font(.system(size: 12))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("부분을 넣거나 빼면 오른쪽에서 직접 고친 내용은 처음으로 돌아가요.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+                HStack(spacing: 8) {
+                    PanelButton(title: "취소") { m.showReport = false }
+                    PanelButton(title: "복사하고 양식 열기") { m.sendReport() }
+                }
+            }
+            .frame(width: 300, alignment: .leading)
+            TextEditor(text: $m.reportText)
+                .font(.system(size: 11, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .padding(.horizontal, 32).padding(.vertical, 28)
+        .frame(width: Self.width, height: Self.heroHeight + Self.barHeight, alignment: .topLeading)
+        .background { fullArtBackground }
+        .foregroundStyle(.white)
+    }
+
     var engineScreen: some View {
         let to = m.engineTarget ?? "default"
         return TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -3056,6 +3232,7 @@ struct SettingsPanel: View {
     @EnvironmentObject var m: LauncherModel
     let close: () -> Void
     @State private var confirmUninstall = false
+    @State private var confirmRollback = false
     /// 설치 위치: 고른 새 폴더 (nil이 아니면 확인 창을 띄워요), 내장 디스크로 되돌리기 확인
     @State private var moveDest: URL?
     @State private var confirmMoveBack = false
@@ -3134,6 +3311,19 @@ struct SettingsPanel: View {
             Button("취소", role: .cancel) {}
         } message: {
             Text(m.recommendText ?? "")
+        }
+        .confirmationDialog("런처를 v\(m.previousVersion ?? "")으로 되돌릴까요?", isPresented: $confirmRollback) {
+            Button("되돌리기") { m.rollbackLauncher() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("업데이트하기 전 런처(v\(m.previousVersion ?? ""))로 바꾸고 다시 열어요. 설정, 게임, 로그인은 그대로예요. 새 버전은 업데이트 버튼으로 다시 받을 수 있어요.")
+        }
+        .confirmationDialog("저장 공간을 정리할까요?", isPresented: $m.showCleanup) {
+            Button("정리하기 (\(LauncherModel.byteText(m.cleanupItems.reduce(0) { $0 + $1.bytes })))") { m.applyCleanup() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text(m.cleanupItems.map { "· \($0.label): \(LauncherModel.byteText($0.bytes))" }.joined(separator: "\n")
+                 + "\n\n게임, 설정, 지금 쓰는 런타임과 엔진은 건드리지 않아요. 옛 셰이더 캐시를 지우면 그 엔진으로 돌아갈 때 처음 몇 번은 더 끊길 수 있어요.")
         }
         .confirmationDialog("런처를 지울까요?", isPresented: $confirmUninstall) {
             Button("게임은 남기고 지우기") { m.uninstall(keepGame: true) }
@@ -3264,6 +3454,8 @@ struct SettingsPanel: View {
                 .disabled(m.state != .ready)
             actionRow("게임 설치 폴더 열기") { m.openGameFolder() }
             actionRow("런처 데이터 폴더 열기") { m.openDataFolder() }
+            actionRow("저장 공간 정리", "옛 런타임·엔진 꾸러미, 지난 진단, 옛 셰이더 캐시처럼 지워도 되는 것을 찾아요. 지우기 전에 보여줘요.") { m.scanCleanup() }
+                .disabled(m.busy)
             actionRow("기록 폴더 열기") { m.openLogs() }
             groupLine
             actionRow(m.newVersion.map { "v\($0)으로 업데이트" } ?? "업데이트 확인",
@@ -3271,7 +3463,12 @@ struct SettingsPanel: View {
                 if m.newVersion != nil { m.selfUpdate() } else { m.checkNow() }
             }
             .disabled(m.updating || m.updateCheckNote == "확인하는 중…")
-            actionRow("문제 보고", "상태와 기록(개인정보는 가려요)을 복사하고 보고 양식을 열어요. 올린 이슈는 누구나 볼 수 있어요.") { m.report() }
+            if let p = m.previousVersion {
+                actionRow("v\(p)으로 되돌리기", "업데이트하기 전 런처로 돌아가요. 설정과 게임은 그대로예요.") { confirmRollback = true }
+                    .disabled(m.updating || m.gameRunning)
+            }
+            actionRow("문제 보고", "상태와 기록(개인정보는 가려요)을 모아 보여 줘요. 확인하고 고친 뒤 복사해서 보고 양식을 열어요. 올린 이슈는 누구나 볼 수 있어요.") { m.report() }
+                .disabled(m.reportPreparing)
             groupLine
             actionRow("런처 지우기…", "Wine, 넥슨 플러그, 설정, 기록을 지워요. 게임은 남길 수 있어요.", destructive: true) {
                 confirmUninstall = true

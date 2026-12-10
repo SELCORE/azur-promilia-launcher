@@ -5,7 +5,7 @@
 # 필요한 것: Xcode 명령줄 도구 (xcode-select --install)
 set -euo pipefail
 
-VERSION="${LAUNCHER_VERSION:-0.6.5.3}"   # 시험용으로 LAUNCHER_VERSION=0.4.6 처럼 바꿀 수 있어요
+VERSION="${LAUNCHER_VERSION:-0.6.5.4}"   # 시험용으로 LAUNCHER_VERSION=0.4.6 처럼 바꿀 수 있어요
 DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$DIR/dist/Azur Promilia Launcher.app}"
 EXE="AzurPromiliaLauncher"
@@ -18,7 +18,8 @@ swiftc -O -parse-as-library -swift-version 5 \
   -target arm64-apple-macos13.0 \
   -o "$OUT/Contents/MacOS/$EXE" "$DIR/app/Launcher.swift"
 
-cp "$DIR/azurctl.sh" "$DIR/extract_zip.py" "$DIR/rename_font.py" "$OUT/Contents/Resources/"
+cp "$DIR/azurctl.sh" "$DIR/extract_zip.py" "$DIR/rename_font.py" "$DIR/pe_sigcheck.py" "$OUT/Contents/Resources/"
+mkdir -p "$OUT/Contents/Resources/lib"; cp "$DIR"/lib/*.sh "$OUT/Contents/Resources/lib/"
 
 # 게임 중 넥슨 플러그를 최소화하는 작은 Windows 도우미 (app/plugmin.c). mingw-w64가 있을 때만 만들어요.
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then

@@ -48,6 +48,14 @@
 - 이 기능은 0.4.8부터 있어요. 0.4.7 이하에서는 한 번만 직접 받아 주세요.
 - 터미널에서는 `./azurctl.sh self-update --app "/Applications/Azur Promilia Launcher.app"`로 바로 바꿀 수 있어요.
 
+### 이전 버전으로 되돌리기 (0.6.5.4부터)
+
+- 런처 안에서 업데이트하면 바꾸기 전 런처를 zip으로 한 벌 남겨요 (`~/Library/Caches/local.azur-promilia-launcher/previous`).
+- 새 버전에 문제가 있으면 설정 → 빠른 작업의 **v… 으로 되돌리기**를 눌러요. 런처가 잠깐 꺼졌다가 이전 버전으로 다시 열려요. 설정, 게임, 로그인은 그대로예요.
+- 새 런처가 아예 켜지지 않으면 터미널에서:
+  `"/Applications/Azur Promilia Launcher.app/Contents/Resources/azurctl.sh" self-rollback --app "/Applications/Azur Promilia Launcher.app"`
+- 되돌린 뒤에는 남겨 둔 zip을 지워요. 0.6.5.3 이하에서 업데이트했으면 남겨 둔 것이 없어요.
+
 ## 제거
 
 1. 런처 창의 **지우기…** 를 눌러요.

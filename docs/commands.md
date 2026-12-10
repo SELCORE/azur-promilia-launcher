@@ -19,7 +19,9 @@
 | `./azurctl.sh recommend [--apply]` | 이 맥에 맞는 권장 설정 보기 / 바꾸기 |
 | `./azurctl.sh wine-terminal` | Wine 환경이 잡힌 터미널을 열어요 |
 | `./azurctl.sh move-home <폴더>` / `--internal` | 설치 위치를 다른 디스크로 옮기기 / 내장 디스크로 되돌리기 |
-| `./azurctl.sh self-update --app <런처 .app>` | GitHub 릴리스의 새 런처로 바꿔요 (런처의 **업데이트** 버튼이 써요) |
+| `./azurctl.sh self-update --app <런처 .app>` | GitHub 릴리스의 새 런처로 바꿔요 (런처의 **업데이트** 버튼이 써요). 바꾸기 전 런처는 zip으로 한 벌 남겨요 |
+| `./azurctl.sh self-rollback --app <런처 .app>` / `--check` | 업데이트하기 전 런처로 되돌려요 / 되돌릴 수 있는 버전 보기 (설정의 **v… 으로 되돌리기**) |
+| `./azurctl.sh cleanup` / `--apply [항목...]` | 지워도 되는 것 보기 / 지우기: 옛 런타임 압축(`runtime`), 지금 런타임에 맞지 않는 엔진 꾸러미(`engines`), 7일 지난 진단·프레임 기록(`logs`), 지금 엔진이 안 쓰는 옛 DXMT 셰이더 캐시(`shaders`), 예전 런처의 임시 폴더(`leftovers`). 설정의 **저장 공간 정리** |
 | `./azurctl.sh live` | 지금 상태 한 줄 (넥슨 플러그, 게임, 게임 CPU·메모리, 배터리) |
 | `./azurctl.sh playtime` | 게임을 켜 둔 시간 한 줄 (전체, 오늘, 최근 7일, 판 수) |
 | `./azurctl.sh versions` | 넥슨·게임 구성 요소(게임, 게임 엔진, NGM, 넥슨 플러그, 보안 모듈)의 지금 버전, 바뀐 기록, 최근 실행 결과 (잘 끝남, 충돌, 금방 꺼짐, 굳음, 안 켜짐) |

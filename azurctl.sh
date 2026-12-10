@@ -25,6 +25,8 @@
 #           live (지금 상태 한 줄),
 #           verify-runtime / repair-runtime (런타임 파일 검사 / 고치기), engine [default|lite|test|dxmt|d3dmetal] (엔진 보기 / 바꾸기), gptk-import [dmg] (받아 둔 GPTK로 D3DMetal 엔진 만들기)
 #           self-update --app <런처 .app> (GitHub 릴리스의 새 런처로 바꾸기. 런처의 업데이트 버튼이 불러요)
+#           self-rollback --app <런처 .app> (업데이트 전 런처로 되돌리기. 런처 안에서 업데이트한 뒤에만 돼요)
+#           cleanup [--apply [항목...]] (옛 런타임·엔진 꾸러미, 지난 진단, 옛 셰이더 캐시처럼 지워도 되는 것 보기 / 지우기)
 #           force-quit (진단을 남기고 게임과 Wine을 끄기. 런처의 ⌃⌥⌘G가 불러요)
 #           versions (넥슨·게임 구성 요소 버전, 바뀐 기록, 최근 실행 결과), crash-seen (충돌 진단 알림 지우기. 런처가 불러요)
 #           frames [on|off|list|<파일>] (프레임 기록: 게임 한 판의 프레임 시간과 GPU 시간으로 끊김과 알맞은 FPS 상한을 봐요)
@@ -40,6 +42,8 @@ PREFIX="$APP_HOME/prefix"
 LOG_DIR="$APP_HOME/logs"
 DRIVE_C="$PREFIX/drive_c"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# 나눠 둔 부분(lib/*.sh)은 이 파일 옆에 있어요. 테스트처럼 source로 불러도 찾게 BASH_SOURCE를 써요.
+AZ_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
@@ -59,6 +63,26 @@ GL_FLAGS="--use-gl=swiftshader --use-angle=swiftshader --in-process-gpu"
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '주의: %s\n' "$*" >&2; }
 die()  { printf '오류: %s\n' "$*" >&2; exit 1; }
+# 폴더 지우기는 모두 이걸로 해요. 경로가 비었거나, 상대 경로거나, ..이 섞였거나, 홈·Library 같은 큰 폴더거나,
+# 홈·외장 디스크·임시 폴더 밖이면 지우지 않고 멈춰요 (변수가 비거나 잘못 채워져도 엉뚱한 곳을 지우지 않게).
+safe_rm() { # <경로>...
+  local p q
+  for p in "$@"; do
+    q="$p"; while [ "$q" != "${q%/}" ]; do q="${q%/}"; done
+    case "$q" in
+      ''|[!/]*|*/..|*/../*|*/.|*/./*|*//*) die "지우려던 경로가 이상해서 멈췄어요: '$p'" ;;
+    esac
+    case "$q" in
+      "$HOME"|"$HOME"/Library|"$HOME/Library/Application Support"|"$HOME"/Library/Caches|"$HOME"/Applications|"$HOME"/Desktop|"$HOME"/Documents|"$HOME"/Downloads)
+        die "지우려던 경로가 너무 큰 폴더라서 멈췄어요: $q" ;;
+      "$HOME"/?*|/Volumes/?*/?*|/private/tmp/?*|/tmp/?*|/private/var/folders/?*/?*/?*/?*|/var/folders/?*/?*/?*/?*) ;;
+      # 런처 데이터는 다른 디스크의 아무 폴더로나 옮길 수 있어요 (move-home). 그 폴더 이름은 늘 이거예요.
+      /?*/"Azur Promilia Launcher"|/?*/"Azur Promilia Launcher"/*|/?*/"Azur Promilia Launcher".*) ;;
+      *) die "지우려던 경로가 홈·외장 디스크·임시 폴더 밖이라서 멈췄어요: $q" ;;
+    esac
+    command rm -rf -- "$q"
+  done
+}
 
 wine_env() { # 런타임에 넣어 둔 FreeType, GnuTLS 등을 Wine이 찾도록 해요
   hid_hz_once
@@ -179,7 +203,7 @@ cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설
   local tmp; tmp="$(mktemp -d)"
   local cached="$APP_HOME/cache/$RUNTIME_NAME.tar.xz" official=1
   if [ "${1:-}" = "--from" ]; then
-    [ -f "${2:-}" ] || { rm -rf "$tmp"; die "런타임 파일이 없어요: ${2:-}"; }
+    [ -f "${2:-}" ] || { safe_rm "$tmp"; die "런타임 파일이 없어요: ${2:-}"; }
     cp "$2" "$tmp/runtime.tar.xz"
     # 직접 넣은 파일이 공식 런타임과 다르면(시험용 빌드) 받아 둔 공식 파일 자리에 두지 않아요.
     [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || official=0
@@ -188,22 +212,22 @@ cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설
     cp -c "$cached" "$tmp/runtime.tar.xz" 2>/dev/null || cp "$cached" "$tmp/runtime.tar.xz"
   else
     fetch "$RUNTIME_URL" "$tmp/runtime.tar.xz" "Wine + DXMT 런타임"
-    [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || { rm -rf "$tmp"; die "런타임 파일 체크섬이 맞지 않아요."; }
+    [ "$(sha_of "$tmp/runtime.tar.xz")" = "$RUNTIME_SHA256" ] || { safe_rm "$tmp"; die "런타임 파일 체크섬이 맞지 않아요."; }
   fi
   mkdir -p "$tmp/x" && tar -xJf "$tmp/runtime.tar.xz" -C "$tmp/x"
   [ -x "$tmp/x/wine/bin/wine" ] && [ -f "$tmp/x/wine/lib/wine/x86_64-unix/winemetal.so" ] \
-    || { rm -rf "$tmp"; die "런타임 압축 안에 Wine이나 DXMT가 없어요."; }
+    || { safe_rm "$tmp"; die "런타임 압축 안에 Wine이나 DXMT가 없어요."; }
   xattr -dr com.apple.quarantine "$tmp/x/wine" 2>/dev/null || true
   runtime_manifest "$tmp/x/wine" > "$tmp/x/wine/.azur-manifest"   # 파일 검사용 기준 (verify-runtime)
   # Wine Mono는 런타임 압축에 없고 따로 받아 wine 폴더 안에 둔 것이라, 런타임을 바꿀 때 잠깐 옮겨 뒀다가
   # 되돌려요. 안 그러면 런타임이 바뀔 때마다 Wine Mono를 다시 받아요.
   local mono_keep="$APP_HOME/.mono-keep-$MONO_VER"
-  if [ -d "$(mono_dir)/lib" ]; then rm -rf "$mono_keep"; mv "$(mono_dir)" "$mono_keep"; fi
-  rm -rf "$WINE_DIR"; mv "$tmp/x/wine" "$WINE_DIR"
+  if [ -d "$(mono_dir)/lib" ]; then safe_rm "$mono_keep"; mv "$(mono_dir)" "$mono_keep"; fi
+  safe_rm "$WINE_DIR"; mv "$tmp/x/wine" "$WINE_DIR"
   if [ -d "$mono_keep/lib" ] && [ ! -e "$(mono_dir)" ]; then   # 지난번에 도중에 멈춰 남은 것도 여기서 되돌려요
     mkdir -p "$WINE_DIR/share/wine/mono"; mv "$mono_keep" "$(mono_dir)"
   fi
-  rm -rf "$APP_HOME"/.mono-keep-*
+  safe_rm "$APP_HOME"/.mono-keep-*
   mkdir -p "$APP_HOME/cache"
   if [ "$official" = 1 ]; then
     # 받은 압축 파일은 남겨 둬서, 파일이 깨졌을 때 다시 받지 않고 고칠 수 있게 해요 (repair-runtime).
@@ -214,7 +238,7 @@ cmd_install_runtime() { # [--from <런타임 tar.xz>]  Wine + DXMT 런타임 설
     echo "$(sha_of "$tmp/runtime.tar.xz" | cut -c1-12) $(basename "$2")" > "$WINE_DIR/.azur-runtime-custom"
     echo "@note 공식 런타임과 다른 파일을 깔았어요 (시험용). 공식 런타임으로 돌아가려면: ./azurctl.sh repair-runtime"
   fi
-  rm -rf "$tmp"
+  safe_rm "$tmp"
   echo "$RUNTIME_NAME" > "$WINE_DIR/.azur-runtime"   # 어떤 런타임인지 기록 (바뀌면 다시 받아요)
   echo "Wine: $(w --version 2>/dev/null) + DXMT"
   engine_sync || true   # 저사양 엔진을 골라 뒀으면 새 런타임에 다시 깔아요
@@ -317,522 +341,14 @@ PY
 )"
   echo "$RUNTIME_NAME" > "$WINE_DIR/.azur-runtime"
   rm -f "$WINE_DIR/.azur-runtime-custom"
-  rm -rf "$tmp"
+  safe_rm "$tmp"
   echo "런타임 파일 ${n}개를 고쳤어요."
 }
 
 runtime_current() { [ -x "$WINE_DIR/bin/wine" ] && [ "$(cat "$WINE_DIR/.azur-runtime" 2>/dev/null)" = "$RUNTIME_NAME" ]; }
 
-# ---- 엔진 (기본 / 저사양 / 시험 / DXMT 개발판) ----
-# 엔진을 바꾸면 전에 쓰던 엔진의 파일을 지우고 새 엔진의 파일을 깔아요. 두 엔진을 함께 두지 않아요.
-# 엔진들은 같은 소스에서 빌드해서 파일 몇 개만 달라요 (runtime/build-runtime.sh의 VARIANT). 그래서
-#   저사양이나 시험 엔진으로 갈 때는 다른 파일만 든 꾸러미(약 9MB)를 받아서 깔고,
-#   기본으로 돌아올 때는 받아 둔 공식 런타임 압축에서 그 파일만 다시 꺼내 깔고 꾸러미는 지워요.
-#   저사양과 시험 사이를 오갈 때는 기본을 거쳐요.
-# 바꾼 결과는 그 엔진의 런타임 전체를 새로 푼 것과 파일 하나하나가 같아요.
-# 저사양과 시험 엔진은 실행 파일은 같고, 꾸러미에 든 share/wine/azur-engine.env 가 켜는 기능이 달라요.
-# 런처가 같은 이름의 환경 변수를 넘기면 그 값이 이겨요.
-#   저사양 (lite): 컨트롤러 입력을 화면 주사율만큼만 전달 (최소 60, hid_hz_once. DualSense는 초당 250번 보내요)
-#                  + 로딩 때 텍스처 업로드를 16MB씩 나눠 GPU로 보내기 (DXMT 10번 패치, DXMT_STAGING_CAP_MB=16).
-#                    시험 창에서 텍스처 341MB를 한 프레임에 만들 때 그래픽 메모리 최대 695→439MB, 다 쓴 뒤에도 남는
-#                    업로드용 메모리 353→97MB, 세 번 거듭 로딩하면 1079→439MB. 켠 채 게임이 굳으면 감시가 다음 실행부터
-#                    꺼요(STAGING_AUTO_OFF).
-#                  + 게임 창이 하나도 안 보이는 동안(최소화, 다른 창에 다 가려짐) 프레임 낮추기 (DXMT 11번 패치,
-#                    DXMT_HIDDEN_FPS=15): 가려지고 1초 뒤부터 30 FPS, 1분 뒤부터 15 FPS. macOS는 안 보이는 창을 늦추지
-#                    않고 프레임 상한도 그때는 안 들어서, 시험 창(60Hz, 상한 60)이 가려지면 60 → 120 FPS로 오히려 올랐어요.
-#                    낮춘 동안은 DXMT가 HIDDEN_BEAT 파일을 1초마다 건드려서 감시가 굳은 게임과 구별해요 (stall_tick).
-#                    켠 채 게임이 굳으면 감시가 다음 실행부터 꺼요(HIDDEN_AUTO_OFF).
-#                  + 빠진 초기화 다시 하기 (DXMT 12번 패치, DXMT_INIT_GUARD=1): DXMT는 텍스처나 버퍼를 처음 채울 자리를
-#                    못 잡으면 밀린 일을 GPU로 보낸 뒤 그 채우기를 건너뛰어요 (명령 힙 1MB가 찼을 때, 0으로 채울 버퍼를
-#                    키울 때, Metal이 업로드 블록이나 그 버퍼를 안 줬을 때). 켜면 건너뛰지 않고 두 번까지 다시 해요.
-#                    시험 프로그램에서 BC7 256x256 텍스처 3,000개를 한 프레임에 만들면 되읽은 387,000줄 가운데 5줄이
-#                    틀렸는데 0줄이 됐어요 (16MB씩 나눠 보내면 명령 힙이 차기 전에 보내서 그 시험은 원래도 안 틀려요).
-#                    Metal이 업로드 블록을 한 번 안 주면 원본은 그 빈 블록을 링에 둔 채 계속 돌려 써서 그 뒤 업로드가
-#                    되풀이해서 빠져요: 시험용으로 블록 하나를 거절시키면 라운드마다 65,600줄 가운데 약 6,000줄, 16MB
-#                    상한에서는 약 23,000줄이 틀렸고, 켜면 0줄이에요 (빈 블록은 링에서 빼고, 보낸 묶음을 2초까지 기다려
-#                    끝난 블록을 다시 써요). 진짜 맥에서 Metal이 블록을 거절하는 일이 있는지는 아직 몰라요.
-#                    GPU에서 실패한 업로드는 d3d11 기록에 "azur init-guard: upload N failed"로 남겨요 (원래는 안 남아요).
-#                    실제 게임에서 화면이 달라지는지는 아직 못 봤어요. 켠 채 게임이 굳으면 감시가 다음 실행부터
-#                    꺼요(INIT_GUARD_AUTO_OFF).
-#                  + 장치를 읽을 때 메모리 잠금을 쥔 채 기다리지 않기, 화면 색 정보를 2초 동안 기억하기.
-#                  M5 Pro 실제 게임에서 재니(DualSense 연결, 그때는 초당 100번 제한, 같은 자리 3분씩, 2026-12-03)
-#                  FPS는 같고 CPU만 코어의 약 16% 줄었어요. 컨트롤러를 안 쓰면 차이가 없고,
-#                  코어나 메모리가 적은 맥에서 FPS나 로딩으로 이어지는지는 아직 못 쟀어요.
-#                  그런 맥에 권하기만 하고(engine_recommended) 알아서 바꾸지는 않아요.
-#   시험 (test):   개발 중인 변경을 먼저 켜 보는 엔진. p13: QueryPerformanceCounter를 시스템 콜 없이 계산하기
-#                  (WINE_AZUR_QPC_USER=1, runtime/patches/apply.py 15). 켠 채 게임이 굳거나 충돌하면 감시가 다음
-#                  실행부터 꾸러미의 기본값을 읽지 않게 해요(TEST_AUTO_OFF, 시험 엔진을 다시 고르면 다시 켜져요).
-#                  p12까지 켜던 두 가지(장치 읽기 때 메모리 잠금, 화면 색 정보 캐시)는 게임에서 효과가 없어서 뺐어요.
-# 꾸러미는 정해진 기본 런타임(ENGINE_BASE)에 맞춰 만든 것이라, RUNTIME_NAME을 올리면 꾸러미도 새로 만들어야 해요.
-# 맞는 꾸러미가 없으면(체크섬을 비우면) 그 엔진은 고를 수 없고, 골라 둔 설정이 있어도 기본 엔진으로 돌아요.
-ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
-ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13r2-engines"
-ENGINE_NAMES="lite test dxmt d3dmetal"
-# 저사양 꾸러미 p15-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와, 11번과
-# 12번 패치(빠진 초기화 다시 하기)가 든 d3d11.dll이 들어 있어요. 기본 런타임 p13은 그 패치들 없이 빌드한 것이라서요
-# (기본 런타임을 그 패치들로 다시 빌드하면 다시 2KB가 돼요). winemetal.so는 p14-lite에 든 것과 같은 파일이에요.
-ENGINE_LITE_REV="p15-lite"
-ENGINE_LITE_SHA256="a3594620cf4da93e82edddeff942f4c0af7e088834c8be8f98f7cd934399be16"
-ENGINE_LITE_BYTES=9595104
-ENGINE_TEST_REV="p13r2-test"
-ENGINE_TEST_SHA256="6a2e084c625fe2a0493ed5258e9a556eb77c610824c5b4b2ea83523e7781bff8"
-ENGINE_TEST_BYTES=1128
-# DXMT 개발판 (dxmt): 그래픽 변환기 DXMT만 정식판 0.80 대신 개발 중인 최신 소스(main, 2026-12-02의 41cb137)로 바꿔요.
-#   Wine 쪽은 기본 엔진과 같아요. 0.80 뒤로 셰이더 변환과 D3D11 쪽 고침이 들어가 있어서 맥에 따라 더 잘 돌 수도,
-#   새 문제가 생길 수도 있어요. 우리 수정(자동 HDR, GPU 멈춤 방지 등)은 runtime/patches/dxmt-main-apply.py로 옮겨 얹었어요.
-#   시험 창(D3D11, 64비트·32비트)에서 화면 내보내기·업스케일·자동 HDR·주사율 상한이 도는 것을 확인했고,
-#   실제 게임은 M5 Pro 한 대에서 2026-12-03부터 써 봤어요. 꾸러미가 받는 곳이 달라서 주소를 따로 둬요.
-#   꾸러미는 41cb137에 늦은 프레임 추적(dxmt-main-apply.py 9)과 0.80 쪽 패치 9·10(기록 바로 쓰기, 업로드 나눠 보내기,
-#   기본 꺼짐)을 더한 거예요. 프레임 기록을 켜면 늦은 프레임마다 "azur spike" 줄을 남겨요.
-#   p15 꾸러미(2026-12-09, p13r2 런타임 기준)는 0.80 쪽 11·12(안 보일 때 프레임 낮추기, 빠진 초기화 다시 하기)의 코드도
-#   들어 있지만 이 엔진에서는 꺼져 있어요 (DXMT_HIDDEN_FPS, DXMT_INIT_GUARD를 직접 주면 켜져요).
-ENGINE_DXMT_REV="dxmt-main-41cb137-p15"
-ENGINE_DXMT_SHA256="fd14dd0cce5f27d6d25d0469a39305a88fa7f07a0dfab9afb852e285428ef88e"
-ENGINE_DXMT_BYTES=11496008
-ENGINE_DXMT_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/engine-dxmt-main-41cb137-p15"
-# 직접 받아 둔 꾸러미를 두는 폴더: 여기에 체크섬이 맞는 꾸러미가 있으면 받지 않고 그걸 써요 (인터넷 없이 깔 때, 올리기 전에 써 볼 때).
-ENGINE_LOCAL_DIR="$APP_HOME/engine-packages"
-# D3DMetal (d3dmetal): 그래픽 변환기를 DXMT 대신 Apple Game Porting Toolkit의 D3DMetal로 바꿔요 (64비트 D3D10/11/12).
-#   D3DMetal은 런처가 받아 주지 않아요. 쓰는 사람이 Apple 개발자 사이트에서 받은 "Evaluation environment for
-#   Windows games" 디스크 이미지에서 gptk-import 가 꾸러미를 만들어 engine-packages 폴더에 둬요. 그 꾸러미의
-#   버전·체크섬·크기는 d3dmetal.info 에 적어요 (이 파일이 없으면 이 엔진은 고를 수 없어요).
-#   DXMT의 기능(자동 HDR, MetalFX 업스케일, 프레임 상한)은 이 엔진에서 듣지 않아요. 32비트 프로그램은 그대로 DXMT로 그려요.
-GPTK_INFO="$ENGINE_LOCAL_DIR/d3dmetal.info"
-ENGINE_ENV_REL="share/wine/azur-engine.env"     # 엔진의 기본값 파일 (기본 엔진에는 없어요)
-# 깔린 엔진: 이 파일이 없으면 기본. 있으면 첫 줄이 "<엔진> <꾸러미 버전>", 다음 줄부터 그 엔진이 깐 파일 목록
-# ("R <경로>" 기본 엔진의 파일을 지우고 깐 것, "A <경로>" 기본 엔진에는 없던 것, "L <경로>" 기본 엔진에는 없던 링크).
-ENGINE_MARK="$WINE_DIR/.azur-engine"
-
-# engine_spec <엔진>  그 엔진의 꾸러미 정보를 E_REV E_SHA256 E_BYTES E_TITLE E_FILE E_URL 에 넣어요.
-# 모르는 엔진이거나 지금 런타임에 맞는 꾸러미가 없으면 1
-engine_spec() {
-  E_REV="" E_SHA256="" E_BYTES=0 E_TITLE="" E_FILE="" E_URL=""
-  local base="$ENGINE_URL_BASE"
-  case "$1" in
-    lite) E_REV="$ENGINE_LITE_REV"; E_SHA256="$ENGINE_LITE_SHA256"; E_BYTES="$ENGINE_LITE_BYTES"; E_TITLE="저사양" ;;
-    test) E_REV="$ENGINE_TEST_REV"; E_SHA256="$ENGINE_TEST_SHA256"; E_BYTES="$ENGINE_TEST_BYTES"; E_TITLE="시험" ;;
-    dxmt) E_REV="$ENGINE_DXMT_REV"; E_SHA256="$ENGINE_DXMT_SHA256"; E_BYTES="$ENGINE_DXMT_BYTES"; E_TITLE="DXMT 개발판"; base="$ENGINE_DXMT_URL_BASE" ;;
-    d3dmetal)
-      [ -f "$GPTK_INFO" ] || return 1
-      E_REV="$(sed -n 's/^rev=//p' "$GPTK_INFO" | head -1)"; E_SHA256="$(sed -n 's/^sha256=//p' "$GPTK_INFO" | head -1)"
-      E_BYTES="$(sed -n 's/^bytes=//p' "$GPTK_INFO" | head -1)"; E_TITLE="D3DMetal"; base=""
-      [[ "$E_REV" =~ ^d3dmetal-[0-9A-Za-z.]+$ ]] && [[ "$E_SHA256" =~ ^[0-9a-f]{64}$ ]] && [[ "$E_BYTES" =~ ^[0-9]+$ ]] || { E_SHA256=""; return 1; } ;;
-    *) return 1 ;;
-  esac
-  [ -n "$E_SHA256" ] && [ "$ENGINE_BASE" = "$RUNTIME_NAME" ] || return 1
-  E_FILE="$APP_HOME/cache/azur-engine-overlay-$E_REV.tar.xz"
-  [ -z "$base" ] || E_URL="$base/azur-engine-overlay-$E_REV.tar.xz"   # 주소가 없는 엔진은 직접 넣어 둔 꾸러미로만 깔아요
-}
-# 그 엔진의 꾸러미가 이미 있어요 (받아 둔 것, 또는 직접 넣어 둔 것). engine_spec을 먼저 불러요.
-engine_package_have() {
-  if [ -f "$E_FILE" ] && [ "$(sha_of "$E_FILE")" = "$E_SHA256" ]; then return 0; fi
-  local own; own="$ENGINE_LOCAL_DIR/$(basename "$E_FILE")"
-  [ -f "$own" ] && [ "$(sha_of "$own")" = "$E_SHA256" ]
-}
-engine_available() { # 지금 런타임에 깔 수 있는 엔진 이름 (기본 말고)
-  local e out=""
-  for e in $ENGINE_NAMES; do if engine_spec "$e"; then out="$out $e"; fi; done
-  echo "${out# }"
-}
-engine_installed() { # default | lite | test | stale (예전 꾸러미가 깔려 있어요)
-  local first name rev
-  first="$(head -1 "$ENGINE_MARK" 2>/dev/null || true)"
-  name="${first%% *}"; rev="${first#* }"
-  if [ -z "$name" ]; then echo default
-  elif engine_spec "$name" && [ "$rev" = "$E_REV" ]; then echo "$name"
-  else echo stale; fi
-}
-engine_wanted() { # 설정에서 고른 엔진. 그 엔진을 깔 수 없는 런타임이면 기본
-  local e; e="$(setting engine)"
-  # 안전하게 켜기(play --safe)는 그 판만 기본 엔진으로 켜요. 엔진도 실험 설정이라, 엔진을 그대로 두면 또 꺼졌을 때
-  # "실험 설정 때문은 아니에요"라고 잘못 알렸어요. 기본 엔진의 파일은 받아 둔 공식 런타임 압축에서 꺼내요 (M5 Pro에서
-  # 10초쯤). 그게 없으면 한 번 누른 안전하게 켜기가 296MB를 받게 되니, 그때는 엔진을 그대로 두고 기록에 남겨요
-  # (safe_mark). 다음에 보통으로 켜면 engine_sync가 설정의 엔진으로 다시 깔아요 (꾸러미는 남겨 둬요).
-  if [ "${AZUR_SAFE:-}" = 1 ] && [ "$e" != default ] && runtime_tarball_have; then echo default; return 0; fi
-  if [ "$e" != default ] && engine_spec "$e" && runtime_current && [ ! -f "$WINE_DIR/.azur-runtime-custom" ]; then
-    echo "$e"
-  else echo default; fi
-}
-engine_label() { # 사람이 읽는 이름
-  local e; e="$(engine_installed)"
-  case "$e" in
-    default) echo "기본" ;;
-    stale) echo "예전 꾸러미 ($(head -1 "$ENGINE_MARK" 2>/dev/null))" ;;
-    *) engine_spec "$e"; echo "$E_TITLE ($E_REV)" ;;
-  esac
-}
-engine_recommended() { # 이 맥에 권하는 엔진: 고성능 코어가 4개 이하이거나 메모리가 8GB 이하면 저사양 (권하기만 해요)
-  local pcores mem
-  pcores="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 0)"
-  mem="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-  [[ "$pcores" =~ ^[0-9]+$ ]] || pcores=0
-  [[ "$mem" =~ ^[0-9]+$ ]] || mem=0
-  if engine_spec lite && { { [ "$pcores" -ge 1 ] && [ "$pcores" -le 4 ]; } || { [ "$mem" -ge 1 ] && [ "$mem" -le 8589934592 ]; }; }; then
-    echo lite
-  else echo default; fi
-}
-
-# 한 엔진의 파일을 지우고 다른 엔진의 파일을 깔아요. 검사 기준(.azur-manifest)의 그 줄도 함께 고쳐서,
-# 바꾼 뒤에도 런타임 검사가 통과하고 다른 파일이 깨지면 여전히 잡아내요. 파일을 지우는 일은 여기서만 하고,
-# wine 폴더 안의 일반 파일만 지워요 (폴더, 링크, 폴더 밖을 가리키는 경로는 건드리지 않아요).
-#   install <새 엔진의 파일을 푼 wine 폴더>          그 안의 파일을 모두 깔아요. 출력: 깐 파일마다 "R <경로>" 또는 "A <경로>",
-#           꾸러미에 든 링크(wine 폴더 안쪽을 가리키는 것만)는 "L <경로>"
-#   remove  <기본 엔진의 파일을 푼 wine 폴더> <표식>  표식의 R 파일은 지우고 기본 엔진 것을 깔고, A 파일은 지워요. 출력: 파일 수
-#           기본 엔진의 파일이 하나라도 없으면 아무것도 안 바꾸고 3으로 끝나요.
-#   members <표식>                                    표식의 R 파일 경로 (공식 런타임 압축에서 꺼낼 이름: wine/<경로>)
-#   clean   <표식> [경로...]                          표식의 A 파일과 넘겨받은 경로를 지워요 (검사 기준은 그대로)
-#   packages <cache 폴더> [남길 파일 이름]            받아 둔 엔진 꾸러미(azur-engine-overlay-*) 가운데 남길 것 말고는 지워요
-engine_files() {
-  python3 -I - "$WINE_DIR" "$@" <<'PY'
-import hashlib, os, shutil, sys
-wine, mode = sys.argv[1], sys.argv[2]
-man = os.path.join(wine, ".azur-manifest")
-
-def sha(p):
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
-    return h.hexdigest()
-
-def put(new, dst):  # 옆에 새 파일을 써 놓고 이름을 바꿔요: 전의 파일은 이때 지워지고, 도중에 멈춰도 반쪽 파일이 남지 않아요
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copy2(new, dst + ".azur-new")
-    os.replace(dst + ".azur-new", dst)
-
-def drop(rel):      # wine 폴더 안의 일반 파일 하나만 지워요
-    p = os.path.join(wine, rel)
-    if inside(rel) and os.path.isfile(p) and not os.path.islink(p): os.remove(p)
-
-def rows_of(path):  # [sha 또는 "link", 나머지]
-    with open(path, encoding="utf-8") as fh:
-        return [line.rstrip("\n").split("\t", 1) for line in fh if "\t" in line]
-
-def write_rows(rows):
-    with open(man + ".azur-new", "w", encoding="utf-8") as fh:
-        fh.write("".join("\t".join(r) + "\n" for r in rows))
-    os.replace(man + ".azur-new", man)
-
-def inside(rel):
-    return bool(rel) and not os.path.isabs(rel) and ".." not in rel.split("/")
-
-def link_ok(rel, target):  # 꾸러미의 링크는 wine 폴더 안쪽을 가리키는 상대 경로만 받아요
-    if not target or os.path.isabs(target): return False
-    return inside(os.path.normpath(os.path.join(os.path.dirname(rel), target)))
-
-def unlink(rel):    # 엔진이 만든 링크 하나만 지워요
-    p = os.path.join(wine, rel)
-    if inside(rel) and os.path.islink(p): os.remove(p)
-
-def prune(rels):    # 파일을 지워서 빈 폴더가 됐으면 그 폴더도 지워요 (wine 폴더 안에서만)
-    for rel in rels:
-        d = os.path.dirname(rel)
-        while d and inside(d):
-            try: os.rmdir(os.path.join(wine, d))
-            except OSError: break
-            d = os.path.dirname(d)
-
-def marked(path):   # 표식의 목록: (지우고 깐 것, 새로 생긴 것, 새로 생긴 링크)
-    replaced, added, linked = [], [], []
-    try:
-        with open(path, encoding="utf-8") as fh: lines = fh.read().split("\n")[1:]
-    except OSError:
-        lines = []
-    for line in lines:
-        kind, _, rel = line.partition(" ")
-        if not inside(rel): continue
-        if kind == "R": replaced.append(rel)
-        elif kind == "A": added.append(rel)
-        elif kind == "L": linked.append(rel)
-    return replaced, added, linked
-
-if mode == "install":
-    src = sys.argv[3]
-    files, links = [], []
-    for d, dirs, names in os.walk(src):
-        dirs.sort()
-        for n in sorted(dirs + names):
-            p = os.path.join(d, n); rel = os.path.relpath(p, src)
-            if os.path.islink(p):
-                if not link_ok(rel, os.readlink(p)): sys.exit("꾸러미에 폴더 밖을 가리키는 링크가 있어요: " + n)
-                links.append((rel, os.readlink(p)))
-            elif os.path.isdir(p): continue
-            elif not os.path.isfile(p): sys.exit("꾸러미에 일반 파일이 아닌 것이 있어요: " + n)
-            else: files.append(rel)
-    if not files: sys.exit("꾸러미가 비어 있어요.")
-    for rel in files:
-        if os.path.islink(os.path.join(wine, rel)): sys.exit("런타임의 링크는 바꾸지 않아요: " + rel)
-    for rel, target in links:
-        if os.path.lexists(os.path.join(wine, rel)): sys.exit("런타임에 이미 있는 것은 링크로 바꾸지 않아요: " + rel)
-    rows = rows_of(man)
-    known = {r[1]: r for r in rows if r[0] != "link"}
-    out = []
-    for rel in files:
-        had = os.path.isfile(os.path.join(wine, rel))
-        put(os.path.join(src, rel), os.path.join(wine, rel))
-        h = sha(os.path.join(wine, rel))
-        if rel in known: known[rel][0] = h
-        else: rows.append([h, rel])
-        out.append(("R " if had else "A ") + rel)
-    for rel, target in links:
-        dst = os.path.join(wine, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        os.symlink(target, dst)
-        rows.append(["link", target + "\t" + rel])
-        out.append("L " + rel)
-    write_rows(rows)
-    print("\n".join(out))
-elif mode == "remove":
-    src = sys.argv[3]
-    replaced, added, linked = marked(sys.argv[4])
-    if not replaced and not added: sys.exit(3)
-    for rel in replaced:
-        p = os.path.join(src, rel)
-        if os.path.islink(p) or not os.path.isfile(p): sys.exit(3)     # 깔 기본 엔진 파일이 없어요
-    rows = rows_of(man)
-    known = {r[1]: r for r in rows if r[0] != "link"}
-    for rel in replaced:
-        put(os.path.join(src, rel), os.path.join(wine, rel))
-        h = sha(os.path.join(wine, rel))
-        if rel in known: known[rel][0] = h
-        else: rows.append([h, rel])
-    for rel in added: drop(rel)
-    for rel in linked: unlink(rel)
-    prune(added + linked)
-    gone, ungone = set(added), set(linked)
-    write_rows([r for r in rows if (r[0] == "link" and r[1].split("\t")[-1] not in ungone)
-                or (r[0] != "link" and r[1] not in gone)])
-    print(len(replaced) + len(added) + len(linked))
-elif mode == "members":
-    for rel in marked(sys.argv[3])[0]: print("wine/" + rel)
-elif mode == "clean":
-    m = marked(sys.argv[3])
-    for rel in m[1] + sys.argv[4:]: drop(rel)
-    for rel in m[2]: unlink(rel)
-    prune(m[1] + m[2])
-elif mode == "packages":
-    cache, keep = sys.argv[3], sys.argv[4:]
-    if os.path.isdir(cache):
-        for n in os.listdir(cache):
-            p = os.path.join(cache, n)
-            if n.startswith("azur-engine-overlay-") and n not in keep and os.path.isfile(p) and not os.path.islink(p):
-                os.remove(p)
-else:
-    sys.exit("install, remove, members, clean, packages 중 하나")
-PY
-}
-
-engine_fetch() { # <엔진>  그 엔진의 꾸러미를 받아 둬요 (받아 둔 것이 맞으면 그대로 써요). 다른 엔진의 꾸러미는 지워요
-  engine_spec "$1" || return 1
-  local part="$E_FILE.part"
-  engine_files packages "$APP_HOME/cache" "$(basename "$E_FILE")" || true
-  if [ -f "$E_FILE" ] && [ "$(sha_of "$E_FILE")" = "$E_SHA256" ]; then return 0; fi
-  mkdir -p "$APP_HOME/cache" || return 1
-  if engine_package_have; then   # 직접 넣어 둔 꾸러미 (체크섬이 맞아요)
-    cp "$ENGINE_LOCAL_DIR/$(basename "$E_FILE")" "$part" && mv "$part" "$E_FILE" && return 0
-    rm -f "$part"
-  fi
-  [ -n "$E_URL" ] || { warn "$E_TITLE 엔진의 꾸러미가 없어요. ./azurctl.sh gptk-import 로 다시 만들어 주세요."; return 1; }
-  fetch "$E_URL" "$part" "$E_TITLE 엔진" || { rm -f "$part"; return 1; }
-  if [ "$(sha_of "$part")" != "$E_SHA256" ]; then
-    rm -f "$part"; warn "$E_TITLE 엔진 파일 체크섬이 맞지 않아요."; return 1
-  fi
-  mv "$part" "$E_FILE"
-}
-
-# 깔려 있는 저사양(또는 시험) 엔진의 파일을 지우고 기본 엔진의 파일을 깔아요. 기본 엔진의 파일은 받아 둔 공식 런타임
-# 압축에서 꺼내요 (받아 둔 것이 없으면 약 296MB를 받아요). 표식의 목록을 쓸 수 없으면 공식 런타임 전체와 맞춰요.
-engine_to_default() {
-  local tmp n="" ok=0 m members=() was
-  was="$(engine_label)"
-  say "$was 엔진을 지우고 기본 엔진을 까는 중"
-  while read -r m; do [ -n "$m" ] && members+=("$m"); done < <(engine_files members "$ENGINE_MARK" 2>/dev/null || true)
-  if [ "${#members[@]}" -gt 0 ] && runtime_tarball; then
-    tmp="$(mktemp -d)" || return 1
-    if tar -xJf "$RUNTIME_TGZ" -C "$tmp" "${members[@]}" 2>/dev/null \
-       && n="$(engine_files remove "$tmp/wine" "$ENGINE_MARK")"; then ok=1; fi
-    rm -rf "$tmp"
-  fi
-  if [ "$ok" = 1 ]; then
-    rm -f "$ENGINE_MARK"
-    echo "$was 엔진을 지우고 기본 엔진을 깔았어요 (파일 ${n}개)."
-  else
-    runtime_repair || return 1
-    echo "$was 엔진을 지우고 기본 엔진을 깔았어요."
-  fi
-}
-
-engine_apply() { # <엔진>  기본 엔진의 파일을 지우고 그 엔진의 파일을 깔아요 (기본 엔진이 깔려 있을 때만 불러요)
-  [ -f "$WINE_DIR/.azur-manifest" ] || { warn "런타임에 검사 기준이 없어요. 엔진 탭의 런타임 검사를 먼저 눌러 주세요."; return 1; }
-  engine_fetch "$1" || { warn "엔진을 받지 못했어요. 인터넷 연결을 확인해 주세요."; return 1; }
-  say "$E_TITLE 엔진을 까는 중"
-  local tmp list="" ok=0
-  tmp="$(mktemp -d)" || return 1
-  if tar -xJf "$E_FILE" -C "$tmp" 2>/dev/null && [ -d "$tmp/wine" ]; then
-    xattr -dr com.apple.quarantine "$tmp/wine" 2>/dev/null || true
-    if list="$(engine_files install "$tmp/wine")"; then ok=1; fi
-  fi
-  rm -rf "$tmp"
-  if [ "$ok" != 1 ]; then
-    warn "$E_TITLE 엔진을 깔지 못했어요. 기본 엔진으로 되돌려요."
-    runtime_repair >/dev/null || true
-    return 1
-  fi
-  printf '%s %s\n%s\n' "$1" "$E_REV" "$list" > "$ENGINE_MARK"
-  # 저사양 엔진을 새로 깔면 업로드 나눠 보내기, 안 보일 때 프레임 낮추기, 빠진 초기화 다시 하기의 자동 끄기 기록을
-  # 지워서 다시 켜요 (또 굳으면 감시가 다시 꺼요).
-  if [ "$1" = lite ]; then rm -f "$STAGING_AUTO_OFF" "$HIDDEN_AUTO_OFF" "$INIT_GUARD_AUTO_OFF"; fi
-  echo "기본 엔진의 파일을 지우고 $E_TITLE 엔진($E_REV)을 깔았어요 (파일 $(printf '%s\n' "$list" | grep -c .)개)."
-}
-
-# 고른 엔진(설정의 engine)과 깔린 엔진이 다르면 맞춰요. Wine이 꺼져 있을 때만 바꿔요. 0=맞아요, 1=못 맞췄어요
-engine_sync() {
-  [ -x "$WINE_DIR/bin/wine" ] || return 0
-  local want have keep=""
-  want="$(engine_wanted)"; have="$(engine_installed)"
-  if [ "$want" != "$have" ]; then
-    if [ "$(cmd_running)" != no ]; then
-      echo "게임이나 넥슨 플러그가 켜져 있어요. 엔진은 모두 끈 뒤 다음에 켤 때 바뀌어요."; return 1
-    fi
-    if [ "$have" != default ]; then engine_to_default || return 1; fi
-    if [ "$want" != default ]; then engine_apply "$want" || return 1; fi
-  fi
-  # 쓰지 않는 엔진의 꾸러미는 남겨 두지 않아요 (설정에서 고른 엔진의 것은 고치기와 다시 깔기에 쓰려고 남겨요.
-  # 안전하게 켜기로 그 판만 기본 엔진을 깔았을 때도 남겨서, 다음에 보통으로 켤 때 다시 받지 않게 해요).
-  local conf; conf="$(setting engine)"
-  if [ "$conf" != default ] && engine_spec "$conf"; then keep="$(basename "$E_FILE")"; fi
-  engine_files packages "$APP_HOME/cache" ${keep:+"$keep"} || true
-  return 0
-}
-
-# 앱이 쓰는 한 줄. 인자가 없을 때: want= installed= available=<0|1> engines=<쉼표로 이은 이름> recommend=<default|lite> <이름>_rev=…
-cmd_engine() { # [default|lite|test|dxmt]  엔진 보기 / 바꾸기
-  local to="${1:-}" e avail revs=""
-  if [ -z "$to" ]; then
-    avail="$(engine_available)"
-    for e in $avail; do engine_spec "$e"; revs="$revs ${e}_rev=$E_REV"; done
-    echo "want=$(setting engine) installed=$(engine_installed) available=$([ -n "$avail" ] && echo 1 || echo 0) engines=${avail// /,} recommend=$(engine_recommended)$revs"
-    return 0
-  fi
-  need_wine
-  if [ "$to" != default ]; then
-    [ ! -f "$WINE_DIR/.azur-runtime-custom" ] || die "직접 넣은 시험용 런타임에는 다른 엔진을 깔 수 없어요. 먼저 ./azurctl.sh repair-runtime"
-    runtime_current || die "런타임이 옛것이에요. 런처에서 준비를 먼저 마쳐 주세요."
-  fi
-  local before; before="$(setting engine)"
-  cmd_set engine "$to" >/dev/null
-  # 시험 엔진을 (다시) 고르면 굳거나 충돌해서 꺼 둔 실험을 다시 켜요 (TEST_AUTO_OFF)
-  if [ "$to" = test ]; then rm -f "$TEST_AUTO_OFF"; fi
-  if [ "$(engine_wanted)" != "$(engine_installed)" ] && [ "$(cmd_running)" != no ]; then
-    echo "골라 뒀어요. 게임과 넥슨 플러그를 모두 끈 뒤 다음에 켤 때 바뀌어요."
-    return 0
-  fi
-  if ! engine_sync; then
-    cmd_set engine "$before" >/dev/null
-    engine_sync >/dev/null 2>&1 || true
-    die "엔진을 바꾸지 못했어요. 원래 엔진 그대로예요."
-  fi
-  echo "지금 엔진: $(engine_label)"
-}
-
-# 앱의 엔진 받기 화면이 쓰는 한 줄: 그 엔진으로 바꾸려면 받아야 할 바이트 (받을 것이 없으면 0)
-#   download=<합계> package=<엔진 꾸러미> runtime=<공식 런타임 압축>
-cmd_engine_plan() { # <default|lite|test|dxmt>
-  local to="${1:?엔진 이름}" pkg=0 rt=0 have
-  have="$(engine_installed)"
-  if [ "$to" != default ]; then
-    engine_spec "$to" || die "이 버전에는 지금 런타임에 맞는 그 엔진이 없어요: $to"
-    if [ "$have" != "$to" ] && ! engine_package_have; then pkg="$E_BYTES"; fi
-  fi
-  # 저사양이나 시험 엔진에서 떠날 때는 기본 엔진의 파일을 공식 런타임 압축에서 꺼내요. 받아 둔 것이 없으면 그것도 받아요.
-  if [ "$have" != default ] && [ "$have" != "$to" ] \
-     && ! runtime_tarball_have; then
-    rt="$RUNTIME_BYTES"
-  fi
-  echo "download=$((pkg + rt)) package=$pkg runtime=$rt"
-}
-
-# 받아 둔 GPTK에서 D3DMetal 엔진 꾸러미를 만들어요. 인자가 없으면 연결된 디스크 이미지와 다운로드 폴더에서 찾아요
-# (정식판을 베타보다 먼저 골라요). Apple이 서명한 D3DMetal인지 확인하고, 파일을 이 맥의 engine-packages 폴더에만 둬요.
-#   출력의 마지막 줄: d3dmetal rev=<버전> bytes=<크기>
-gptk_find() {
-  local c best="" beta=""
-  for c in "$HOME"/Downloads/Evaluation_environment_for_Windows_games*.dmg /Volumes/Evaluation\ environment\ for\ Windows\ games*; do
-    [ -e "$c" ] || continue
-    case "$c" in *[Bb]eta*) beta="$c" ;; *) best="$c" ;; esac
-  done
-  echo "${best:-$beta}"
-}
-gptk_mounted() { # <dmg>  그 이미지가 이미 연결돼 있으면 연결된 자리
-  hdiutil info -plist 2>/dev/null | python3 -I -c '
-import os, plistlib, sys
-want = os.path.realpath(sys.argv[1])
-try: info = plistlib.loads(sys.stdin.buffer.read())
-except Exception: sys.exit(0)
-for im in info.get("images", []):
-    if os.path.realpath(im.get("image-path", "")) == want:
-        for e in im.get("system-entities", []):
-            if e.get("mount-point"): print(e["mount-point"]); sys.exit(0)
-' "$1"
-}
-cmd_gptk_import() { # [디스크 이미지(.dmg) | 연결된 볼륨 | redist가 든 폴더]
-  local src="${1:-}" mnt="" tmp rc=0
-  [ -n "$src" ] || src="$(gptk_find)"
-  [ -n "$src" ] && [ -e "$src" ] || die "GPTK를 찾지 못했어요. Apple 개발자 사이트에서 Evaluation environment for Windows games 를 받아 주세요."
-  tmp="$(mktemp -d)" || die "임시 폴더를 만들지 못했어요."
-  if [ -f "$src" ]; then
-    local open; open="$(gptk_mounted "$src")"
-    if [ -n "$open" ] && [ -d "$open" ]; then src="$open"      # 이미 열어 둔 이미지는 그 자리에서 읽어요
-    else
-      mnt="$tmp/mnt"; mkdir -p "$mnt"
-      hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$src" >/dev/null 2>&1 || { rmdir "$mnt" "$tmp" 2>/dev/null; die "디스크 이미지를 열지 못했어요: $(basename "$src")"; }
-      src="$mnt"
-    fi
-  fi
-  if gptk_pack "$src" "$tmp"; then :; else rc=$?; fi
-  [ -z "$mnt" ] || hdiutil detach "$mnt" >/dev/null 2>&1 || true
-  rm -rf "$tmp"
-  return "$rc"
-}
-gptk_pack() { # <GPTK 폴더> <임시 폴더>
-  local src="$1" tmp="$2" lib="" fw ver rev pkg d st f n
-  for d in "$src/redist/lib" "$src/lib" "$src"; do
-    if [ -d "$d/external/D3DMetal.framework" ]; then lib="$d"; break; fi
-  done
-  [ -n "$lib" ] || { warn "여기에는 D3DMetal이 없어요. Evaluation environment for Windows games 가 맞는지 확인해 주세요."; return 1; }
-  fw="$lib/external/D3DMetal.framework"
-  for f in "$fw/Versions/A/D3DMetal" "$lib/external/libd3dshared.dylib" "$lib/wine/x86_64-windows/d3d11.dll" \
-           "$lib/wine/x86_64-windows/dxgi.dll" "$lib/wine/x86_64-unix/d3d11.so" "$lib/wine/x86_64-unix/dxgi.so"; do
-    [ -f "$f" ] || { warn "GPTK에 있어야 할 파일이 없어요: ${f#"$lib"/}"; return 1; }
-  done
-  codesign -v -R="anchor apple" "$fw" >/dev/null 2>&1 || { warn "Apple이 서명한 D3DMetal이 아니에요. 쓰지 않아요."; return 1; }
-  ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$fw/Versions/A/Resources/Info.plist" 2>/dev/null | tr -cd '0-9A-Za-z.')"
-  [ -n "$ver" ] || { warn "D3DMetal 버전을 읽지 못했어요."; return 1; }
-  rev="d3dmetal-$ver"
-  # GPTK의 배치 그대로 옮겨요. 유닉스 쪽 라이브러리(d3d11.so 등)는 모두 external/libd3dshared.dylib 을 가리키는 링크라서
-  # 링크째로 옮겨야 한 벌만 올라와요. 링크가 wine 폴더 안쪽만 가리키는지는 깔 때(engine_files install) 확인해요.
-  st="$tmp/stage/wine/lib"
-  mkdir -p "$st/external" "$st/wine/x86_64-windows" "$st/wine/x86_64-unix" || return 1
-  ditto "$fw" "$st/external/D3DMetal.framework" || return 1
-  cp "$lib/external/libd3dshared.dylib" "$st/external/" || return 1
-  for d in x86_64-windows x86_64-unix; do
-    for f in "$lib/wine/$d"/*; do
-      [ -e "$f" ] || continue
-      n="$(basename "$f")"
-      cp -P "$f" "$st/wine/$d/${n/nvngx-on-metalfx/nvngx}" || return 1   # DXMT의 nvngx가 남지 않게 같은 이름으로 깔아요
-    done
-  done
-  xattr -cr "$tmp/stage" 2>/dev/null || true
-  mkdir -p "$ENGINE_LOCAL_DIR" || return 1
-  pkg="$ENGINE_LOCAL_DIR/azur-engine-overlay-$rev.tar.xz"
-  COPYFILE_DISABLE=1 tar -cJf "$pkg.part" -C "$tmp/stage" wine || { rm -f "$pkg.part"; return 1; }
-  for f in "$ENGINE_LOCAL_DIR"/azur-engine-overlay-d3dmetal-*.tar.xz; do   # 전에 만든 다른 버전의 꾸러미는 남기지 않아요
-    if [ -f "$f" ] && [ "$f" != "$pkg" ]; then rm -f "$f"; fi
-  done
-  mv "$pkg.part" "$pkg" || return 1
-  printf 'rev=%s\nsha256=%s\nbytes=%s\n' "$rev" "$(sha_of "$pkg")" "$(stat -f %z "$pkg")" > "$GPTK_INFO.part" && mv "$GPTK_INFO.part" "$GPTK_INFO" || return 1
-  echo "D3DMetal $ver 꾸러미를 만들었어요. 설정 → 엔진에서 D3DMetal을 고르거나 ./azurctl.sh engine d3dmetal"
-  echo "d3dmetal rev=$rev bytes=$(stat -f %z "$pkg")"
-}
+# shellcheck source=lib/engine.sh
+source "$AZ_LIB/engine.sh"   # 엔진 꾸러미 받기·바꾸기와 GPTK(D3DMetal) 가져오기
 
 cmd_init_prefix() {
   need_wine
@@ -880,7 +396,7 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
     ver="$(version_dirs "$src/Application" | tail -1)"
     [ -n "$ver" ] || die "WebView2 런타임 버전 폴더를 찾지 못했어요: $src/Application"
     local dest="$DRIVE_C/Program Files (x86)/Microsoft/EdgeWebView"
-    mkdir -p "$(dirname "$dest")"; rm -rf "$dest"
+    mkdir -p "$(dirname "$dest")"; safe_rm "$dest"
     cp -cR "$src" "$dest" 2>/dev/null || cp -R "$src" "$dest"
     reg_add "$key" /v location /t REG_SZ /d 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application'
     reg_add "$key" /v name /t REG_SZ /d 'Microsoft Edge WebView2 Runtime'
@@ -889,6 +405,7 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
     # 최신 WebView2는 Wine에서 잘 돌지 않아요. 설치하는 동안만 Windows 7로 인식시키면
     # Microsoft가 Windows 7용 마지막 버전(109)을 줘요. CrossOver 보틀에도 이 버전이 깔려 있어요.
     fetch "$WV2_BOOTSTRAP_URL" "$DRIVE_C/windows/temp/MicrosoftEdgeWebview2Setup.exe" "WebView2 설치 프로그램"
+    sig_check "$DRIVE_C/windows/temp/MicrosoftEdgeWebview2Setup.exe" Microsoft
     reg_add 'HKCU\Software\Wine' /v Version /t REG_SZ /d win7
     echo "@note WebView2를 설치하는 중이에요. Microsoft 서버에서 약 150MB를 받아서 보통 2~5분 걸려요."
     echo "WebView2 설치 중 (Microsoft 서버에서 약 150MB를 받아요)"
@@ -908,6 +425,21 @@ cmd_install_webview2() { # [--from <EdgeWebView 폴더>]  WebView2 런타임 (NG
   echo "WebView2 런타임 $ver 준비 완료"
 }
 
+# 받은 Windows 실행 파일의 Authenticode 서명을 가볍게 봐요 (pe_sigcheck.py). 넥슨은 같은 주소의 파일을 수시로
+# 바꿔서 체크섬을 고정할 수 없어요. 대신 서명이 붙어 있고, 내용이 서명과 맞고, 서명한 곳이 넥슨·Microsoft인지 봐요.
+# 서명 값의 암호 검증은 macOS 기본 도구로 할 수 없어서, 맞지 않아도 막지 않고 경고와 기록(logs/signature.log)만 남겨요.
+SIG_LOG="$LOG_DIR/signature.log"
+sig_check() { # <파일> <서명한 곳 이름>...
+  local f="$1" r st=0; shift
+  r="$(python3 -I "$SCRIPT_DIR/pe_sigcheck.py" "$f" "$@" 2>&1)" || st=$?
+  [ "$st" -eq 0 ] && return 0
+  mkdir -p "$LOG_DIR"
+  echo "$(date '+%F %T') $(basename "$f"): $(echo "$r" | tail -n +2 | tr '\n' ' ')" >> "$SIG_LOG"
+  echo "@note 주의: $(basename "$f")의 서명을 확인하지 못했어요 ($(echo "$r" | sed -n 2p)). 기록: logs/signature.log"
+  echo "경고: $(basename "$f") 서명 확인 실패 — $(echo "$r" | tail -n +2 | tr '\n' ' ')" >&2
+  return 0
+}
+
 # shellcheck disable=SC2120  # 인자는 디스패처("cmd_${sub}" "$@")가 넘겨요
 cmd_install_plug() { # [--zip <65538.z00>]
   need_prefix
@@ -919,7 +451,8 @@ cmd_install_plug() { # [--zip <65538.z00>]
   else fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그"; fi
   mkdir -p "$DRIVE_C/Nexon/NexonPlug"
   python3 -I "$SCRIPT_DIR/extract_zip.py" "$tmp/plug.zip" "$DRIVE_C/Nexon/NexonPlug"
-  rm -rf "$tmp"
+  safe_rm "$tmp"
+  sig_check "$DRIVE_C/Nexon/NexonPlug/NexonPlug.exe" NEXON
   reg_add 'HKLM\Software\Nexon\NexonPlug' /v RootPath /t REG_SZ /d 'C:\Nexon\NexonPlug'
   reg_add 'HKLM\Software\Nexon\NexonPlug' /v Executable /t REG_SZ /d 'C:\Nexon\NexonPlug\NexonPlug.exe'
   local u='HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\NexonPlug'
@@ -939,6 +472,7 @@ cmd_install_ngm() { # [--src <folder with NGM.exe NGM64.exe SIG.exe>]
     if [ "${1:-}" = "--src" ]; then cp "$2/$f" "$dir/$f"
     elif pre="$(prefetched "$f" "NGM ($f)")"; then cp "$pre" "$dir/$f"
     else fetch "$NGM_URL/$f" "$dir/$f" "NGM ($f)"; fi
+    sig_check "$dir/$f" NEXON
   done
   for f in NGM.exe NGM64.exe; do
     reg_add 'HKLM\Software\Microsoft\Internet Explorer\MAIN\FeatureControl\FEATURE_BROWSER_EMULATION' /v "$f" /t REG_DWORD /d 11001
@@ -973,9 +507,9 @@ cmd_install_mono() {
     local tmp pre; tmp="$(mktemp -d)"
     if pre="$(prefetched mono.tar.xz "Wine Mono")"; then cp "$pre" "$tmp/mono.tar.xz"
     else fetch "$MONO_URL" "$tmp/mono.tar.xz" "Wine Mono"; fi
-    [ "$(sha_of "$tmp/mono.tar.xz")" = "$MONO_SHA256" ] || { rm -rf "$tmp"; die "Wine Mono 파일 체크섬이 맞지 않아요."; }
+    [ "$(sha_of "$tmp/mono.tar.xz")" = "$MONO_SHA256" ] || { safe_rm "$tmp"; die "Wine Mono 파일 체크섬이 맞지 않아요."; }
     mkdir -p "$WINE_DIR/share/wine/mono"
-    tar -xJf "$tmp/mono.tar.xz" -C "$WINE_DIR/share/wine/mono"; rm -rf "$tmp"
+    tar -xJf "$tmp/mono.tar.xz" -C "$WINE_DIR/share/wine/mono"; safe_rm "$tmp"
   fi
   # 같은 폴더의 .cab이 필요해서 Z: 드라이브(맥 경로) 그대로 설치해요.
   local msi
@@ -1023,7 +557,7 @@ cmd_link_game() { # <이미 받은 AzurPromilia 폴더>  다시 받지 않고 �
   rmdir "$dest" 2>/dev/null || true
   mkdir -p "$DRIVE_C/Nexon"
   echo "게임 복제 중 (APFS 복제라 추가 공간은 거의 안 써요)…"
-  cp -cR "$1" "$dest" || { rm -rf "$dest"; die "게임을 복제하지 못했어요. 같은 APFS 디스크인지 확인해 주세요."; }
+  cp -cR "$1" "$dest" || { safe_rm "$dest"; die "게임을 복제하지 못했어요. 같은 APFS 디스크인지 확인해 주세요."; }
   echo "가져왔어요: C:\\Nexon\\AzurPromilia"
 }
 
@@ -1286,11 +820,11 @@ PLUG_SNAPSHOT="$APP_HOME/cache/nexonplug-files"
 plug_snapshot() {
   [ -f "$PLUG_DIR/NexonPlug.exe" ] && [ -f "$PLUG_DIR/libcef.dll" ] || return 0
   local tmp="$PLUG_SNAPSHOT.new"
-  rm -rf "$tmp"; mkdir -p "$(dirname "$tmp")"
-  cp -cR "$PLUG_DIR" "$tmp" 2>/dev/null || cp -R "$PLUG_DIR" "$tmp" 2>/dev/null || { rm -rf "$tmp"; return 0; }
-  rm -rf "$tmp/LocalCache" "$tmp/save_file"
+  safe_rm "$tmp"; mkdir -p "$(dirname "$tmp")"
+  cp -cR "$PLUG_DIR" "$tmp" 2>/dev/null || cp -R "$PLUG_DIR" "$tmp" 2>/dev/null || { safe_rm "$tmp"; return 0; }
+  safe_rm "$tmp/LocalCache" "$tmp/save_file"
   find "$tmp" -name '*.log' -delete 2>/dev/null || true
-  rm -rf "$PLUG_SNAPSHOT"; mv "$tmp" "$PLUG_SNAPSHOT"
+  safe_rm "$PLUG_SNAPSHOT"; mv "$tmp" "$PLUG_SNAPSHOT"
 }
 plug_restore_missing() {
   local f n=0 list=""
@@ -1307,7 +841,7 @@ plug_restore_missing() {
     local tmp; tmp="$(mktemp -d)"
     fetch "$PLUG_URL" "$tmp/plug.zip" "넥슨 플러그" && python3 -I "$SCRIPT_DIR/extract_zip.py" "$tmp/plug.zip" "$PLUG_DIR" &&
       { n=$((n + 1)); list="$list (넥슨 플러그를 다시 받아 풀었어요)"; }
-    rm -rf "$tmp"
+    safe_rm "$tmp"
   fi
   if [ "$n" -gt 0 ]; then
     mkdir -p "$LOG_DIR"
@@ -1375,7 +909,7 @@ cmd_move_home() { # <새 위치의 폴더> | --internal   런처 데이터를 �
     esac
   fi
   [ -e "$target" ] && [ "$target" != "$APP_HOME" ] && die "이미 그 자리에 'Azur Promilia Launcher' 폴더가 있어요: $target"
-  rm -rf "$tmp"
+  safe_rm "$tmp"
   mkdir -p "$(dirname "$tmp")"
   say "설치 위치 옮기기"
   if same_disk "$real" "$(dirname "$tmp")"; then
@@ -1394,12 +928,12 @@ cmd_move_home() { # <새 위치의 폴더> | --internal   런처 데이터를 �
       echo "@progress $(( ${got:-0} * 1024 )) $(( need * 1024 )) 런처 데이터"
       sleep 3
     done
-    wait "$pid" || { rm -rf "$tmp"; die "옮기다가 실패했어요. 원래 자리의 파일은 그대로예요."; }
+    wait "$pid" || { safe_rm "$tmp"; die "옮기다가 실패했어요. 원래 자리의 파일은 그대로예요."; }
     echo "@progress $(( need * 1024 )) $(( need * 1024 )) 런처 데이터"
     echo "@note 옮긴 파일을 확인하는 중…"
     local a b
     a="$(tree_stat "$real")"; b="$(tree_stat "$tmp")"
-    [ "$a" = "$b" ] || { rm -rf "$tmp"; die "옮긴 파일이 원래와 달라요 (원래 $a, 옮긴 곳 $b). 원래 자리의 파일은 그대로예요."; }
+    [ "$a" = "$b" ] || { safe_rm "$tmp"; die "옮긴 파일이 원래와 달라요 (원래 $a, 옮긴 곳 $b). 원래 자리의 파일은 그대로예요."; }
   fi
   # 링크(또는 원래 폴더)를 새 위치로 바꿔요
   if [ -L "$APP_HOME" ]; then rm "$APP_HOME"; fi
@@ -1411,8 +945,8 @@ cmd_move_home() { # <새 위치의 폴더> | --internal   런처 데이터를 �
     ln -s "$target" "$APP_HOME"
   fi
   # 다 옮기고 확인한 뒤에 원래 자리를 지워요
-  [ -d "$APP_HOME.old" ] && rm -rf "$APP_HOME.old"
-  if [ -d "$real" ] && [ "$real" != "$APP_HOME" ] && [ "$real" != "$target" ]; then rm -rf "$real"; fi
+  [ -d "$APP_HOME.old" ] && safe_rm "$APP_HOME.old"
+  if [ -d "$real" ] && [ "$real" != "$APP_HOME" ] && [ "$real" != "$target" ]; then safe_rm "$real"; fi
   echo "옮겼어요: $(home_real)"
 }
 
@@ -1496,394 +1030,8 @@ PY
   echo "result=$([ "$bad" = 0 ] && echo ok || echo "bad $bad")"
 }
 
-# ---- 프레임 기록 (끊김과 FPS 상한 재기) ----
-#   frames            가장 최근 기록의 요약
-#   frames on|off     기록 켜기/끄기 (넥슨 플러그를 새로 켤 때부터)
-#   frames list       남은 기록 목록
-#   frames <파일>     그 기록을 보여 줘요 (.txt) / 다시 분석해요 (.hud.gz, nexonplug.log)
-# frame_log=1이면 넥슨 플러그를 켤 때 Metal HUD와 그 기록(MTL_HUD_LOG_ENABLED)을 켜요. HUD는 1초마다
-# "metal-HUD: <프레임 번호>,?,?,<화면 간격 ms>,<GPU 시간 ms>,…" 한 줄을 stderr에 남기는데, 넥슨 플러그 → NGM → 게임으로
-# 이어진 stderr라 nexonplug.log에 쌓여요. 게임이 끝나면 frames_save가 이번 판의 게임 줄만 골라
-# logs/frames-<시각>.hud.gz(원본 줄)와 .txt(요약)로 남겨요. DXMT의 60프레임 평균 기록(DXMT_PACING_LOG)도 함께 켜요.
-# 2026-12-04 시험 창으로 확인 (macOS 27.0): 프레임마다 (화면에 머문 간격, GPU 시간) 한 쌍이에요. HUD를 끄면 남지 않고,
-# stderr가 파일이어도 남아요. CPU를 40ms 붙잡은 프레임은 간격 58.3ms, GPU 0.02ms로 남아서 CPU 쪽 끊김과 GPU 부담을 가를 수 있어요.
-# 줄 앞의 프로그램 이름은 Wine으로 바로 켠 시험 창이면 "wine", 넥슨 플러그가 켠 게임이면 "AzurPromilia.exe"였어요
-# (같은 날 확인). 그래서 게임은 프로세스 번호로 먼저 고르고, 이름은 그다음이에요.
-# HUD가 GPU 시간을 재지 못한 줄(프레임의 절반 이상이 GPU 0.00)은 줄째로 빼요. 같은 날 M5 Pro 상한 48 판에서 1분 반 동안
-# 이런 줄이 이어졌고, 그중 절반 넘게는 화면 간격까지 20.83ms로 똑같아서 간격도 믿을 수 없었어요 (상한 120 판에는 없었어요).
-# 강제 종료(cmd_force_quit)는 끄기 전에 게임을 sample로 2초 붙잡고 진단해서 그 뒤 10초쯤은 느려져요. 그 시각부터는 빼요.
-# 저사양 엔진은 게임 창이 안 보이는 동안 프레임을 30, 15 FPS로 낮춰요 (DXMT 11번 패치). 낮추기 시작할 때와 창이 다시
-# 보일 때 같은 stderr에 "<시각> <프로그램>[<번호>:…] azur hidden-fps: window not visible…/visible again" 줄을 남기니,
-# 그 사이의 프레임은 빼요 (원본 줄은 표시 줄과 함께 남겨요).
-PLUG_ENV="$APP_HOME/.plug-env"   # 프레임 기록을 켠 넥슨 플러그가 받은 성능 관련 값 (wine_launch가 적어요)
-FRAMES_CUT="$APP_HOME/.frames-cut"   # 강제 종료를 시작한 시각 (cmd_force_quit이 적고 frames_save가 읽고 지워요)
-FRAMES_KEEP=5
-frames_tool() { # save <기록> <시작 위치> <저장 이름> <게임 exe> [게임 프로세스 번호] [이 시각(초)부터 빼기] | show <기록> <게임 exe>
-  local mode="$1"; shift
-  if [ "$mode" = save ]; then
-    export FR_MODEL FR_CHIP FR_PCORES
-    FR_MODEL="$(mac_model_name)"
-    FR_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
-    FR_PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)"
-  fi
-  FR_ENV="$PLUG_ENV" python3 -I - "$mode" "$@" <<'PY'
-import gzip, math, os, re, sys, time
-
-LINE = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) (.+?)\[(\d+):\d+\] metal-HUD: ([0-9.,]+)\s*$')
-HID = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) (.+?)\[(\d+):\d+\] azur hidden-fps: window (not visible|visible again)')
-GAP = 250.0     # 이보다 긴 프레임(ms)은 장면 전환·로딩·창 가림으로 보고 따로 세요
-BUCKET = 10.0   # 표 한 줄의 길이 (초)
-
-def lines(path, offset):
-    if path.endswith('.gz'):
-        with gzip.open(path, 'rt', encoding='utf-8', errors='replace') as f:
-            yield from f
-        return
-    with open(path, 'rb') as f:
-        if offset > os.fstat(f.fileno()).st_size:
-            offset = 0   # 그사이 넥슨 플러그가 새로 켜져서 기록이 새로 시작됐어요
-        f.seek(offset)
-        for raw in f:
-            yield raw.decode('utf-8', 'replace')
-
-def epoch(s):
-    whole, _, frac = s.partition('.')
-    return time.mktime(time.strptime(whole, '%Y-%m-%d %H:%M:%S')) + (float('0.' + frac) if frac else 0.0)
-
-def collect(path, offset):
-    groups, head = {}, []
-    for ln in lines(path, offset):
-        ln = ln.rstrip('\r\n')
-        if ln.startswith('# '):   # 저장한 기록의 머리말
-            head.append(ln[2:])
-            continue
-        if 'metal-HUD:' not in ln:
-            m = HID.match(ln) if 'azur hidden-fps:' in ln else None
-            if m:   # 표시 줄: 프레임 값 자리에 None을 둬요
-                groups.setdefault((m.group(2), m.group(3)), []).append((epoch(m.group(1)), None, ln))
-            continue
-        m = LINE.match(ln)
-        if not m:
-            continue
-        try:
-            vals = [float(x) for x in m.group(4).split(',') if x]
-        except ValueError:
-            continue
-        pairs = vals[3:]
-        if len(pairs) % 2:
-            pairs = pairs[:-1]
-        if pairs:
-            groups.setdefault((m.group(2), m.group(3)), []).append((epoch(m.group(1)), pairs, ln))
-    return groups, head
-
-def pick(groups, exe, pid='', fallback=False):
-    # 프로세스 번호가 가장 확실해요 (Wine 프로그램은 이름이 모두 "wine"이에요). 다음은 이름, 다시 분석할 때는 가장 많이 그린 쪽
-    cand = [k for k in groups if pid and k[1] == pid]
-    if not cand:
-        w = exe.lower()
-        stem = w[:-4] if w.endswith('.exe') else w
-        cand = [k for k in groups if k[0].lower() == w] or [k for k in groups if stem and stem in k[0].lower()]
-    if not cand and fallback:
-        cand = list(groups)
-    return max(cand, key=lambda k: sum(len(p or ()) for _, p, _ in groups[k])) if cand else None
-
-def unmeasured(pairs):   # HUD가 GPU 시간을 재지 못한 줄 (프레임의 절반 이상이 GPU 0.00)
-    gp = pairs[1::2]
-    return bool(gp) and 2 * sum(1 for g in gp if g == 0) >= len(gp)
-
-def frames(rows, until=0.0):
-    T, IV, GP, skip, hid, since = [], [], [], [], [], None
-    for ts, pairs, ln in rows:   # 한 줄의 마지막 프레임이 그 줄의 시각에 끝나요
-        if until and ts >= until:
-            continue
-        if pairs is None:   # 창이 안 보여서 프레임을 낮추기 시작했거나("not visible", 30에서 15로 바꿀 때도), 다시 보여요
-            if 'not visible' in ln:
-                since = ts if since is None else since
-            elif since is not None:
-                hid.append((since, ts)); since = None
-            continue
-        if unmeasured(pairs):
-            skip.append(ts)
-            continue
-        iv, gp = pairs[0::2], pairs[1::2]
-        tt, t = [0.0] * len(iv), ts
-        for i in range(len(iv) - 1, -1, -1):
-            tt[i] = t
-            t -= iv[i] / 1000.0
-        T += tt; IV += iv; GP += gp
-    if since is not None:   # 안 보이는 채로 끝났어요
-        hid.append((since, max(since, T[-1] if T else since)))
-    if hid:
-        # 표시는 창이 가려지고 1~2초 뒤에 남아요 (1초는 그냥 둬 보니까요). 그사이는 상한 없이 그리니 2초 앞부터 빼고,
-        # 다시 보인 뒤 0.1초(낮춘 채 기다리던 프레임 하나)까지 빼요.
-        keep = [i for i in range(len(T)) if not any(a - 2.0 <= T[i] <= b + 0.1 for a, b in hid)]
-        T, IV, GP = [T[i] for i in keep], [IV[i] for i in keep], [GP[i] for i in keep]
-    return T, IV, GP, skip, hid
-
-def pct(s, p):   # s는 정렬된 값
-    return s[min(len(s) - 1, max(0, math.ceil(p / 100.0 * len(s)) - 1))] if s else 0.0
-def med(v): return pct(sorted(v), 50)
-def fps(iv):
-    t = sum(iv)
-    return 1000.0 * len(iv) / t if t > 0 else 0.0
-def low1(s):   # 가장 느린 1% 프레임의 평균 (FPS)
-    if not s: return 0.0
-    k = max(1, len(s) // 100)
-    return 1000.0 * k / sum(s[-k:])
-def ms(v): return f'{v / 1000:.2f}초' if v >= 1000 else f'{v:.1f}ms'
-def clock(t): return time.strftime('%H:%M:%S', time.localtime(t))
-def span(sec):
-    sec = int(round(sec)); h, r = divmod(sec, 3600); m, s = divmod(r, 60)
-    return (f'{h}시간 ' if h else '') + (f'{m}분 ' if h or m else '') + f'{s}초'
-def num(v):
-    try: return int(float(v))
-    except (TypeError, ValueError): return 0
-
-def verdict(ivs, gps, limit, what):
-    # 사용률 = GPU가 일한 시간 / 걸린 시간. 화면 간격은 주사율 단위로 끊겨서 중간값끼리 나누면 부풀어요
-    # (2026-12-04 M5 Pro 전투: 중간값으로 96%, 실제 사용률 84%였고 메인 스레드도 85~90%를 썼어요).
-    # 상한을 걸면 GPU는 남는 시간만큼 클럭을 낮추는지 GPU 시간이 길게 찍혀서, 설정끼리 GPU 시간을 견주기 어려워요
-    # (같은 날 상한 48: Retina를 끄니 전투 GPU 시간이 15ms에서 19ms로 늘었는데 늦은 프레임은 14%에서 4~7%로 줄었어요).
-    # 상한에 붙어 있다는 말은 프레임의 90% 넘게 상한 시간 안에 나올 때만 해요 (중간값만 보면 2026-12-04 상한 48
-    # 판처럼 늦은 프레임이 33%인 1분도 "붙어 있다"고 나왔어요).
-    total = sum(ivs)
-    r = sum(gps) / total if total else 0.0
-    head = f'사용률 {r:.0%}'
-    if limit and ivs and sum(1 for v in ivs if v <= 1000.0 / limit * 1.15) / len(ivs) >= 0.9:
-        return f'{head}. FPS가 {what}({limit})에 붙어 있어서 여유가 있어요.'
-    if r >= 0.85:
-        return f'{head}. GPU가 거의 쉬지 않아요: 해상도·Retina·업스케일·HDR·게임 그래픽 설정이 FPS를 막아요.'
-    if r <= 0.6:
-        return f'{head}. GPU에 여유가 있어요: CPU(게임 메인 스레드·Rosetta) 쪽이 막혀서 그래픽 설정을 낮춰도 FPS는 거의 그대로예요.'
-    return f'{head}. CPU와 GPU가 비슷하게 바빠요: GPU를 줄이면 조금 오를 수 있지만 곧 CPU에 막혀요.'
-
-def is_vrr(ivs, hz):
-    # 화면이 프레임에 맞춰 주사율을 바꾸는지 (ProMotion 같은 가변 주사율). 간격이 화면 주기의 배수에서 자주 벗어나면 그래요.
-    # 2026-12-04 M5 Pro 120Hz 전체 화면: 12.5ms, 20.8ms 같은 간격이 30% 가까이 나왔어요 (4.17ms 단위).
-    if hz < 30 or not ivs:
-        return False
-    step = 1000.0 / hz
-    return sum(1 for v in ivs if abs(v - round(v / step) * step) > 1.0) / len(ivs) > 0.05
-
-def caps_for(hz, vrr=False):
-    if hz >= 30 and vrr:   # 가변 주사율: 나누어떨어지지 않아도 프레임마다 같은 시간씩 보여요
-        return sorted({round(hz * f) for f in (1, 2 / 3, 1 / 2, 2 / 5, 1 / 3, 1 / 4)
-                       if hz * f >= 30 and abs(hz * f - round(hz * f)) < 1e-6}, reverse=True)
-    if hz >= 30:   # 고정 주사율: 화면 주사율을 고르게 나누는 값만 (60Hz에서 40으로 묶으면 16ms, 33ms가 번갈아 보여요)
-        return [hz // k for k in range(1, 9) if hz % k == 0 and hz // k >= 30]
-    return [120, 60, 40, 30]
-
-def summary(T, IV, GP, name, head, env, skip=(), until=0.0, hid=()):
-    n = len(IV)
-    mine = [h for h in head if not h.startswith(('env:', 'exe:', 'until:'))]
-    notes = []   # 계산에서 뺀 것
-    if skip:
-        notes.append(f'HUD가 GPU 시간을 재지 못한 {len(skip)}초({clock(skip[0])}~{clock(skip[-1])} 사이)는 뺐어요.')
-    if hid:
-        notes.append(f'게임 창이 안 보여서 프레임을 낮춘 {span(sum(b - a for a, b in hid))}'
-                     f'({len(hid)}번, {clock(hid[0][0])}~{clock(hid[-1][1])} 사이)는 뺐어요.')
-    if until:
-        notes.append(f'{clock(until)}에 강제 종료를 시작해서 그 뒤는 뺐어요 (끄기 전 진단 때문에 게임이 느려져요).')
-    if not n:
-        return [f'# 프레임 기록: {name}'] + mine + notes + ['정리할 프레임이 없어요.']
-    t0, t1 = T[0] - IV[0] / 1000.0, T[-1]
-    out = [f'# 프레임 기록: {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0))} ~ {clock(t1)} ({span(t1 - t0)}) · {name}']
-    out += mine
-    ok = [i for i in range(n) if IV[i] <= GAP]
-    if not ok:
-        return out + notes + ['0.25초 안에 그린 프레임이 없어요 (화면이 거의 멈춰 있었어요).']
-    cap, hz = num(env.get('cap')), num(env.get('hz'))
-    limit, what = (cap, '상한') if cap else (hz, '화면 주사율') if hz else (0, '')
-    ivo = [IV[i] for i in ok]; s = sorted(ivo); g = [GP[i] for i in ok]; gs = sorted(g)
-    bk = {}
-    for i in range(n):
-        bk.setdefault(int((T[i] - t0) // BUCKET), []).append(i)
-    keys = sorted(bk)
-    bmed = {b: med([IV[i] for i in idx if IV[i] <= GAP] or [0.0]) for b, idx in bk.items()}
-    hitch = [i for i in ok if IV[i] >= 20 and IV[i] > 2 * bmed[int((T[i] - t0) // BUCKET)]]
-    gaps = [i for i in range(n) if IV[i] > GAP]
-    mins = max(sum(IV) / 60000.0, 1 / 60.0)   # 뺀 줄을 빼고 잰 시간
-    out += ['', '## 전체',
-            f'프레임 {n:,}개 · 평균 {fps(ivo):.1f} FPS'] + notes + [
-            f'프레임 시간: 중간 {pct(s, 50):.1f}ms · 95% {pct(s, 95):.1f}ms · 99% {pct(s, 99):.1f}ms · 1% 최저 {low1(s):.0f} FPS · 가장 긴 것 {ms(max(IV))}',
-            f'튄 프레임 (그 10초의 중간값보다 두 배 넘게 길고 20ms 이상): {len(hitch)}번 (분당 {len(hitch) / mins:.1f}번)']
-    if gaps:
-        top = sorted(sorted(gaps, key=lambda i: -IV[i])[:3])
-        out.append(f'0.25초 넘게 멈춘 프레임: {len(gaps)}번 ({", ".join(clock(T[i]) + " " + ms(IV[i]) for i in top)}). '
-                   '장면 전환·로딩·창 가림이 섞여 있어서 위 계산에서는 뺐어요.')
-    out.append(f'GPU 시간: 중간 {pct(gs, 50):.1f}ms · 95% {pct(gs, 95):.1f}ms → {verdict(ivo, g, limit, what)}')
-    # 가장 무거운 1분: 연속 6칸 중 프레임마다 GPU가 가장 오래 일한 곳 (같으면 FPS가 낮은 곳). 전투는 효과가 많아서
-    # GPU 시간이 길고, 로딩·장면 전환은 끊김은 많아도 GPU가 한가해요. FPS만 보면 2026-12-04 상한 48 판에서
-    # 로딩 1분(GPU 7ms, 32 FPS)이 전투 1분(GPU 15ms, 45 FPS)보다 먼저 골라졌어요. 45초 넘게 잰 곳만 봐요
-    # (HUD가 못 잰 줄을 빼면 비어요). 1분 반보다 짧은 기록은 전체와 같아서 따로 보지 않아요.
-    W = int(60 // BUCKET)
-    heavy = None
-    if sum(ivo) >= 90000:
-        wins = []
-        for b0 in [b for b in keys if b + W - 1 <= keys[-1]]:
-            idx = [i for b in range(b0, b0 + W) for i in bk.get(b, ()) if IV[i] <= GAP]
-            if idx and sum(IV[i] for i in idx) >= 45000:
-                f = fps([IV[i] for i in idx])
-                wins.append((round(sum(GP[i] for i in idx) / len(idx), 1), -f, f, b0, idx))
-        if wins:
-            heavy = max(wins)[2:]
-    if heavy:
-        f, b0, idx = heavy
-        hv = sorted(IV[i] for i in idx); hg = [GP[i] for i in idx]; hgs = sorted(hg)
-        out += ['', f'## 가장 무거운 1분 ({clock(t0 + b0 * BUCKET)} ~ {clock(min(t1, t0 + (b0 + W) * BUCKET))}, 전투였을 가능성이 커요)',
-                f'평균 {f:.1f} FPS · 중간 {pct(hv, 50):.1f}ms · 95% {pct(hv, 95):.1f}ms · 99% {pct(hv, 99):.1f}ms · 1% 최저 {low1(hv):.0f} FPS',
-                f'GPU 시간: 중간 {pct(hgs, 50):.1f}ms · 95% {pct(hgs, 95):.1f}ms → {verdict(hv, hg, limit, what)}']
-    vrr = is_vrr(ivo, hz)
-    cands = caps_for(hz, vrr)
-    out += ['', '## FPS 상한을 걸면 (상한보다 늦게 나온 프레임' + (': 전체 / 가장 무거운 1분)' if heavy else ')')]
-    if vrr:
-        out.append(f'이 화면은 프레임에 맞춰 주사율을 바꿔요 (가변 주사율). {hz}Hz를 나누는 값이 아니어도 상한을 걸면 프레임마다 같은 시간씩 보여요.')
-    elif hz:
-        out.append(f'화면 {hz}Hz를 고르게 나누는 값만 봐요. 걸면 프레임마다 같은 시간씩 보여서 덜 들쭉날쭉해요.')
-    if cap:
-        cands = [c for c in cands if c <= cap] or [cap]
-        out.append(f'상한 {cap}을 건 기록이라 그보다 높은 상한은 이 기록으로 알 수 없어요.')
-    rows, late = [], {}
-    for c in cands:
-        thr = 1000.0 / c * 1.15
-        a = sum(1 for v in s if v > thr) / len(s)
-        late[c] = sum(1 for v in hv if v > thr) / len(hv) if heavy else a
-        rows.append((c, a))
-    where = '가장 무거운 1분에도 ' if heavy else ''
-    best = next((c for c in cands if late[c] <= 0.01), None)
-    mark = f'  ← {where}99% 넘게 지켜요'
-    if best is None:   # 게임 자체의 긴 프레임은 상한으로 줄지 않아서, 99%를 지키는 상한이 없을 때가 많아요
-        best = next((c for c in cands if late[c] <= 0.05), None)
-        mark = f'  ← {where}95% 넘게 지켜요'
-    for c, a in rows:
-        m = mark if c == best else ''
-        out.append(f'{c:>4}: {a:6.1%} / {late[c]:6.1%}{m}' if heavy else f'{c:>4}: {a:6.1%}{m}')
-    if best is None:
-        out.append('이 기록으로는 고르게 지킬 수 있는 상한이 없어요.')
-    elif mark.endswith('95% 넘게 지켜요'):
-        out.append('99% 넘게 지키는 상한은 없어요.')
-    out += ['', '## 10초마다 (시각 · FPS · 프레임 시간 중간/99%/최대 ms · GPU 중간 ms · 튐 · 멈춤)']
-    hs = set(hitch)
-    for b in keys:
-        idx = bk[b]
-        o = sorted(IV[i] for i in idx if IV[i] <= GAP)
-        gg = sorted(GP[i] for i in idx if IV[i] <= GAP)
-        nh = sum(1 for i in idx if i in hs)
-        ng = sum(1 for i in idx if IV[i] > GAP)
-        out.append(f'{clock(t0 + b * BUCKET)} {fps(o):6.1f} {pct(o, 50):6.1f} {pct(o, 99):6.1f} '
-                   f'{max(IV[i] for i in idx):7.1f} {pct(gg, 50):6.1f} {nh:4d} {ng:3d}')
-    return out
-
-def env_read(path):
-    d = {}
-    try:
-        with open(path, encoding='utf-8') as f:
-            for ln in f:
-                k, _, v = ln.strip().partition('=')
-                if k: d[k] = v
-    except OSError:
-        pass
-    return d
-
-def env_text(e):
-    on = lambda k: '켬' if e.get(k, '0') not in ('', '0') else '끔'
-    has = lambda k: e.get(k, '0') not in ('', '0')
-    parts = [f"엔진 {e.get('engine') or 'default'}" + (' (실험 끔)' if has('test_off') else ''),
-             f"FPS 상한 {e['cap']}" if has('cap') else 'FPS 상한 없음']
-    if has('hz'): parts.append(f"화면 {e['hz']}Hz")
-    parts += [f"업스케일 {e['upscale']}배" if has('upscale') else '업스케일 끔', f"HDR {on('hdr')}", f"Retina {on('retina')}",
-              f"코어 제한 {e['cpu']}개" if has('cpu') else '코어 제한 없음', f"세마포어 재사용 {on('sem')}",
-              f"AVX2 {on('avx2')}", f"게임 모드 {on('game_mode')}", '전원 배터리' if e.get('power') == 'battery' else '전원 어댑터']
-    if has('safe'): parts.append('안전하게 켬')
-    return '설정: ' + ' · '.join(parts)
-
-def env_from_head(head):
-    for h in head:
-        if h.startswith('env: '):
-            return dict(kv.split('=', 1) for kv in h[5:].split() if '=' in kv)
-    return {}
-
-mode, args = sys.argv[1], sys.argv[2:]
-if mode == 'save':
-    log, offset, base, exe = args[0], int(args[1] or 0), args[2], args[3]
-    pid = args[4] if len(args) > 4 else ''
-    until = float(args[5]) if len(args) > 5 and args[5] else 0.0
-    groups, _ = collect(log, offset)
-    key = pick(groups, exe, pid)
-else:
-    log, exe = args[0], args[1]
-    groups, head = collect(log, 0)
-    key = pick(groups, exe, fallback=True)
-    exe = next((h[5:] for h in head if h.startswith('exe: ')), key[0] if key else exe)
-    until = next((float(h[7:]) for h in head if h.startswith('until: ')), 0.0)
-if key is None:
-    sys.exit(1)
-rows = groups[key]
-T, IV, GP, skip, hid = frames(rows, until)
-if mode == 'save':
-    env = env_read(os.environ.get('FR_ENV', ''))
-    pc = os.environ.get('FR_PCORES', '')
-    head = ['맥: ' + ' · '.join(x for x in (os.environ.get('FR_MODEL', ''), os.environ.get('FR_CHIP', ''),
-                                            f'고성능 코어 {pc}개' if pc.isdigit() else '') if x)]
-    if env:
-        head += [env_text(env), 'env: ' + ' '.join(f'{k}={v}' for k, v in env.items() if v and ' ' not in v)]
-    head.append('exe: ' + exe)
-    if until:
-        head.append(f'until: {until:.0f}')   # 다시 분석할 때도 이 시각부터 빼요 (원본 줄은 모두 남겨요)
-    with gzip.open(base + '.hud.gz', 'wt', encoding='utf-8') as f:
-        for h in head:
-            f.write('# ' + h + '\n')
-        for _, _, ln in rows:
-            f.write(ln + '\n')
-    text = '\n'.join(summary(T, IV, GP, exe, head, env, skip, until, hid)) + '\n'
-    with open(base + '.txt', 'w', encoding='utf-8') as f:
-        f.write(text)
-    print(base + '.txt')
-else:
-    sys.stdout.write('\n'.join(summary(T, IV, GP, exe, head, env_from_head(head), skip, until, hid)) + '\n')
-PY
-}
-frames_save() { # <게임 시작 시각> <기록 위치(바이트)> [게임 프로세스 번호]  넥슨 플러그 기록에서 이번 판 게임의 Metal HUD 줄을 골라 정리해요
-  local log="$LOG_DIR/nexonplug.log" old cut=""
-  cut="$(cat "$FRAMES_CUT" 2>/dev/null)" || true   # 이 판을 강제 종료했으면 그 시각
-  rm -f "$FRAMES_CUT"
-  [[ "$cut" =~ ^[0-9]+$ ]] && [ "$cut" -ge "$1" ] || cut=""
-  [ -f "$log" ] || return 0
-  grep -q 'metal-HUD:' "$log" 2>/dev/null || return 0   # 프레임 기록을 켜지 않았어요
-  frames_tool save "$log" "${2:-0}" "$LOG_DIR/frames-$(date -r "$1" +%Y%m%d-%H%M%S)" "${AZUR_FRAMES_EXE:-AzurPromilia.exe}" \
-    "${3:-}" "$cut" >/dev/null 2>&1 || return 0
-  # 최근 기록만 남겨요 (한 시간에 원본 1MB쯤)
-  { ls -1t "$LOG_DIR"/frames-*.txt 2>/dev/null || true; } | tail -n +$((FRAMES_KEEP + 1)) | while IFS= read -r old; do
-    rm -f "$old" "${old%.txt}.hud.gz"
-  done
-  return 0
-}
-cmd_frames() { # [on|off|list|<기록 파일>]
-  local f
-  case "${1:-}" in
-    on)
-      cmd_set frame_log 1 >/dev/null
-      echo "프레임 기록을 켰어요. 넥슨 플러그를 새로 켤 때부터 Metal HUD가 함께 보이고, 게임이 끝나면 요약을 남겨요."
-      if our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null 2>&1; then
-        echo "지금 켜져 있는 넥슨 플러그에는 적용되지 않아요. 넥슨 플러그를 끄고 다시 켜 주세요."
-      fi ;;
-    off)
-      cmd_set frame_log 0 >/dev/null
-      echo "프레임 기록을 껐어요. 넥슨 플러그를 새로 켤 때부터 적용돼요." ;;
-    list) { ls -1t "$LOG_DIR"/frames-*.txt 2>/dev/null || true; } | sed 's#.*/##' ;;
-    "")
-      f="$(ls -1t "$LOG_DIR"/frames-*.txt 2>/dev/null | head -1)" || true
-      if [ -n "$f" ]; then cat "$f"
-      else echo "아직 프레임 기록이 없어요. './azurctl.sh frames on'으로 켜고 넥슨 플러그를 새로 켜서 게임을 한 판 하면 남아요."; fi ;;
-    *)
-      f="$1"; [ -f "$f" ] || f="$LOG_DIR/$1"
-      [ -f "$f" ] || die "기록 파일이 없어요: $1"
-      case "$f" in
-        *.txt) cat "$f" ;;
-        *) frames_tool show "$f" "${AZUR_FRAMES_EXE:-AzurPromilia.exe}" || die "이 파일에는 게임의 프레임 기록이 없어요." ;;
-      esac ;;
-  esac
-}
+# shellcheck source=lib/frames.sh
+source "$AZ_LIB/frames.sh"   # 프레임 기록 (끊김과 FPS 상한 재기)
 
 # ---- 권장 설정 ----
 #   recommend          이 맥에 맞는 권장 값을 보여줘요 (키=값<TAB>이유)
@@ -2106,436 +1254,9 @@ INIT_GUARD_AUTO_OFF="$APP_HOME/.init-guard-auto-off"   # 저사양 엔진의 빠
 init_guard_state() { # 진단용: auto-off(굳어서 끔) | 직접 준 DXMT_INIT_GUARD 값 | engine(엔진 기본값: 저사양 1, 그 밖은 꺼짐)
   if [ -f "$INIT_GUARD_AUTO_OFF" ]; then echo auto-off; else echo "${DXMT_INIT_GUARD:-engine}"; fi
 }
-# ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
-# 넥슨이 게임, 넥슨 플러그, NGM, 보안 모듈을 바꾸면 Wine에서 깨질 수 있어요. 그때 "무엇이 바뀌었고 그 뒤로 어떻게
-# 됐는지"를 바로 알 수 있게 이 맥에만 적어 둬요 (어디에도 보내지 않아요. 문제 보고와 진단 파일에만 들어가요).
-# - 충돌: Wine 디버거가 CRASH_TXT에 충돌마다 덧붙여요 (apply_settings). 2026-12-04 시험 프로그램으로 확인:
-#   기본값(오류 창)이면 창이 떠 있는 내내 충돌한 프로그램이 살아 있었고(14초 넘게), 창을 끄고 출력을 파일로 보내면
-#   1~2초 안에 꺼지면서 예외, 백트레이스(모듈+위치), 충돌한 프로그램(Threads의 (D) 줄)이 남았어요. 32비트도 같아요.
-#   게임 엔진(Unity)이 스스로 충돌을 처리하면 디버거까지 오지 않을 수 있어서 Player.log의 "Crash!!!"도 봐요.
-# - 실행 기록(launches.log): 판마다 "<시각> <결과> <초> [자세히]". 결과는 ok(잘 끝남), quit(런처로 끔),
-#   crash(충돌), early(켜진 지 60초 안에 꺼짐), hang(굳은 채 꺼짐), nostart(게임이 안 켜짐), forcequit(강제 종료),
-#   net(넥슨 서버가 응답하지 않아 로딩에서 멈춰서 감시가 새로 켬. 게임 문제가 아니라서 trouble에 세지 않아요).
-# - 버전 기록(versions.log): 게임이 켜질 때(안 켜졌을 때도) 구성 요소 버전이 지난번과 다르면 한 줄.
-# - 최근 두 판이 연달아 crash나 early면 live가 trouble로 알려요. 마지막으로 잘 끝난 판과 버전이 다르면 update예요.
-CRASH_TXT="$DRIVE_C/windows/temp/azur-crash.txt"
-CRASH_DEBUGGER='C:\windows\system32\cmd.exe /c C:\windows\system32\winedbg.exe --auto %ld %ld >> C:\windows\temp\azur-crash.txt 2>&1'
-CRASH_FLAG="$APP_HOME/.game-crashed"          # "<시각> <진단 파일 이름> <충돌한 프로그램>" 런처가 진단을 보낼지 물어요
-SAFE_SESSION="$APP_HOME/.safe-session"        # 지금 넥슨 플러그는 안전하게 켜기로 켰어요: "<켠 시각> <깔린 엔진>"
-# 실행 기록에 붙이는 "안전하게 켬" 표시. 안전하게 켜기는 그 판만 기본 엔진으로 켜는데(engine_wanted), 기본 엔진의 파일을
-# 꺼낼 공식 런타임 압축이 없어서 다른 엔진을 그대로 둔 판은 따로 적어요 (연달아 꺼졌을 때 엔진 탓일 수 있다고 알리게).
-safe_mark() {
-  local t="" e=""
-  read -r t e < "$SAFE_SESSION" 2>/dev/null || true
-  if [ -n "$e" ] && [ "$e" != default ]; then echo "[안전하게 켬·엔진 그대로]"; else echo "[안전하게 켬]"; fi
-}
-STOP_MARK="$APP_HOME/.stopped"                # "<시각> <stop|force|net>" 런처가 Wine을 끈 때
-LAUNCH_LOG="$LOG_DIR/launches.log"
-VERSIONS_LOG="$LOG_DIR/versions.log"
-VERSIONS_STATE="$APP_HOME/cache/versions.tsv"
-VERSIONS_OK="$APP_HOME/cache/versions-ok.tsv"  # 마지막으로 잘 끝난 판의 버전
-PLAYER_LOG="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
+# shellcheck source=lib/diagnostics.sh
+source "$AZ_LIB/diagnostics.sh"   # 충돌·굳음 진단, 실행 기록, 넥슨·게임 구성 요소 버전
 
-crash_size() { stat -f %z "$CRASH_TXT" 2>/dev/null || echo 0; }
-crash_read() { # summary <시작 바이트> | text <시작 바이트> <프로그램 이름>
-  # summary: 그 뒤에 덧붙은 충돌마다 "프로그램<TAB>예외<TAB>위치" 한 줄
-  # text: 그 프로그램의 마지막 충돌. 레지스터, 스택 값, 모듈 목록은 빼요 (공개 이슈에 붙일 수 있게)
-  [ -f "$CRASH_TXT" ] || return 0
-  python3 -I - "$1" "$CRASH_TXT" "${2:-0}" "${3:-}" <<'PY'
-import re, sys
-mode, path, start = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
-want = sys.argv[4].lower() if len(sys.argv) > 4 else ""
-try:
-    with open(path, "rb") as f:
-        size = f.seek(0, 2)
-        if start > size:
-            start = 0   # 파일이 새로 만들어졌어요
-        f.seek(start)
-        data = f.read().decode("utf-8", "replace").replace("\r", "")
-except OSError:
-    sys.exit(0)
-blocks = [b for b in re.split(r"(?m)^(?=WineDbg attached to pid )", data) if b.startswith("WineDbg attached")]
-
-def info(b):
-    m = re.search(r"(?m)^[0-9a-f]{8} \(D\) (.+)$", b)
-    exe = m.group(1).strip().split("\\")[-1] if m else "?"
-    m = re.search(r"(?m)^Unhandled exception: (.+?)(?: in (?:64-bit|32-bit|wow64 32-bit) code \(0x[0-9a-f]+\))?\.?$", b)
-    exc = m.group(1).strip() if m else "?"
-    frames = re.findall(r"(?m)^(?:=>|\s+)\d+ 0x[0-9a-f]+ in (\S+) \(\+0x([0-9a-f]+)\)", b)
-    where = " < ".join("%s+0x%s" % fr for fr in frames[:4]) or "?"
-    return exe, exc, where
-
-if mode == "summary":
-    for b in blocks:
-        print("\t".join(info(b)))
-    sys.exit(0)
-for b in reversed(blocks):
-    exe = info(b)[0]
-    if want and want != exe.lower():
-        continue
-    lines = b.splitlines()
-    out = ["충돌한 프로그램: " + exe]
-    out += [l for l in lines if l.startswith("Unhandled exception:")][:1]
-    if "Backtrace:" in lines:
-        i = lines.index("Backtrace:")
-        out.append("Backtrace:")
-        for l in lines[i + 1:i + 41]:
-            if re.match(r"^(=>|\s+)\d+ 0x", l):
-                out.append(l)
-            elif re.match(r"^0x[0-9a-f]+ \S+: ", l):   # 죽은 자리의 명령
-                out.append(l)
-                break
-            else:
-                break
-    if "System information:" in b:
-        out += b[b.index("System information:"):].splitlines()[:7]
-    print("\n".join(out))
-    break
-PY
-}
-crash_handler_running() { # 충돌 처리기(Wine 디버거, 충돌 보고)가 떠 있으면 그 이름
-  # UnityCrashHandler64는 Unity가 게임을 켤 때 함께 띄워 두는 감시 프로그램이라 넣지 않아요 (2026-12-04 강제 종료
-  # 직전, 게임이 아직 그리고 있을 때도 떠 있었어요). Unity의 충돌은 unity_crash_since로 봐요.
-  local p
-  for p in winedbg CrashReportClient; do
-    if our_pgrep "$p" >/dev/null 2>&1; then echo "$p"; return 0; fi
-  done
-  return 1
-}
-unity_crash_since() { # <켠 시각>  그 뒤로 게임 엔진(Unity)이 스스로 충돌을 처리했으면 한 줄로 알려요
-  local d m
-  for d in "$DRIVE_C"/users/crossover/AppData/Local/Temp/manjuu/AzurPromilia/Crashes/Crash_* "$DRIVE_C"/users/crossover/Temp/manjuu/AzurPromilia/Crashes/Crash_*; do
-    [ -d "$d" ] || continue
-    m="$(stat -f %m "$d" 2>/dev/null || echo 0)"
-    if [ "$m" -ge "$1" ]; then echo "Unity 충돌 처리 (${d##*/})"; return 0; fi
-  done
-  if [ -f "$PLAYER_LOG" ] && [ "$(stat -f %m "$PLAYER_LOG" 2>/dev/null || echo 0)" -ge "$1" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG" 2>/dev/null; then
-    echo "Unity 충돌 처리 (Player.log)"; return 0
-  fi
-  return 1
-}
-
-launcher_version() {
-  if [ -n "${AZUR_APP_VERSION:-}" ]; then echo "$AZUR_APP_VERSION"; return 0; fi
-  /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SCRIPT_DIR/../Info.plist" 2>/dev/null || echo '?'
-}
-component_versions() { # 넥슨·게임·런처 구성 요소의 버전, 한 줄에 하나 "이름=값"
-  # 실행 파일의 버전 정보(VS_FIXEDFILEINFO)를 읽어요. 게임 본체(GameAssembly.dll)에는 없어서 크기로 가려요.
-  python3 -I - "$DRIVE_C" <<'PY'
-import os, struct, sys
-d = sys.argv[1]
-SIG = b"\xbd\x04\xef\xfe"
-def pe_version(p):
-    try:
-        size = os.path.getsize(p)
-        with open(p, "rb") as f:
-            tail = min(size, 8 << 20)   # 버전 정보(리소스)는 보통 파일 끝쪽에 있어요
-            f.seek(size - tail)
-            data = f.read()
-            i = data.find(SIG)
-            if i < 0 and size > tail and size <= (160 << 20):
-                f.seek(0)
-                data = f.read()
-                i = data.find(SIG)
-    except OSError:
-        return "?"
-    if i < 0 or i + 16 > len(data):
-        return "크기%d" % size
-    ms, ls = struct.unpack_from("<II", data, i + 8)
-    return "%d.%d.%d.%d" % (ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
-def size(p):
-    try:
-        return str(os.path.getsize(p))
-    except OSError:
-        return "없음"
-g = "Nexon/AzurPromilia/"
-items = [
-    ("game", None),
-    ("unity", g + "UnityPlayer.dll"),
-    ("game_nugu", g + "AzurPromilia_Data/Plugins/x86_64/nugu64.dll"),
-    ("game_grap", g + "AzurPromilia_Data/Plugins/x86_64/grap64.dll"),
-    ("plug", "Nexon/NexonPlug/NexonPlug.exe"),
-    ("plug_grap", "Nexon/NexonPlug/grap64.dll"),
-    ("ngm", "ProgramData/Nexon/NGM/NGM.exe"),
-    ("ngm_sig", "ProgramData/Nexon/NGM/SIG.exe"),
-    ("ngm_nugu", "ProgramData/Nexon/NGM/nugu64.dll"),
-]
-for key, rel in items:
-    if rel is None:   # 게임 본체와 넥슨 파일 목록의 크기 (패치마다 바뀌어요)
-        v = size(os.path.join(d, g + "GameAssembly.dll")) + "-" + size(os.path.join(d, g + "obd-manifest-2887"))
-        v = "없음" if v == "없음-없음" else v
-    else:
-        p = os.path.join(d, rel)
-        v = pe_version(p) if os.path.exists(p) else "없음"
-    print("%s=%s" % (key, v))
-PY
-  echo "runtime=$(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo 없음)"
-  echo "engine=$(engine_installed 2>/dev/null || echo '?')"
-  echo "launcher=$(launcher_version)"
-}
-versions_note() { # <언제>  구성 요소 버전이 지난번과 다르면 logs/versions.log에 적어요
-  local cur changed
-  cur="$(component_versions 2>/dev/null)" || return 0
-  [ -n "$cur" ] || return 0
-  mkdir -p "$(dirname "$VERSIONS_STATE")" "$LOG_DIR"
-  if [ -s "$VERSIONS_STATE" ]; then
-    changed="$(printf '%s\n' "$cur" | awk -F= 'NR == FNR { old[$1] = $2; next } ($1 in old) && old[$1] != $2 { printf "%s %s → %s, ", $1, old[$1], $2 }' "$VERSIONS_STATE" -)"
-    if [ -n "$changed" ]; then echo "$(date '+%F %T') 바뀜 ($1): ${changed%, }" >> "$VERSIONS_LOG"; fi
-  else
-    echo "$(date '+%F %T') 처음 기록 ($1): $(printf '%s\n' "$cur" | tr '\n' ' ')" >> "$VERSIONS_LOG"
-  fi
-  printf '%s\n' "$cur" > "$VERSIONS_STATE"
-  return 0
-}
-cmd_versions() { # 넥슨·게임 구성 요소의 지금 버전, 바뀐 기록, 최근 실행 결과
-  echo "## 지금 버전"; component_versions
-  echo; echo "## 바뀐 기록 (마지막 15줄)"
-  if [ -s "$VERSIONS_LOG" ]; then tail -15 "$VERSIONS_LOG"; else echo "(아직 없어요. 게임이 한 번 켜지면 적어요)"; fi
-  echo; echo "## 최근 실행"; launch_recent 10
-}
-
-launch_note() { # <결과> <초> [자세히]
-  mkdir -p "$LOG_DIR"
-  echo "$(date +%s) $1 ${2:-0}${3:+ $3}" >> "$LAUNCH_LOG"
-  if [ "$(wc -l < "$LAUNCH_LOG")" -gt 400 ]; then
-    tail -300 "$LAUNCH_LOG" > "$LAUNCH_LOG.tmp" && mv -f "$LAUNCH_LOG.tmp" "$LAUNCH_LOG"
-  fi
-  # 잘 끝난 판의 버전을 기준으로 적어 둬요 (넥슨 업데이트 뒤로 깨졌는지 비교할 때 써요)
-  if [ -s "$VERSIONS_STATE" ] && { [ "$1" = ok ] || { [ "$1" = quit ] && [ "${2:-0}" -ge 60 ]; }; }; then
-    cp -f "$VERSIONS_STATE" "$VERSIONS_OK"
-  fi
-  return 0
-}
-launch_label() {
-  case "$1" in ok) echo "잘 끝남" ;; quit) echo "런처로 끔" ;; crash) echo "충돌" ;; early) echo "금방 꺼짐" ;;
-    hang) echo "굳음" ;; nostart) echo "안 켜짐" ;; forcequit) echo "강제 종료" ;; net) echo "서버 응답 없어 새로 켬" ;; *) echo "$1" ;; esac
-}
-launch_recent() { # [개수]  사람이 읽는 최근 실행
-  [ -s "$LAUNCH_LOG" ] || { echo "(기록 없음)"; return 0; }
-  local t r d rest
-  tail -"${1:-10}" "$LAUNCH_LOG" | while read -r t r d rest; do
-    echo "$(date -r "$t" '+%m-%d %H:%M' 2>/dev/null || echo "$t")  $(launch_label "$r")  ${d}초${rest:+  $rest}"
-  done
-}
-launch_trouble() { # 최근 두 판이 연달아 충돌했거나 금방 꺼졌으면 "<update|crash|safe> <바뀐 것|none> <켜 둔 실험 설정|none> <마지막 판 시각>"
-  [ -s "$LAUNCH_LOG" ] || return 0
-  local two last r1 r2 at what="" risky="" kind=crash
-  two="$(tail -2 "$LAUNCH_LOG")"
-  [ "$(printf '%s\n' "$two" | wc -l | tr -d ' ')" = 2 ] || return 0
-  r1="$(printf '%s\n' "$two" | head -1 | awk '{print $2}')"
-  last="$(printf '%s\n' "$two" | tail -1)"
-  at="$(printf '%s\n' "$last" | awk '{print $1}')"; r2="$(printf '%s\n' "$last" | awk '{print $2}')"
-  case "$r1" in crash|early) ;; *) return 0 ;; esac
-  case "$r2" in crash|early) ;; *) return 0 ;; esac
-  if [ -s "$VERSIONS_OK" ] && [ -s "$VERSIONS_STATE" ]; then
-    what="$(awk -F= 'NR == FNR { old[$1] = $2; next } ($1 in old) && old[$1] != $2 { printf "%s,", $1 }' "$VERSIONS_OK" "$VERSIONS_STATE")"
-  fi
-  if [ "$(setting cpu_limit)" -ge 2 ] 2>/dev/null; then risky="${risky}cpu_limit,"; fi
-  if [ "$(setting hdr)" = 1 ]; then risky="${risky}hdr,"; fi
-  if [ "$(setting upscale)" != 0 ]; then risky="${risky}upscale,"; fi
-  if [ "$(setting engine)" != default ]; then risky="${risky}engine,"; fi
-  what="${what%,}"; risky="${risky%,}"
-  if [ -n "$what" ]; then kind=update; fi
-  # 안전하게 켠 판: 실험 설정을 빼고 켰으니 의심할 것은 엔진뿐이에요 (기본 엔진 파일이 없어서 엔진을 그대로 둔 판만)
-  case "$last" in *"[안전하게 켬"*) kind=safe; risky=""; case "$last" in *"엔진 그대로"*) risky=engine ;; esac ;; esac
-  echo "$kind ${what:-none} ${risky:-none} ${at:-0}"
-}
-stopped_by_launcher() { # <켠 시각> <끈 시각>  그 사이(끈 때 30초 전까지)에 런처가 Wine을 껐으면 stop이나 force를 출력해요
-  local st="" why=""
-  read -r st why < "$STOP_MARK" 2>/dev/null || true
-  [[ "$st" =~ ^[0-9]+$ ]] || return 1
-  [ "$st" -ge "$1" ] && [ $(( $2 - st )) -le 30 ] || return 1
-  echo "${why:-stop}"
-}
-
-crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이유]  진단 파일 경로를 출력해요
-  local f
-  mkdir -p "$LOG_DIR"
-  f="$LOG_DIR/crash-$(date +%Y%m%d-%H%M%S).txt"
-  {
-    set +e +o pipefail
-    echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
-    echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
-    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)"
-    echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
-    if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
-      echo; echo "## 게임 엔진(Unity)의 충돌 기록"
-      awk '/Crash!!!/ { print; c = 1 } c && /OUTPUTTING STACK TRACE/ { s = 1 } s { print; if (++n >= 40 || /END OF STACKTRACE/) exit }' "$PLAYER_LOG" | cut -c1-220
-    fi
-    echo; echo "## 넥슨·게임 버전"; component_versions
-    echo; echo "## 버전이 바뀐 기록 (마지막 3줄)"; tail -3 "$VERSIONS_LOG" 2>/dev/null || echo "(없음)"
-    echo; echo "## 최근 실행"; launch_recent 8
-    if [ -f "$PLAYER_LOG" ]; then echo; echo "## 게임 로그 오류 (마지막 15개)"; grep -E 'Exception|\[Error\]' "$PLAYER_LOG" | tail -15 | cut -c1-200; fi
-    true
-  } 2>/dev/null | redact > "$f" || true
-  keep_recent crash "$CRASH_KEEP"
-  echo "$f"
-}
-# 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env가 켜요. p13은 WINE_AZUR_QPC_USER=1)을 켠 채 게임이 굳거나
-# 충돌하면 다음 실행부터 그 파일을 읽지 않게 해요(wine_launch가 AZUR_NO_ENGINE_DEFAULTS=1을 넘겨요). 원인이 다른 데
-# 있어도 안전한 쪽으로. 시험 엔진을 다시 고르면(cmd_engine test) 다시 켜져요. 켜 둔 실험이 없거나 안전하게 켠 판은 그대로 둬요.
-test_engine_auto_off() { # <진단 파일> <굳어서|충돌해서>  껐으면 0, 그대로 뒀으면 1
-  [ "$(engine_installed)" = test ] && [ ! -f "$TEST_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] || return 1
-  grep -q '^[A-Za-z_][A-Za-z0-9_]*=' "$WINE_DIR/share/wine/azur-engine.env" 2>/dev/null || return 1
-  echo "$(date '+%F %T') ${1##*/}" > "$TEST_AUTO_OFF"
-  echo "$(date '+%F %T') 시험 엔진의 실험을 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
-  [ -f "$1" ] && echo "시험 엔진의 실험: 켠 채 $2 자동으로 껐어요 (다음 실행부터, 시험 엔진을 다시 고르면 다시 켜져요)" >> "$1"
-  return 0
-}
-# 메모리 장부 빠르게(vprot_fast, 런타임 p13)를 켠 채 게임이 굳거나 충돌하면 다음 실행부터 꺼요. 원인이 다른 데
-# 있어도 안전한 쪽으로: 꺼도 게임에서 프레임당 0.05ms쯤 늘 뿐이에요. 알림은 따로 띄우지 않고 기록에만 남겨요.
-# 안전하게 켠 판은 이미 꺼진 채 돌았으니 그대로 둬요.
-vprot_fast_auto_off() { # <진단 파일> <굳어서|충돌해서>
-  [ "$(setting vprot_fast)" = 1 ] && [ ! -f "$SAFE_SESSION" ] || return 0
-  cmd_set vprot_fast 0 >/dev/null 2>&1 || return 0
-  echo "$(date '+%F %T') ${1##*/}" > "$VPROT_AUTO_OFF"
-  echo "$(date '+%F %T') 메모리 장부 빠르게(vprot_fast)를 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
-  [ -f "$1" ] && echo "메모리 장부 빠르게(vprot_fast): 켠 채 $2 자동으로 껐어요 (다음 실행부터)" >> "$1"
-  return 0
-}
-game_ended_note() { # <켠 시각> <끈 시각> <굳었으면 1> <충돌 기록 시작 바이트>  판의 결과를 적고, 충돌이면 진단을 남겨요
-  local dur=$(( $2 - $1 )) cs="" uc="" stop="" res det="" diag
-  stop="$(stopped_by_launcher "$1" "$2")" || stop=""
-  [ "$stop" = force ] && return 0   # 강제 종료는 cmd_force_quit이 적어요
-  cs="$(crash_read summary "$4" 2>/dev/null | awk -F'\t' 'tolower($1) == "azurpromilia.exe"' | tail -1)" || true
-  if [ -n "$cs" ]; then res=crash; det="$(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')"
-  elif uc="$(unity_crash_since "$1")"; then res=crash; det="$uc"
-  elif [ "$3" = 1 ]; then res=hang
-  elif [ -n "$stop" ]; then res=quit
-  elif [ "$dur" -lt 60 ]; then res=early
-  else res=ok; fi
-  if [ -f "$SAFE_SESSION" ]; then det="${det:+$det }$(safe_mark)"; fi
-  launch_note "$res" "$dur" "$det"
-  if [ "$res" = crash ]; then
-    diag="$(crash_diagnose "$4" AzurPromilia.exe "게임이 켜진 지 ${dur}초에 충돌")"
-    echo "$2 ${diag##*/} AzurPromilia.exe" > "$CRASH_FLAG"
-    echo "$(date '+%F %T') 게임이 충돌해서 꺼졌어요 ($det). 진단: ${diag##*/}" >> "$STALL_LOG"
-    vprot_fast_auto_off "$diag" 충돌해서
-    local test_note=""
-    if test_engine_auto_off "$diag" 충돌해서; then test_note=" 시험 엔진의 실험은 다음부터 꺼 둘게요."; fi
-    osascript -e "display notification \"충돌한 곳을 기록해 뒀어요. 런처에서 진단을 보낼 수 있어요.${test_note}\" with title \"아주르 프로밀리아가 충돌해서 꺼졌어요\"" >/dev/null 2>&1 || true
-  fi
-  return 0
-}
-play_failed_note() { # <게임시작 누른 시각> <지금> <충돌 기록 시작 바이트> [자세히]  게임이 안 켜졌어요. 넥슨 프로그램이 충돌했으면 0
-  local cs exe diag
-  versions_note "게임이 안 켜짐" || true
-  cs="$(crash_read summary "$3" 2>/dev/null | awk -F'\t' 'tolower($1) ~ /^(ngm|ngm64|sig|nexonplug|azurpromilia)\.exe$/' | tail -1)" || true
-  if [ -z "$cs" ]; then
-    launch_note nostart $(( $2 - $1 )) "${4:-로그인이나 점검 대기}"
-    return 1
-  fi
-  exe="$(printf '%s' "$cs" | cut -f1)"
-  launch_note crash $(( $2 - $1 )) "$exe $(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')$([ -f "$SAFE_SESSION" ] && echo " $(safe_mark)")"
-  diag="$(crash_diagnose "$3" "$exe" "게임시작 뒤 $exe 충돌")"
-  echo "$2 ${diag##*/} $exe" > "$CRASH_FLAG"
-  echo "$(date '+%F %T') 게임이 안 켜졌어요. 충돌한 프로그램: $exe, 진단: ${diag##*/}" >> "$STALL_LOG"
-  return 0
-}
-cmd_crash_seen() { rm -f "$CRASH_FLAG"; }   # 런처가 충돌 진단을 보낼지 물었어요
-
-keep_recent() { # <이름 앞부분(hang, crash)> <남길 개수>  기록 폴더에 그 진단의 가장 최근 파일만 남겨요
-  { ls -1t "$LOG_DIR/$1"-*.txt 2>/dev/null || true; } | tail -n +$(($2 + 1)) | while IFS= read -r old; do
-    rm -f "$old"
-  done
-  return 0
-}
-# sample의 Call graph는 함수 깊이만큼 들여써요. 게임은 Wine과 Rosetta를 거쳐 스택이 깊어서(들여쓰기 1,000칸 넘게)
-# 진단 하나가 40~50MB였고 그중 89%가 들여쓰기였어요 (2026-12-04). GitHub 이슈에 붙일 수 있는 파일은 25MB까지라서
-# 들여쓰기를 깊이 숫자로 바꿔요 ("깊이 샘플수 함수", 6MB쯤). 스레드 머리줄과 다른 부분은 그대로 두고, Binary Images부터는 버려요.
-sample_compact() {
-  awk '/^Binary Images:/ { exit }
-    /^Call graph:/ { cg = 1; print "Call graph: (줄 앞 숫자는 함수 깊이예요)"; next }
-    /^(Total number in stack|Sort by top of stack)/ { cg = 0 }
-    cg && match($0, /^    [+!:| ]+/) { printf "%4d %s\n", (RLENGTH - 4) / 2, substr($0, RLENGTH + 1); next }
-    { print }'
-}
-# 게임 진단: 명령줄(로그인 토큰)은 읽지 않아요. sample의 경로에서 사용자 이름을, 스레드 이름의 주소 뒤 값을 가려요.
-HANG_KEEP=5    # 진단 파일은 최근 것만 남겨요 (굳음 하나 6MB쯤, 충돌 하나 수십 KB)
-CRASH_KEEP=10
-hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
-  local g="$1" why="${2:-멈춤}" f ws
-  f="$LOG_DIR/hang-$(date +%Y%m%d-%H%M%S).txt"
-  ws="$(ps -axo pid=,comm= | awk '/Azur Promilia Launcher\/wine\/.*bin\/wineserver$/ {print $1; exit}')"
-  {
-    echo "### 게임 진단 ($why) $(date '+%F %T')"
-    echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
-    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
-    # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
-    local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
-    if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
-    elif [[ "$s" =~ ^[0-9]+$ ]] && ch="$(unity_crash_since "$s")"; then echo "주의: 이번 판에 $ch 기록이 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."; fi
-    echo; echo "## 넥슨·게임 버전"; component_versions
-    echo; echo "## 최근 실행"; launch_recent 6
-    echo; echo "## 지금 상태"; stall_snapshot "$g"
-    echo; echo "## 스레드 (CPU, 상태, 시간)"; ps -M -p "$g" 2>/dev/null | cut -c1-57
-    echo; echo "## 게임 콜 스택 (sample 2초)"
-    sample "$g" 2 2>/dev/null | sample_compact
-    if [ -n "$ws" ]; then echo; echo "## wineserver 콜 스택 (sample 1초)"; sample "$ws" 1 2>/dev/null | sample_compact; fi
-  } 2>/dev/null | sed -E "s#$HOME#~#g; s#/Users/[^/ ]+#/Users/*#g; s#([?&][A-Za-z_]+=)[^ &)]+#\1…#g" > "$f"
-  keep_recent hang "$HANG_KEEP"
-  echo "$f"
-}
-start_game_watcher() {
-  local old; old="$(cat "$GAME_WATCH_PID" 2>/dev/null)" || true
-  [ -n "$old" ] && kill -0 "$old" 2>/dev/null && return 0
-  ( trap '' HUP; game_watch_loop ) </dev/null >/dev/null 2>&1 &
-  echo $! > "$GAME_WATCH_PID"
-}
-stall_snapshot() { # <게임 pid>  명령줄(로그인 토큰)은 읽지 않고 숫자만 남겨요
-  local g="$1" cpu thr mtl ws
-  cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ')"
-  thr="$(ps -M -p "$g" 2>/dev/null | cut -c1-57 | awk 'NR>1 {c=(NF>=8?$4:$2); if (c+0>5) {n++; s=s sprintf("%.0f ",c)}} END{printf "%d개 [%s]", n, s}')"
-  mtl="$(ps -axo %cpu=,comm= | awk '/MTLCompilerService/ {s+=$1} END{printf "%.0f", s}')"
-  ws="$(ps -axo %cpu=,comm= | awk '/WindowServer$/ {printf "%.0f", $1}')"
-  echo "$(date '+%T')   게임 CPU ${cpu:-?}%, 바쁜 스레드 ${thr}, Metal 셰이더 컴파일러 ${mtl}%, WindowServer ${ws}%"
-}
-# plugmin.exe를 Wine으로 실행하되 15초 안에 안 끝나면 그만둬요. Wine이 바쁘거나 멈춰 있어도 감시가 같이 멈추지 않게.
-# 지금 셸(과 앞으로 띄울 자식)을 백그라운드 우선순위로 내리거나(bg_self) 되돌려요(fg_self).
-# 백그라운드 우선순위의 프로세스는 효율 코어에서만 돌아요. 고성능 코어가 4개뿐인 맥에서 게임이 쓸 코어를
-# 런처의 잔일(프로세스 목록 훑기 등)이 건드리지 않게 하려는 거예요.
-# (bash 3.2에는 하위 셸의 번호를 주는 변수가 없어서, 바로 띄운 sh의 부모 번호로 "지금 셸"을 가리켜요.)
-# shellcheck disable=SC2016
-bg_self() { sh -c 'taskpolicy -b -p "$PPID"' >/dev/null 2>&1 || true; }
-# shellcheck disable=SC2016
-fg_self() { sh -c 'taskpolicy -B -p "$PPID"' >/dev/null 2>&1 || true; }
-
-plugmin_run() { # [인자...]  plugmin.exe가 출력한 것은 PLUGMIN_OUT에 준 파일에 남겨요 (안 주면 버려요)
-  [ -f "$PLUGMIN" ] || return 1
-  # Wine 프로그램은 보통 우선순위로 띄워요 (감시가 백그라운드로 돌아도, 여기서 뜨는 Wine과 wineserver는 느려지면 안 돼요).
-  ( fg_self; w "$PLUGMIN" "$@" ) >"${PLUGMIN_OUT:-/dev/null}" 2>/dev/null &
-  local p=$! i
-  for i in $(seq 1 30); do kill -0 "$p" 2>/dev/null || { wait "$p"; return $?; }; sleep 0.5; done
-  kill "$p" 2>/dev/null; return 124
-}
-# 게임시작 뒤 게임이 켜질 때까지 넥슨 플러그 창을 내려 둬요 (런처에서 게임으로 곧장 넘어가게). 그런데 로그인이 풀리면
-# 넥슨 플러그가 로그인 창을 띄우고 사용자도 로그인하려고 창을 꺼내는데, 3초마다 다시 내려서 로그인할 수 없었어요
-# (2026-12-04 제보). 그래서 이번 게임시작에서 한 번 내린 창이 다시 보이면 감시가 이번에는 더 숨기지 않아요.
-# 새로 뜬 창(처음 뜬 창, 로그인 뒤 바뀐 창)은 내려요.
-PLUG_SHOWN="$APP_HOME/.plug-shown"   # plugmin /list가 적은 넥슨 플러그 창 (감시가 잠깐 써요)
-plug_hide_tick() { # <이번 게임시작에서 내린 창들(빈칸으로 나눔)>
-  # 돌려주는 값: 0 새로 보인 창을 내렸어요 (내린 창을 출력해요), 1 보이는 창이 없어요, 2 내렸던 창이 다시 보여요
-  local shown h
-  rm -f "$PLUG_SHOWN"
-  PLUGMIN_OUT="$PLUG_SHOWN" plugmin_run /list || true
-  # 창 번호(16진수)로 시작하는 줄만 봐요 (Wine이 다른 말을 섞어도 창으로 세지 않게)
-  shown="$(tr -d '\r' < "$PLUG_SHOWN" 2>/dev/null | awk '$1 ~ /^[0-9A-Fa-f]+$/ { print $1 }' | tr '\n' ' ')"
-  rm -f "$PLUG_SHOWN"
-  [ -n "${shown// /}" ] || return 1
-  for h in $shown; do
-    case " $1 " in *" $h "*) return 2 ;; esac
-  done
-  plugmin_run || return 1
-  echo "$shown"
-}
-play_request_nohide() { # 지금 게임시작 요청은 넥슨 플러그를 더 숨기지 않아요 (기다리는 시간은 그대로)
-  local req="" limit=""
-  [ -f "$PLAY_REQUEST" ] || return 0
-  read -r req limit _ < "$PLAY_REQUEST" 2>/dev/null || true
-  [[ "$req" =~ ^[0-9]+$ ]] || return 0
-  [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
-  echo "$req $limit 0" > "$PLAY_REQUEST"
-}
 # ---- 플레이 시간 ----
 # 게임이 켜져 있던 시간을 이 맥에만 적어 둬요 (한 줄에 "<켠 시각> <끈 시각>", 어디에도 보내지 않아요).
 PLAY_LOG="$APP_HOME/playtime.log"
@@ -2688,213 +1409,9 @@ net_restart() { # <서버 이름> <켠 시각> <지금>  새로 켜야 하면 0 
   return 0
 }
 
-# ---- 게임이 굳었는지 ----
-# 감시가 3초마다 불러요 (켠 지 90초 뒤부터). 게임 기록(Player.log)이 15초 넘게 그대로면 stalled=1이에요 (게임이 꺼질 때
-# ended_frozen이 봐요). 그동안 게임 CPU도 15% 밑이면 low를 세고, 4번(12초) 이어지면 굳었다고 보고 진단을 남겨요.
-# 상태는 감시의 지역 변수(stalled, low, hung, stall_noted)에 둬요.
-# 기록만 조용하고 게임이 CPU를 쓰고 있으면 평소 플레이라서 stalls.log에 적지 않아요. 예전에는 기록이 15초 조용할 때마다
-# "멈춤?"과 3초마다의 상태를 적었는데, 2026-11-26~12-05에 "멈춤?" 242번 중 굳은 판은 없었고 적은 상태 2,392줄 중
-# 2,366줄이 게임 CPU 100% 이상이었어요 (진짜 문제를 찾기 어려웠어요). 굳는 게임은 CPU가 낮아진 때부터 적어요.
-# 저사양 엔진은 게임 창이 안 보이는 동안 프레임을 낮춰요 (DXMT_HIDDEN_FPS). 그러면 가벼운 장면에서는 기록도 조용하고
-# CPU도 15% 밑일 수 있어요. 낮춘 동안은 DXMT가 프레임을 낼 때 HIDDEN_BEAT를 1초마다 건드리니, 그 파일이 새것이면
-# 게임 기록이 새것인 것처럼 봐요 (프레임이 멈추면 그 파일도 멈춰서 굳은 게임은 그대로 잡혀요).
-stall_tick() { # <게임 pid> <지금> <Player.log>
-  local g="$1" age beat quiet cpu diag off_note="" lite_off="" beat_note=""
-  age=$(( $2 - $(stat -f %m "$3" 2>/dev/null || echo "$2") ))
-  beat=$(( $2 - $(stat -f %m "$HIDDEN_BEAT" 2>/dev/null || echo 0) ))
-  quiet="$age"
-  if [ "$beat" -lt "$age" ]; then quiet="$beat"; beat_note=", 안 보여서 낮춘 프레임은 ${beat}초 전까지 나왔어요"; fi
-  if [ "$quiet" -lt 15 ]; then
-    if [ "$stalled" = 1 ]; then
-      [ "$stall_noted" = 1 ] && echo "$(date '+%F %T') 다시 움직여요" >> "$STALL_LOG"
-      stalled=0; low=0; stall_noted=0
-      [ "$hung" = 1 ] && { hung=0; rm -f "$HANG_FLAG"; }
-    fi
-    return 0
-  fi
-  stalled=1
-  cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ' | cut -d. -f1)"
-  if [ "${cpu:-100}" -ge 15 ]; then low=0; return 0; fi
-  low=$((low + 1))
-  if [ "$stall_noted" = 0 ]; then
-    echo "$(date '+%F %T') 멈춤? 게임 기록이 ${age}초째 그대로고 CPU도 ${cpu}%예요${beat_note}" >> "$STALL_LOG"
-    stall_noted=1
-  fi
-  stall_snapshot "$g" >> "$STALL_LOG"
-  # 굳음: 기록도 그대로고 CPU도 거의 안 써요 (3초마다 보니 4번 = 12초)
-  if [ "$low" -lt 4 ] || [ "$hung" = 1 ]; then return 0; fi
-  hung=1
-  diag="$(hang_diagnose "$g" "기록 ${age}초째 그대로, CPU ${cpu}%${beat_note}")"
-  echo "$g $diag" > "$HANG_FLAG"
-  echo "$(date '+%F %T') 굳었어요. 진단: ${diag##*/}" >> "$STALL_LOG"
-  # 세마포어 재사용(실험)을 켠 채 굳었으면 다음 실행부터 꺼요. 원인이 다른 데 있어도 안전한 쪽으로.
-  # 안전하게 켠 판은 세마포어 재사용을 이미 빼고 켰으니, 그 판이 굳어도 설정은 건드리지 않아요.
-  if [ "$(setting sem_reuse)" = 1 ] && [ ! -f "$SAFE_SESSION" ]; then
-    cmd_set sem_reuse 0 >/dev/null 2>&1 && echo "$(date '+%F %T') ${diag##*/}" > "$SEM_AUTO_OFF"
-    echo "$(date '+%F %T') 세마포어 재사용을 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
-    echo "세마포어 재사용: 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-    off_note=" 세마포어 재사용은 다음부터 꺼 둘게요."
-  fi
-  vprot_fast_auto_off "$diag" 굳어서
-  if test_engine_auto_off "$diag" 굳어서; then off_note="${off_note} 시험 엔진의 실험은 다음부터 꺼 둘게요."; fi
-  # 저사양 엔진의 업로드 나눠 보내기(DXMT_STAGING_CAP_MB)도 켠 채 굳었으면 다음 실행부터 꺼요 (wine_launch가 0을 넘겨요).
-  # 안전하게 켠 판은 이미 0을 넘겨 끈 채 돌았으니 그대로 둬요.
-  if [ "$(engine_installed)" = lite ] && [ ! -f "$STAGING_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_STAGING_CAP_MB:-}" != 0 ]; then
-    echo "$(date '+%F %T') ${diag##*/}" > "$STAGING_AUTO_OFF"
-    echo "$(date '+%F %T') 저사양 엔진의 업로드 나눠 보내기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
-    echo "업로드 나눠 보내기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-    lite_off="로딩 메모리 절약"
-  fi
-  # 저사양 엔진의 안 보일 때 프레임 낮추기(DXMT_HIDDEN_FPS)도 같아요. 프레임을 낮춘 동안은 HIDDEN_BEAT 덕분에
-  # 여기까지 오지 않으니, 여기 왔다면 프레임이 정말 멈춘 거예요.
-  if [ "$(engine_installed)" = lite ] && [ ! -f "$HIDDEN_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_HIDDEN_FPS:-}" != 0 ]; then
-    echo "$(date '+%F %T') ${diag##*/}" > "$HIDDEN_AUTO_OFF"
-    echo "$(date '+%F %T') 저사양 엔진의 안 보일 때 프레임 낮추기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
-    echo "안 보일 때 프레임 낮추기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-    lite_off="${lite_off:+$lite_off, }안 보일 때 프레임 낮추기"
-  fi
-  # 저사양 엔진의 빠진 초기화 다시 하기(DXMT_INIT_GUARD)도 같아요. 다시 하는 횟수는 두 번까지이고 보낸 묶음을 기다리는
-  # 것도 묶음 하나에 2초까지라 이것 때문에 굳을 길은 못 찾았지만, 원인이 다른 데 있어도 안전한 쪽으로 꺼요.
-  if [ "$(engine_installed)" = lite ] && [ ! -f "$INIT_GUARD_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] && [ "${DXMT_INIT_GUARD:-}" != 0 ]; then
-    echo "$(date '+%F %T') ${diag##*/}" > "$INIT_GUARD_AUTO_OFF"
-    echo "$(date '+%F %T') 저사양 엔진의 빠진 초기화 다시 하기를 켠 채 굳어서 다음 실행부터 껐어요." >> "$STALL_LOG"
-    echo "빠진 초기화 다시 하기(저사양 엔진): 켠 채 굳어서 자동으로 껐어요 (다음 실행부터)" >> "$diag"
-    lite_off="${lite_off:+$lite_off, }빠진 초기화 다시 하기"
-  fi
-  if [ -n "$lite_off" ]; then off_note="${off_note} 저사양 엔진의 ${lite_off}도 다음부터 꺼 둘게요."; fi
-  osascript -e "display notification \"⌃⌥⌘G를 누르면 게임만 끌 수 있어요. 맥을 다시 켤 필요 없어요.${off_note}\" with title \"아주르 프로밀리아가 멈춘 것 같아요\" sound name \"Funk\"" >/dev/null 2>&1
-  return 0
-}
+# shellcheck source=lib/watch.sh
+source "$AZ_LIB/watch.sh"   # 게임 감시 (굳음 판단, 감시 루프)
 
-game_watch_loop() {
-  set +e +o pipefail
-  local g last="" started=0 done_at="" now t req limit hide front focused=""
-  local stalled=0 low=0 hung=0 stall_noted=0   # 게임이 굳었는지 (stall_tick)
-  local plug_req="" plug_hidden="" shown=""   # 게임시작마다 내린 넥슨 플러그 창 (plug_hide_tick)
-  local net_seen="" net_since=0 net_done="" net_host=""   # 넥슨 서버 응답이 없어 로딩에서 멈춤 (net_tick)
-  local pl="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
-  mkdir -p "$LOG_DIR"
-  # 감시는 급하지 않아요. 3초마다 프로세스 목록을 훑는 일(코어의 2%쯤)을 효율 코어로 보내요.
-  bg_self
-  play_close   # 지난번 감시가 갑자기 끝나서 남은 판이 있으면 마지막으로 본 때로 닫아요
-  sleep 4   # 넥슨 플러그 프로세스가 뜰 때까지
-  local noted=""
-  # 충돌 기록은 이번 감시 동안 덧붙는 것만 봐요. 5MB가 넘으면 새로 시작해요.
-  if [ "$(crash_size)" -gt 5242880 ]; then mv -f "$CRASH_TXT" "$CRASH_TXT.old" 2>/dev/null; fi
-  local crash_mark; crash_mark="$(crash_size)"
-  local frames_mark=0   # 이번 판이 시작될 때 넥슨 플러그 기록의 크기 (프레임 기록은 여기서부터 골라요)
-  while our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null; do
-    # 넥슨 플러그가 이 wineserver에서 돌았다고 적어 둬요 (plug_session_leftover가 봐요)
-    if [ -z "$noted" ]; then wineserver_pid > "$PLUG_SERVER" 2>/dev/null || true; noted=1; fi
-    g="$(our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)"
-    now=$(date +%s)
-    # 게임 바로 시작: 게임이 켜질 때까지 넥슨 플러그를 숨겨 둬요. 1분이 지나도 안 켜지면 다시 띄워요.
-    if [ -f "$PLAY_REQUEST" ]; then
-      req=0 limit=60 hide=1
-      read -r req limit hide < "$PLAY_REQUEST" 2>/dev/null
-      [[ "$req" =~ ^[0-9]+$ ]] || req=0; [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
-      if [ -n "$g" ]; then rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"; touch "$PLAY_OK"
-      elif [ $((now - req)) -gt "$limit" ] && downloading_now; then
-        # 게임을 받는 중이에요: 로그인 문제가 아니에요. 받는 상황을 볼 수 있게 넥슨 플러그를 다시 띄우고 기다림을 그만둬요.
-        rm -f "$PLAY_REQUEST" "$LOGIN_NEEDED"
-        [ "$hide" = 1 ] && plugmin_run /restore
-      elif [ $((now - req)) -gt "$limit" ] && ! { [ $((now - req)) -le $((limit + 90)) ] && our_pgrep "$NGM_PATTERN" >/dev/null; }; then
-        # 시간이 지났고 NGM도 게임을 켜고 있지 않아요: 로그인이나 점검 안내를 볼 수 있게 넥슨 플러그를 다시 띄우고,
-        # 런처와 맥 알림으로 직접 로그인해 달라고 알려요. 다음에는 넥슨 플러그를 숨기지 않아요.
-        # 다만 NGM이나 넥슨 플러그가 충돌해서 안 켜진 거면 로그인 문제가 아니에요: 진단을 남기고 런처가 보낼지 물어요.
-        rm -f "$PLAY_REQUEST" "$PLAY_OK"
-        [ "$hide" = 1 ] && plugmin_run /restore
-        if play_failed_note "$req" "$now" "$crash_mark"; then
-          osascript -e 'display notification "충돌한 곳을 기록해 뒀어요. 런처에서 진단을 보낼 수 있어요." with title "아주르 프로밀리아: 넥슨 프로그램이 충돌했어요"' >/dev/null 2>&1
-        else
-          echo "$now" > "$LOGIN_NEEDED"
-          osascript -e 'display notification "넥슨 플러그 창에서 직접 로그인해 주세요. 로그인하면 게임이 켜져요." with title "아주르 프로밀리아: 로그인이 필요해요"' >/dev/null 2>&1
-        fi
-        crash_mark="$(crash_size)"
-      elif [ "$hide" = 1 ] && [ -f "$PLUGMIN" ]; then
-        [ "$req" = "$plug_req" ] || { plug_req="$req"; plug_hidden=""; }
-        shown="$(plug_hide_tick "$plug_hidden")"
-        case $? in
-          0) plug_hidden="$plug_hidden $shown" ;;
-          # 내렸던 창이 다시 보여요. NGM이 게임을 켜는 중이면 로그인 창이 아니니 내리고,
-          # 아니면 로그인 창을 띄웠거나 사용자가 꺼낸 거라서 이번 게임시작에서는 더 숨기지 않아요.
-          2) if our_pgrep "$NGM_PATTERN" >/dev/null; then plugmin_run; else play_request_nohide; fi ;;
-        esac
-      fi
-    fi
-    if [ -n "$g" ]; then
-      play_seen "$now"
-      [ -f "$LOGIN_NEEDED" ] && { rm -f "$LOGIN_NEEDED"; touch "$PLAY_OK"; }
-      if [ "$g" != "$last" ] && { [ ! -d "$PLUG_SNAPSHOT" ] || [ $((now - $(stat -f %m "$PLUG_SNAPSHOT" 2>/dev/null || echo 0))) -gt 43200 ]; }; then
-        plug_snapshot &   # 게임이 켜졌으니 지금 넥슨 플러그 파일은 잘 돌아가는 상태예요
-      fi
-      # 게임 파일 기준: 없거나 넥슨 패치로 목록 파일이 바뀌었으면 새로 적어요
-      if [ "$g" != "$last" ] && { [ ! -f "$GAME_BASE" ] || [ "$(head -1 "$GAME_BASE")" != "# $(game_stamp)" ]; }; then
-        game_baseline &
-      fi
-      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; stall_noted=0; focused=""; rm -f "$HANG_FLAG"; frames_mark="$(stat -f %z "$LOG_DIR/nexonplug.log" 2>/dev/null || echo 0)"; game_mode_force_begin; versions_note "게임 시작" & fi
-      # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
-      if [ -f "$PLUGMIN" ]; then
-        for t in 20 40 70; do
-          if [ $((now - started)) -ge $t ] && [[ "$focused" != *" $t"* ]]; then
-            focused="$focused $t"
-            # lsappinfo는 macOS 버전에 따라 "pid"=123 또는 pid = 123으로 써요
-            front="$(lsappinfo info -only pid "$(lsappinfo front 2>/dev/null)" 2>/dev/null | grep -oE 'pid"? ?= ?[0-9]+' | grep -oE '[0-9]+$' | head -1)"
-            [ "$front" = "$g" ] && plugmin_run /focusgame
-          fi
-        done
-      fi
-      if [ "$(setting minimize_plug)" = 1 ] && [ -f "$PLUGMIN" ]; then
-        for t in 10 30 60; do
-          if [ $((now - started)) -ge $t ] && [[ "$done_at" != *" $t"* ]]; then
-            plugmin_run; done_at="$done_at $t"
-          fi
-        done
-      fi
-      # 넥슨 서버가 응답하지 않아 로딩에서 멈췄으면 남은 것까지 끄고 게임시작을 다시 해요. 새 감시가 이어받아요.
-      if net_tick "$g" "$started" "$now" "$pl" && net_restart "$net_host" "$started" "$now"; then
-        play_close "$now"
-        rm -f "$GAME_WATCH_PID" "$HANG_FLAG"; fg_self
-        AZUR_STOP_WHY=net cmd_stop >/dev/null 2>&1
-        if [ -f "$SAFE_SESSION" ]; then cmd_play --safe >/dev/null 2>&1; else cmd_play >/dev/null 2>&1; fi
-        exit 0
-      fi
-      if [ $((now - started)) -ge 90 ] && [ -f "$pl" ]; then stall_tick "$g" "$now" "$pl"; fi   # 로딩이 끝난 뒤부터
-    elif [ -n "$last" ]; then
-      if ended_frozen "$stalled" "$now"; then t=1; echo "$(date '+%F %T') 게임이 멈춘 채 꺼졌어요" >> "$STALL_LOG"; else t=0; fi
-      game_ended_note "$started" "$now" "$hung" "$crash_mark"   # 이 판의 결과 (충돌이면 진단과 알림)
-      frames_save "$started" "$frames_mark" "$last"   # 프레임 기록을 켰으면 이 판의 기록을 정리해요 ($last는 게임의 프로세스 번호)
-      crash_mark="$(crash_size)"
-      last=""; stalled=0; low=0; hung=0; stall_noted=0; rm -f "$HANG_FLAG"
-      play_close "$now"
-      game_mode_force_end
-      if [ "$t" = 1 ]; then rm -f "$GAME_WATCH_PID"; fg_self; game_ended_cleanup 1; exit 0; fi
-      case "$(setting after_game)" in
-        restore) [ -f "$PLUGMIN" ] && plugmin_run /restore ;;
-        quit) rm -f "$GAME_WATCH_PID"; fg_self; cmd_stop >/dev/null 2>&1; exit 0 ;;
-      esac
-    fi
-    # 기록이 너무 커지지 않게 (1MB 넘으면 뒤쪽 절반만 남겨요)
-    if [ -f "$STALL_LOG" ] && [ "$(stat -f %z "$STALL_LOG")" -gt 1048576 ]; then
-      tail -c 524288 "$STALL_LOG" > "$STALL_LOG.tmp" && mv -f "$STALL_LOG.tmp" "$STALL_LOG"
-    fi
-    sleep 3
-  done
-  play_close   # 넥슨 플러그와 게임이 같이 꺼졌으면 마지막으로 본 때까지만 세요
-  # 넥슨 플러그와 함께 꺼졌어요 (런처의 종료, 충돌, Wine이 통째로 꺼짐): 판의 결과를 적어요
-  if [ -n "$last" ]; then
-    game_ended_note "$started" "$(date +%s)" "$hung" "$crash_mark"
-    frames_save "$started" "$frames_mark" "$last"
-  elif [ -f "$PLAY_REQUEST" ] && ! stopped_by_launcher 0 "$(date +%s)" >/dev/null; then
-    # 게임시작을 누르고 기다리는 중에 넥슨 플러그가 꺼졌어요
-    req=""; read -r req _ < "$PLAY_REQUEST" 2>/dev/null
-    [[ "$req" =~ ^[0-9]+$ ]] || req="$(date +%s)"
-    rm -f "$PLAY_REQUEST"
-    play_failed_note "$req" "$(date +%s)" "$crash_mark" "넥슨 플러그가 꺼짐" >/dev/null
-  fi
-  game_mode_force_end
-  rm -f "$GAME_WATCH_PID" "$LOGIN_NEEDED" "$SAFE_SESSION"   # 넥슨 플러그가 꺼졌어요
-}
 # 런처의 "넥슨 플러그 보기": 최소화된 넥슨 플러그를 다시 띄워요 (앞으로 꺼내는 건 앱이 해요).
 # 게임시작을 기다리는 중이면 이번에는 더 숨기지 않아요 (기다림과 "로그인이 필요해요" 안내는 그대로).
 cmd_show_plug() { need_prefix; play_request_nohide; plugmin_run /restore || true; echo "넥슨 플러그를 띄웠어요."; }
@@ -3382,7 +1899,7 @@ cmd_report() {
       echo; echo "#### 프레임 기록 (가장 최근, 10초마다 표는 빼요)"; echo '```'; sed '/^## 10초마다/,$d' "$fr"; echo '```'
     fi
     local f
-    for f in "$LOG_DIR/setup.log" "$LOG_DIR/nexonplug.log" "$LOG_DIR/nexonplug-prev.log" "$STALL_LOG" "$LOG_DIR/plug-restored.log" \
+    for f in "$LOG_DIR/setup.log" "$LOG_DIR/nexonplug.log" "$LOG_DIR/nexonplug-prev.log" "$STALL_LOG" "$LOG_DIR/plug-restored.log" "$SIG_LOG" \
              "$DRIVE_C/ProgramData/Nexon/NGM/NGM.log" \
              "$DRIVE_C/users/crossover/AppData/Roaming/Nexon/nxDownloader/config/service.log"; do
       [ -f "$f" ] || continue
@@ -3417,7 +1934,7 @@ cmd_uninstall() {
   [ -d "$PREFIX" ] && wserver -k 2>/dev/null || true
   sleep 1
   if [ "$mode" = --keep-game ] && [ -f "$DRIVE_C/Nexon/AzurPromilia/AzurPromilia.exe" ]; then
-    mkdir -p "$KEEP_DIR"; rm -rf "$KEEP_DIR/AzurPromilia"
+    mkdir -p "$KEEP_DIR"; safe_rm "$KEEP_DIR/AzurPromilia"
     game_install_key "$PREFIX/system.reg" > "$KEEP_DIR/install-key.txt"
     cp "$DRIVE_C/ProgramData/Nexon/NGM/2887.dat" "$KEEP_DIR/2887.dat" 2>/dev/null || true
     mv "$DRIVE_C/Nexon/AzurPromilia" "$KEEP_DIR/AzurPromilia"
@@ -3426,14 +1943,14 @@ cmd_uninstall() {
   for item in "$APP_HOME"/* "$APP_HOME"/.[!.]*; do
     [ -e "$item" ] || continue
     [ "$mode" = --keep-game ] && [ "$item" = "$KEEP_DIR" ] && continue
-    rm -rf "$item"
+    safe_rm "$item"
   done
   if [ "$mode" = --all ]; then
     [ -L "$APP_HOME" ] && rmdir "$(home_real)" 2>/dev/null   # 다른 디스크로 옮겨 둔 빈 폴더
-    rm -rf "$APP_HOME"
+    safe_rm "$APP_HOME"
     local d
     while IFS= read -r d; do
-      case "$d" in */dxmt/AzurPromilia.exe|*/dxmt/NexonPlug.exe) [ -d "$d" ] && rm -rf "$d" ;; esac
+      case "$d" in */dxmt/AzurPromilia.exe|*/dxmt/NexonPlug.exe) [ -d "$d" ] && safe_rm "$d" ;; esac
     done < <(shader_cache_dirs)
   fi
   echo "지웠어요.$([ "$mode" = --keep-game ] && [ -d "$KEEP_DIR/AzurPromilia" ] && echo " 게임은 남겨 뒀어요. 다시 준비하면 그대로 써요.")"
@@ -3451,7 +1968,7 @@ restore_kept_game() {
   rmdir "$DRIVE_C/Nexon/AzurPromilia" 2>/dev/null || true
   mkdir -p "$DRIVE_C/Nexon"
   mv "$KEEP_DIR/AzurPromilia" "$DRIVE_C/Nexon/AzurPromilia"
-  rm -rf "$KEEP_DIR"
+  safe_rm "$KEEP_DIR"
   echo "남겨 둔 게임을 다시 연결했어요. 넥슨 플러그에서 바로 게임시작을 누르면 돼요."
 }
 
@@ -3546,163 +2063,14 @@ cmd_setup() { # [--runtime-from TAR.XZ] [--webview2-from DIR] [--import-crossove
     say "CrossOver에 받아 둔 게임 가져오기"; cmd_import_crossover "$import_bottle"
   fi
   wserver -w 2>/dev/null || true
-  rm -rf "$PREFETCH_DIR"
+  safe_rm "$PREFETCH_DIR"
   say "준비 완료. ./azurctl.sh plug 로 넥슨 플러그를 켜세요."
 }
 
-# ---- 런처 업데이트 ----
-# 이 저장소의 GitHub 릴리스에서 새 런처(zip)를 받아 바꿔요. 런처의 "업데이트" 버튼이 불러요.
-#   self-update --app <런처 .app> [--version X.Y.Z] [--wait-pid <런처 pid>]
-# 1. GitHub API에서 가장 최근 런처 릴리스와 zip의 sha256(GitHub가 올라간 파일로 계산한 값)을 받아요.
-# 2. zip을 받아 sha256을 맞춰 보고, 풀어서 번들 ID, 버전, 코드 서명이 맞는지 봐요.
-# 3. --wait-pid가 있으면 그 런처가 꺼진 뒤에 바꾸고 다시 열어요. 런처가 꺼질 때 같이 꺼지지 않게 launchd 작업으로 돌려요.
-#    없으면 바로 바꿔요(터미널에서 쓸 때). 바꾸다 실패하면 원래 앱으로 되돌려요.
-# 결과는 .update/result에 남겨요. 새 런처가 켜질 때 읽어서 알려 주고, 그때는 "열면 바로 게임 시작"을 건너뛰어요.
-UPDATE_REPO="SELCORE/azur-promilia-launcher"
-UPDATE_ASSET="Azur-Promilia-Launcher.zip"
-# 업데이트 작업 폴더는 늘 내장 디스크의 캐시에 둬요. 런처 데이터를 외장 드라이브로 옮겼으면 그쪽에서는
-# launchd가 마무리 작업을 못 읽거나, 앱을 다른 디스크로 옮기며(복사 후 지우기) macOS 앱 보호에 막혔어요.
-UPDATE_DIR="${AZUR_UPDATE_DIR:-$HOME/Library/Caches/local.azur-promilia-launcher/update}"
-LAUNCHER_ID="local.azur-promilia-launcher"
-
-version_newer() { # <a> <b>: a가 b보다 새 버전이면 참
-  python3 -I -c '
-import sys
-p = lambda s: [int(x) if x.isdigit() else 0 for x in s.split(".")]
-a, b = p(sys.argv[1]), p(sys.argv[2]); n = max(len(a), len(b))
-sys.exit(0 if a + [0] * (n - len(a)) > b + [0] * (n - len(b)) else 1)' "$1" "$2"
-}
-
-plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
-
-write_update_finisher() { # <작업 폴더>  런처가 꺼진 뒤 앱을 갈아 끼우는 마무리 스크립트(finish.sh)를 써요
-  cat > "$1/finish.sh" <<'FINISH'
-#!/bin/bash
-# 앱이 있는 폴더 안에서 이름만 바꿔서 갈아 끼워요 (다른 디스크로 옮기면 복사 후 지우기라 macOS 앱 보호에 막혀요).
-dir="$1" app="$2" ver="$3" pid="$4" relaunch="$5" label="${6:-}"
-parent="$(dirname "$app")"
-new="$dir/new/Azur Promilia Launcher.app"
-stage_new="$parent/.Azur Promilia Launcher.update-new.app" stage_old="$parent/.Azur Promilia Launcher.update-old.app"
-result() { printf '%s\n' "$*" > "$dir/result"; echo "$*"; }
-why() { tr '\n' ' ' < "$dir/mv.err" | sed 's|/Users/[^/ ]*|~|g' | cut -c1-200; }
-if [ -n "$pid" ]; then
-  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-fi
-rm -rf "$stage_new" "$stage_old" 2>/dev/null
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-  result "fail 런처가 꺼지지 않아서 업데이트를 그만뒀어요."; relaunch=0
-elif ! mv "$new" "$stage_new" 2>"$dir/mv.err"; then
-  rm -rf "$stage_new"; result "fail 새 런처를 런처 폴더에 넣지 못했어요: $(why)"
-elif ! mv "$app" "$stage_old" 2>"$dir/mv.err"; then
-  rm -rf "$stage_new"; result "fail 지금 런처를 옮기지 못했어요: $(why)"
-elif mv "$stage_new" "$app" 2>"$dir/mv.err"; then
-  # 옛 런처는 지우고, 지우지 못하면 휴지통으로 (숨은 옛 앱이 남아 링크 열기를 가로채지 않게)
-  rm -rf "$stage_old" 2>/dev/null || mv "$stage_old" "$HOME/.Trash/Azur Promilia Launcher $ver 이전.app" 2>/dev/null
-  rm -rf "$dir/new"; result "ok $ver"
-else
-  mv "$stage_old" "$app"; rm -rf "$stage_new"; result "fail 새 런처로 바꾸지 못해서 원래 런처로 되돌렸어요: $(why)"
-fi
-rm -f "$dir/mv.err"
-[ "$relaunch" = 1 ] && open -a "$app"
-rm -f "$dir/finish.plist"
-[ -n "$label" ] && launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
-exit 0
-FINISH
-}
-
-cmd_self_update() {
-  local app="" want="" wait_pid="" cur info ver sha url got new label relaunch=1
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --app) app="${2:-}"; shift 2 ;;
-      --version) want="${2:-}"; shift 2 ;;
-      --wait-pid) wait_pid="${2:-}"; shift 2 ;;
-      *) die "모르는 옵션이에요: $1" ;;
-    esac
-  done
-  [ -n "$app" ] && [ -f "$app/Contents/Info.plist" ] || die "런처 앱 위치를 --app 으로 알려 주세요."
-  app="$(cd "$app" && pwd -P)"
-  [ -z "$wait_pid" ] || [[ "$wait_pid" =~ ^[0-9]+$ ]] || die "--wait-pid 는 숫자예요."
-  case "$app" in
-    */AppTranslocation/*) die "런처가 받은 위치에서 바로 켜져 있어서 바꿀 수 없어요. 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요." ;;
-  esac
-  # 런처는 응용 프로그램 폴더에서만 바꿔요 (다른 곳이면 macOS 앱 보호나 다른 디스크 때문에 실패할 수 있어요)
-  if [ "${AZUR_UPDATE_ANY_LOCATION:-0}" != 1 ]; then
-    case "$(dirname "$app")" in
-      /Applications|"$HOME/Applications") ;;
-      *) die "런처가 응용 프로그램 폴더 밖($(dirname "$app" | sed "s|^$HOME|~|"))에 있어서 업데이트할 수 없어요. 런처를 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요." ;;
-    esac
-  fi
-  [ "$(plist_get "$app" CFBundleIdentifier)" = "$LAUNCHER_ID" ] || die "$app 은 이 런처가 아니에요."
-  [ -w "$(dirname "$app")" ] && [ -w "$app" ] || die "런처가 있는 폴더에 쓸 수 없어요. 릴리스 페이지에서 직접 받아 주세요."
-  our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null && die "게임을 끈 뒤에 업데이트해 주세요."
-  launchctl list 2>/dev/null | grep -q "$LAUNCHER_ID.self-update" && die "이미 업데이트하는 중이에요."
-  cur="$(plist_get "$app" CFBundleShortVersionString)"
-
-  say "새 런처 찾기"
-  info="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -A "$UA" \
-            -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$UPDATE_REPO/releases?per_page=15" |
-          python3 -I -c '
-import json, sys
-want, asset = sys.argv[1], sys.argv[2]
-for r in json.load(sys.stdin):
-    tag = r.get("tag_name") or ""
-    if not tag.startswith("v") or r.get("draft") or (want and tag[1:] != want):
-        continue
-    for a in r.get("assets") or []:
-        d = a.get("digest") or ""
-        if a.get("name") == asset and d.startswith("sha256:"):
-            print(tag[1:], d[7:], a.get("browser_download_url") or "")
-            sys.exit(0)
-    sys.exit(3)   # 이 릴리스에는 zip이 없어요
-sys.exit(2)' "$want" "$UPDATE_ASSET")" ||
-    die "GitHub에서 새 런처를 찾지 못했어요. 잠시 뒤에 다시 해 보거나 릴리스 페이지에서 직접 받아 주세요."
-  read -r ver sha url <<< "$info"
-  [[ "$ver" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]] &&
-    [ "$url" = "https://github.com/$UPDATE_REPO/releases/download/v$ver/$UPDATE_ASSET" ] ||
-    die "GitHub 릴리스 정보가 예상과 달라요."
-  version_newer "$ver" "$cur" || { echo "이미 최신이에요 (v$cur)."; return 0; }
-
-  say "v$ver 받기 (지금 v$cur)"
-  rm -rf "$UPDATE_DIR"; mkdir -p "$UPDATE_DIR"
-  fetch "$url" "$UPDATE_DIR/$UPDATE_ASSET" "새 런처 v$ver" ||
-    die "새 런처를 받지 못했어요. 네트워크를 확인하고 다시 해 보세요."
-  got="$(shasum -a 256 "$UPDATE_DIR/$UPDATE_ASSET" | awk '{print $1}')"
-  [ "$got" = "$sha" ] || die "받은 파일이 GitHub에 올라간 파일과 달라요 (sha256). 다시 해 보세요."
-
-  say "새 런처 검사"
-  ditto -x -k "$UPDATE_DIR/$UPDATE_ASSET" "$UPDATE_DIR/new" || die "zip을 풀지 못했어요."
-  rm -f "$UPDATE_DIR/$UPDATE_ASSET"
-  new="$UPDATE_DIR/new/Azur Promilia Launcher.app"
-  [ -f "$new/Contents/Info.plist" ] || die "zip 안에 런처 앱이 없어요."
-  [ "$(plist_get "$new" CFBundleIdentifier)" = "$LAUNCHER_ID" ] && [ "$(plist_get "$new" CFBundleShortVersionString)" = "$ver" ] ||
-    die "zip 안의 앱이 v$ver 런처가 아니에요."
-  codesign --verify --deep --strict "$new" 2>/dev/null || die "새 런처의 코드 서명이 깨져 있어요."
-
-  # 마무리 스크립트: 런처가 꺼지길 기다렸다가(최대 60초) 바꾸고, 결과를 남기고, 다시 열어요.
-  write_update_finisher "$UPDATE_DIR"
-
-  if [ -z "$wait_pid" ]; then
-    bash "$UPDATE_DIR/finish.sh" "$UPDATE_DIR" "$app" "$ver" "" 0 >/dev/null
-    grep -q '^ok ' "$UPDATE_DIR/result" || die "$(cut -d' ' -f2- "$UPDATE_DIR/result" 2>/dev/null)"
-    rm -f "$UPDATE_DIR/result"
-    say "v$ver 으로 바꿨어요: $app"
-    return 0
-  fi
-  [ "${AZUR_UPDATE_NO_RELAUNCH:-0}" = 1 ] && relaunch=0
-  label="$LAUNCHER_ID.self-update.$(date +%s).$$"
-  python3 -I - "$UPDATE_DIR/finish.plist" "$label" "$UPDATE_DIR/finish.log" \
-      "$UPDATE_DIR" "$app" "$ver" "$wait_pid" "$relaunch" <<'PLIST' || die "업데이트 마무리 작업을 만들지 못했어요."
-import plistlib, sys
-plist, label, log, *args = sys.argv[1:]
-with open(plist, "wb") as f:
-    plistlib.dump({"Label": label, "ProgramArguments": ["/bin/bash", args[0] + "/finish.sh", *args, label],
-                   "StandardOutPath": log, "StandardErrorPath": log, "RunAtLoad": True,
-                   "ProcessType": "Interactive", "LimitLoadToSessionType": "Aqua"}, f)
-PLIST
-  launchctl bootstrap "gui/$(id -u)" "$UPDATE_DIR/finish.plist" || die "업데이트 마무리 작업을 시작하지 못했어요."
-  echo "self-update: ready v$ver"
-}
+# shellcheck source=lib/update.sh
+source "$AZ_LIB/update.sh"   # 런처 업데이트와 이전 버전으로 되돌리기
+# shellcheck source=lib/cleanup.sh
+source "$AZ_LIB/cleanup.sh"   # 저장 공간 정리
 
 # ---- Wine 프로그램은 런처 밖에서 켜요 ----
 # 앱(런처)이 띄운 프로세스는 앱의 launchd 영역(pid/<런처>)을 물려받아요. 게임의 Metal 셰이더 컴파일러
@@ -3771,7 +2139,7 @@ elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|force-quit|show-plug|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import|versions|crash-seen|frames)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|self-rollback|cleanup|force-quit|show-plug|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import|versions|crash-seen|frames)
     "cmd_${sub//-/_}" "$@" ;;
   *) sed -n '2,25p' "$0"; exit 1 ;;
 esac

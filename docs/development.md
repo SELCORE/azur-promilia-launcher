@@ -16,11 +16,13 @@ open "dist/Azur Promilia Launcher.app"
 
 ```bash
 brew install shellcheck bats-core
-shellcheck -S warning azurctl.sh build-app.sh make-dmg.sh runtime/build-runtime.sh
+shellcheck -x -S warning azurctl.sh lib/*.sh build-app.sh make-dmg.sh runtime/build-runtime.sh
 bats tests/
 ```
 
 테스트는 네트워크, Wine, 게임 없이 임시 폴더(`AZUR_HOME`)에서만 돌아서 실제 런처 데이터를 건드리지 않아요.
+
+`azurctl.sh`는 0.6.5.4부터 큰 부분을 `lib/`로 나눴어요: `engine.sh`(엔진), `frames.sh`(프레임 기록), `diagnostics.sh`(충돌·굳음 진단, 실행 기록), `watch.sh`(게임 감시), `update.sh`(런처 업데이트·되돌리기), `cleanup.sh`(저장 공간 정리). `azurctl.sh`가 원래 자리에서 차례대로 불러와서 동작 순서는 그대로예요. `build-app.sh`가 앱의 `Contents/Resources/lib`에 함께 넣어요. 폴더를 지울 때는 `rm -rf` 대신 `safe_rm`을 써요 (빈 경로, 상대 경로, 홈·Library 같은 큰 폴더, 홈·외장 디스크·임시 폴더 밖은 지우지 않고 멈춰요).
 
 ## 런타임 직접 빌드하기
 

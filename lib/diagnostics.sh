@@ -1,0 +1,450 @@
+# shellcheck shell=bash disable=SC2034  # 여기서 정한 변수는 azurctl.sh와 다른 lib 파일이 써요
+# azurctl.sh가 불러와요 (혼자 실행하지 않아요): 충돌·굳음 진단, 실행 기록, 넥슨·게임 구성 요소 버전.
+# 변수와 도우미 함수(say, die, w, setting 등)는 azurctl.sh에 있어요.
+
+# ---- 충돌과 실행 기록 (넥슨 패치 대응) ----
+# 넥슨이 게임, 넥슨 플러그, NGM, 보안 모듈을 바꾸면 Wine에서 깨질 수 있어요. 그때 "무엇이 바뀌었고 그 뒤로 어떻게
+# 됐는지"를 바로 알 수 있게 이 맥에만 적어 둬요 (어디에도 보내지 않아요. 문제 보고와 진단 파일에만 들어가요).
+# - 충돌: Wine 디버거가 CRASH_TXT에 충돌마다 덧붙여요 (apply_settings). 2026-12-04 시험 프로그램으로 확인:
+#   기본값(오류 창)이면 창이 떠 있는 내내 충돌한 프로그램이 살아 있었고(14초 넘게), 창을 끄고 출력을 파일로 보내면
+#   1~2초 안에 꺼지면서 예외, 백트레이스(모듈+위치), 충돌한 프로그램(Threads의 (D) 줄)이 남았어요. 32비트도 같아요.
+#   게임 엔진(Unity)이 스스로 충돌을 처리하면 디버거까지 오지 않을 수 있어서 Player.log의 "Crash!!!"도 봐요.
+# - 실행 기록(launches.log): 판마다 "<시각> <결과> <초> [자세히]". 결과는 ok(잘 끝남), quit(런처로 끔),
+#   crash(충돌), early(켜진 지 60초 안에 꺼짐), hang(굳은 채 꺼짐), nostart(게임이 안 켜짐), forcequit(강제 종료),
+#   net(넥슨 서버가 응답하지 않아 로딩에서 멈춰서 감시가 새로 켬. 게임 문제가 아니라서 trouble에 세지 않아요).
+# - 버전 기록(versions.log): 게임이 켜질 때(안 켜졌을 때도) 구성 요소 버전이 지난번과 다르면 한 줄.
+# - 최근 두 판이 연달아 crash나 early면 live가 trouble로 알려요. 마지막으로 잘 끝난 판과 버전이 다르면 update예요.
+CRASH_TXT="$DRIVE_C/windows/temp/azur-crash.txt"
+CRASH_DEBUGGER='C:\windows\system32\cmd.exe /c C:\windows\system32\winedbg.exe --auto %ld %ld >> C:\windows\temp\azur-crash.txt 2>&1'
+CRASH_FLAG="$APP_HOME/.game-crashed"          # "<시각> <진단 파일 이름> <충돌한 프로그램>" 런처가 진단을 보낼지 물어요
+SAFE_SESSION="$APP_HOME/.safe-session"        # 지금 넥슨 플러그는 안전하게 켜기로 켰어요: "<켠 시각> <깔린 엔진>"
+# 실행 기록에 붙이는 "안전하게 켬" 표시. 안전하게 켜기는 그 판만 기본 엔진으로 켜는데(engine_wanted), 기본 엔진의 파일을
+# 꺼낼 공식 런타임 압축이 없어서 다른 엔진을 그대로 둔 판은 따로 적어요 (연달아 꺼졌을 때 엔진 탓일 수 있다고 알리게).
+safe_mark() {
+  local t="" e=""
+  read -r t e < "$SAFE_SESSION" 2>/dev/null || true
+  if [ -n "$e" ] && [ "$e" != default ]; then echo "[안전하게 켬·엔진 그대로]"; else echo "[안전하게 켬]"; fi
+}
+STOP_MARK="$APP_HOME/.stopped"                # "<시각> <stop|force|net>" 런처가 Wine을 끈 때
+LAUNCH_LOG="$LOG_DIR/launches.log"
+VERSIONS_LOG="$LOG_DIR/versions.log"
+VERSIONS_STATE="$APP_HOME/cache/versions.tsv"
+VERSIONS_OK="$APP_HOME/cache/versions-ok.tsv"  # 마지막으로 잘 끝난 판의 버전
+PLAYER_LOG="$DRIVE_C/users/crossover/AppData/LocalLow/manjuu/AzurPromilia/Player.log"
+
+crash_size() { stat -f %z "$CRASH_TXT" 2>/dev/null || echo 0; }
+crash_read() { # summary <시작 바이트> | text <시작 바이트> <프로그램 이름>
+  # summary: 그 뒤에 덧붙은 충돌마다 "프로그램<TAB>예외<TAB>위치" 한 줄
+  # text: 그 프로그램의 마지막 충돌. 레지스터, 스택 값, 모듈 목록은 빼요 (공개 이슈에 붙일 수 있게)
+  [ -f "$CRASH_TXT" ] || return 0
+  python3 -I - "$1" "$CRASH_TXT" "${2:-0}" "${3:-}" <<'PY'
+import re, sys
+mode, path, start = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
+want = sys.argv[4].lower() if len(sys.argv) > 4 else ""
+try:
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        if start > size:
+            start = 0   # 파일이 새로 만들어졌어요
+        f.seek(start)
+        data = f.read().decode("utf-8", "replace").replace("\r", "")
+except OSError:
+    sys.exit(0)
+blocks = [b for b in re.split(r"(?m)^(?=WineDbg attached to pid )", data) if b.startswith("WineDbg attached")]
+
+def info(b):
+    m = re.search(r"(?m)^[0-9a-f]{8} \(D\) (.+)$", b)
+    exe = m.group(1).strip().split("\\")[-1] if m else "?"
+    m = re.search(r"(?m)^Unhandled exception: (.+?)(?: in (?:64-bit|32-bit|wow64 32-bit) code \(0x[0-9a-f]+\))?\.?$", b)
+    exc = m.group(1).strip() if m else "?"
+    frames = re.findall(r"(?m)^(?:=>|\s+)\d+ 0x[0-9a-f]+ in (\S+) \(\+0x([0-9a-f]+)\)", b)
+    where = " < ".join("%s+0x%s" % fr for fr in frames[:4]) or "?"
+    return exe, exc, where
+
+if mode == "summary":
+    for b in blocks:
+        print("\t".join(info(b)))
+    sys.exit(0)
+for b in reversed(blocks):
+    exe = info(b)[0]
+    if want and want != exe.lower():
+        continue
+    lines = b.splitlines()
+    out = ["충돌한 프로그램: " + exe]
+    out += [l for l in lines if l.startswith("Unhandled exception:")][:1]
+    if "Backtrace:" in lines:
+        i = lines.index("Backtrace:")
+        out.append("Backtrace:")
+        for l in lines[i + 1:i + 41]:
+            if re.match(r"^(=>|\s+)\d+ 0x", l):
+                out.append(l)
+            elif re.match(r"^0x[0-9a-f]+ \S+: ", l):   # 죽은 자리의 명령
+                out.append(l)
+                break
+            else:
+                break
+    if "System information:" in b:
+        out += b[b.index("System information:"):].splitlines()[:7]
+    print("\n".join(out))
+    break
+PY
+}
+crash_handler_running() { # 충돌 처리기(Wine 디버거, 충돌 보고)가 떠 있으면 그 이름
+  # UnityCrashHandler64는 Unity가 게임을 켤 때 함께 띄워 두는 감시 프로그램이라 넣지 않아요 (2026-12-04 강제 종료
+  # 직전, 게임이 아직 그리고 있을 때도 떠 있었어요). Unity의 충돌은 unity_crash_since로 봐요.
+  local p
+  for p in winedbg CrashReportClient; do
+    if our_pgrep "$p" >/dev/null 2>&1; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+unity_crash_since() { # <켠 시각>  그 뒤로 게임 엔진(Unity)이 스스로 충돌을 처리했으면 한 줄로 알려요
+  local d m
+  for d in "$DRIVE_C"/users/crossover/AppData/Local/Temp/manjuu/AzurPromilia/Crashes/Crash_* "$DRIVE_C"/users/crossover/Temp/manjuu/AzurPromilia/Crashes/Crash_*; do
+    [ -d "$d" ] || continue
+    m="$(stat -f %m "$d" 2>/dev/null || echo 0)"
+    if [ "$m" -ge "$1" ]; then echo "Unity 충돌 처리 (${d##*/})"; return 0; fi
+  done
+  if [ -f "$PLAYER_LOG" ] && [ "$(stat -f %m "$PLAYER_LOG" 2>/dev/null || echo 0)" -ge "$1" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG" 2>/dev/null; then
+    echo "Unity 충돌 처리 (Player.log)"; return 0
+  fi
+  return 1
+}
+
+launcher_version() {
+  if [ -n "${AZUR_APP_VERSION:-}" ]; then echo "$AZUR_APP_VERSION"; return 0; fi
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SCRIPT_DIR/../Info.plist" 2>/dev/null || echo '?'
+}
+component_versions() { # 넥슨·게임·런처 구성 요소의 버전, 한 줄에 하나 "이름=값"
+  # 실행 파일의 버전 정보(VS_FIXEDFILEINFO)를 읽어요. 게임 본체(GameAssembly.dll)에는 없어서 크기로 가려요.
+  python3 -I - "$DRIVE_C" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+SIG = b"\xbd\x04\xef\xfe"
+def pe_version(p):
+    try:
+        size = os.path.getsize(p)
+        with open(p, "rb") as f:
+            tail = min(size, 8 << 20)   # 버전 정보(리소스)는 보통 파일 끝쪽에 있어요
+            f.seek(size - tail)
+            data = f.read()
+            i = data.find(SIG)
+            if i < 0 and size > tail and size <= (160 << 20):
+                f.seek(0)
+                data = f.read()
+                i = data.find(SIG)
+    except OSError:
+        return "?"
+    if i < 0 or i + 16 > len(data):
+        return "크기%d" % size
+    ms, ls = struct.unpack_from("<II", data, i + 8)
+    return "%d.%d.%d.%d" % (ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+def size(p):
+    try:
+        return str(os.path.getsize(p))
+    except OSError:
+        return "없음"
+g = "Nexon/AzurPromilia/"
+items = [
+    ("game", None),
+    ("unity", g + "UnityPlayer.dll"),
+    ("game_nugu", g + "AzurPromilia_Data/Plugins/x86_64/nugu64.dll"),
+    ("game_grap", g + "AzurPromilia_Data/Plugins/x86_64/grap64.dll"),
+    ("plug", "Nexon/NexonPlug/NexonPlug.exe"),
+    ("plug_grap", "Nexon/NexonPlug/grap64.dll"),
+    ("ngm", "ProgramData/Nexon/NGM/NGM.exe"),
+    ("ngm_sig", "ProgramData/Nexon/NGM/SIG.exe"),
+    ("ngm_nugu", "ProgramData/Nexon/NGM/nugu64.dll"),
+]
+for key, rel in items:
+    if rel is None:   # 게임 본체와 넥슨 파일 목록의 크기 (패치마다 바뀌어요)
+        v = size(os.path.join(d, g + "GameAssembly.dll")) + "-" + size(os.path.join(d, g + "obd-manifest-2887"))
+        v = "없음" if v == "없음-없음" else v
+    else:
+        p = os.path.join(d, rel)
+        v = pe_version(p) if os.path.exists(p) else "없음"
+    print("%s=%s" % (key, v))
+PY
+  echo "runtime=$(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo 없음)"
+  echo "engine=$(engine_installed 2>/dev/null || echo '?')"
+  echo "launcher=$(launcher_version)"
+}
+versions_note() { # <언제>  구성 요소 버전이 지난번과 다르면 logs/versions.log에 적어요
+  local cur changed
+  cur="$(component_versions 2>/dev/null)" || return 0
+  [ -n "$cur" ] || return 0
+  mkdir -p "$(dirname "$VERSIONS_STATE")" "$LOG_DIR"
+  if [ -s "$VERSIONS_STATE" ]; then
+    changed="$(printf '%s\n' "$cur" | awk -F= 'NR == FNR { old[$1] = $2; next } ($1 in old) && old[$1] != $2 { printf "%s %s → %s, ", $1, old[$1], $2 }' "$VERSIONS_STATE" -)"
+    if [ -n "$changed" ]; then echo "$(date '+%F %T') 바뀜 ($1): ${changed%, }" >> "$VERSIONS_LOG"; fi
+  else
+    echo "$(date '+%F %T') 처음 기록 ($1): $(printf '%s\n' "$cur" | tr '\n' ' ')" >> "$VERSIONS_LOG"
+  fi
+  printf '%s\n' "$cur" > "$VERSIONS_STATE"
+  return 0
+}
+cmd_versions() { # 넥슨·게임 구성 요소의 지금 버전, 바뀐 기록, 최근 실행 결과
+  echo "## 지금 버전"; component_versions
+  echo; echo "## 바뀐 기록 (마지막 15줄)"
+  if [ -s "$VERSIONS_LOG" ]; then tail -15 "$VERSIONS_LOG"; else echo "(아직 없어요. 게임이 한 번 켜지면 적어요)"; fi
+  echo; echo "## 최근 실행"; launch_recent 10
+}
+
+launch_note() { # <결과> <초> [자세히]
+  mkdir -p "$LOG_DIR"
+  echo "$(date +%s) $1 ${2:-0}${3:+ $3}" >> "$LAUNCH_LOG"
+  if [ "$(wc -l < "$LAUNCH_LOG")" -gt 400 ]; then
+    tail -300 "$LAUNCH_LOG" > "$LAUNCH_LOG.tmp" && mv -f "$LAUNCH_LOG.tmp" "$LAUNCH_LOG"
+  fi
+  # 잘 끝난 판의 버전을 기준으로 적어 둬요 (넥슨 업데이트 뒤로 깨졌는지 비교할 때 써요)
+  if [ -s "$VERSIONS_STATE" ] && { [ "$1" = ok ] || { [ "$1" = quit ] && [ "${2:-0}" -ge 60 ]; }; }; then
+    cp -f "$VERSIONS_STATE" "$VERSIONS_OK"
+  fi
+  return 0
+}
+launch_label() {
+  case "$1" in ok) echo "잘 끝남" ;; quit) echo "런처로 끔" ;; crash) echo "충돌" ;; early) echo "금방 꺼짐" ;;
+    hang) echo "굳음" ;; nostart) echo "안 켜짐" ;; forcequit) echo "강제 종료" ;; net) echo "서버 응답 없어 새로 켬" ;; *) echo "$1" ;; esac
+}
+launch_recent() { # [개수]  사람이 읽는 최근 실행
+  [ -s "$LAUNCH_LOG" ] || { echo "(기록 없음)"; return 0; }
+  local t r d rest
+  tail -"${1:-10}" "$LAUNCH_LOG" | while read -r t r d rest; do
+    echo "$(date -r "$t" '+%m-%d %H:%M' 2>/dev/null || echo "$t")  $(launch_label "$r")  ${d}초${rest:+  $rest}"
+  done
+}
+launch_trouble() { # 최근 두 판이 연달아 충돌했거나 금방 꺼졌으면 "<update|crash|safe> <바뀐 것|none> <켜 둔 실험 설정|none> <마지막 판 시각>"
+  [ -s "$LAUNCH_LOG" ] || return 0
+  local two last r1 r2 at what="" risky="" kind=crash
+  two="$(tail -2 "$LAUNCH_LOG")"
+  [ "$(printf '%s\n' "$two" | wc -l | tr -d ' ')" = 2 ] || return 0
+  r1="$(printf '%s\n' "$two" | head -1 | awk '{print $2}')"
+  last="$(printf '%s\n' "$two" | tail -1)"
+  at="$(printf '%s\n' "$last" | awk '{print $1}')"; r2="$(printf '%s\n' "$last" | awk '{print $2}')"
+  case "$r1" in crash|early) ;; *) return 0 ;; esac
+  case "$r2" in crash|early) ;; *) return 0 ;; esac
+  if [ -s "$VERSIONS_OK" ] && [ -s "$VERSIONS_STATE" ]; then
+    what="$(awk -F= 'NR == FNR { old[$1] = $2; next } ($1 in old) && old[$1] != $2 { printf "%s,", $1 }' "$VERSIONS_OK" "$VERSIONS_STATE")"
+  fi
+  if [ "$(setting cpu_limit)" -ge 2 ] 2>/dev/null; then risky="${risky}cpu_limit,"; fi
+  if [ "$(setting hdr)" = 1 ]; then risky="${risky}hdr,"; fi
+  if [ "$(setting upscale)" != 0 ]; then risky="${risky}upscale,"; fi
+  if [ "$(setting engine)" != default ]; then risky="${risky}engine,"; fi
+  what="${what%,}"; risky="${risky%,}"
+  if [ -n "$what" ]; then kind=update; fi
+  # 안전하게 켠 판: 실험 설정을 빼고 켰으니 의심할 것은 엔진뿐이에요 (기본 엔진 파일이 없어서 엔진을 그대로 둔 판만)
+  case "$last" in *"[안전하게 켬"*) kind=safe; risky=""; case "$last" in *"엔진 그대로"*) risky=engine ;; esac ;; esac
+  echo "$kind ${what:-none} ${risky:-none} ${at:-0}"
+}
+stopped_by_launcher() { # <켠 시각> <끈 시각>  그 사이(끈 때 30초 전까지)에 런처가 Wine을 껐으면 stop이나 force를 출력해요
+  local st="" why=""
+  read -r st why < "$STOP_MARK" 2>/dev/null || true
+  [[ "$st" =~ ^[0-9]+$ ]] || return 1
+  [ "$st" -ge "$1" ] && [ $(( $2 - st )) -le 30 ] || return 1
+  echo "${why:-stop}"
+}
+
+crash_diagnose() { # <충돌 기록 시작 바이트> <프로그램 이름> [이유]  진단 파일 경로를 출력해요
+  local f
+  mkdir -p "$LOG_DIR"
+  f="$LOG_DIR/crash-$(date +%Y%m%d-%H%M%S).txt"
+  {
+    set +e +o pipefail
+    echo "### 충돌 진단 (${3:-충돌}) $(date '+%F %T')"
+    echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?'), 엔진 $(engine_installed 2>/dev/null || echo '?')$([ -f "$SAFE_SESSION" ] && echo ', 안전하게 켬')"
+    echo "설정: cpu_limit=$(setting cpu_limit) avx2=$(setting avx2) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) hdr=$(setting hdr) upscale=$(setting upscale) retina=$(setting retina) game_mode=$(setting game_mode) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)"
+    echo; echo "## 충돌 (Wine 디버거)"; crash_read text "$1" "$2"
+    if [ "$2" = AzurPromilia.exe ] && [ -f "$PLAYER_LOG" ] && grep -q -F 'Crash!!!' "$PLAYER_LOG"; then
+      echo; echo "## 게임 엔진(Unity)의 충돌 기록"
+      awk '/Crash!!!/ { print; c = 1 } c && /OUTPUTTING STACK TRACE/ { s = 1 } s { print; if (++n >= 40 || /END OF STACKTRACE/) exit }' "$PLAYER_LOG" | cut -c1-220
+    fi
+    echo; echo "## 넥슨·게임 버전"; component_versions
+    echo; echo "## 버전이 바뀐 기록 (마지막 3줄)"; tail -3 "$VERSIONS_LOG" 2>/dev/null || echo "(없음)"
+    echo; echo "## 최근 실행"; launch_recent 8
+    if [ -f "$PLAYER_LOG" ]; then echo; echo "## 게임 로그 오류 (마지막 15개)"; grep -E 'Exception|\[Error\]' "$PLAYER_LOG" | tail -15 | cut -c1-200; fi
+    true
+  } 2>/dev/null | redact > "$f" || true
+  keep_recent crash "$CRASH_KEEP"
+  echo "$f"
+}
+# 시험 엔진의 실험(꾸러미의 share/wine/azur-engine.env가 켜요. p13은 WINE_AZUR_QPC_USER=1)을 켠 채 게임이 굳거나
+# 충돌하면 다음 실행부터 그 파일을 읽지 않게 해요(wine_launch가 AZUR_NO_ENGINE_DEFAULTS=1을 넘겨요). 원인이 다른 데
+# 있어도 안전한 쪽으로. 시험 엔진을 다시 고르면(cmd_engine test) 다시 켜져요. 켜 둔 실험이 없거나 안전하게 켠 판은 그대로 둬요.
+test_engine_auto_off() { # <진단 파일> <굳어서|충돌해서>  껐으면 0, 그대로 뒀으면 1
+  [ "$(engine_installed)" = test ] && [ ! -f "$TEST_AUTO_OFF" ] && [ ! -f "$SAFE_SESSION" ] || return 1
+  grep -q '^[A-Za-z_][A-Za-z0-9_]*=' "$WINE_DIR/share/wine/azur-engine.env" 2>/dev/null || return 1
+  echo "$(date '+%F %T') ${1##*/}" > "$TEST_AUTO_OFF"
+  echo "$(date '+%F %T') 시험 엔진의 실험을 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
+  [ -f "$1" ] && echo "시험 엔진의 실험: 켠 채 $2 자동으로 껐어요 (다음 실행부터, 시험 엔진을 다시 고르면 다시 켜져요)" >> "$1"
+  return 0
+}
+# 메모리 장부 빠르게(vprot_fast, 런타임 p13)를 켠 채 게임이 굳거나 충돌하면 다음 실행부터 꺼요. 원인이 다른 데
+# 있어도 안전한 쪽으로: 꺼도 게임에서 프레임당 0.05ms쯤 늘 뿐이에요. 알림은 따로 띄우지 않고 기록에만 남겨요.
+# 안전하게 켠 판은 이미 꺼진 채 돌았으니 그대로 둬요.
+vprot_fast_auto_off() { # <진단 파일> <굳어서|충돌해서>
+  [ "$(setting vprot_fast)" = 1 ] && [ ! -f "$SAFE_SESSION" ] || return 0
+  cmd_set vprot_fast 0 >/dev/null 2>&1 || return 0
+  echo "$(date '+%F %T') ${1##*/}" > "$VPROT_AUTO_OFF"
+  echo "$(date '+%F %T') 메모리 장부 빠르게(vprot_fast)를 켠 채 $2 다음 실행부터 껐어요." >> "$STALL_LOG"
+  [ -f "$1" ] && echo "메모리 장부 빠르게(vprot_fast): 켠 채 $2 자동으로 껐어요 (다음 실행부터)" >> "$1"
+  return 0
+}
+game_ended_note() { # <켠 시각> <끈 시각> <굳었으면 1> <충돌 기록 시작 바이트>  판의 결과를 적고, 충돌이면 진단을 남겨요
+  local dur=$(( $2 - $1 )) cs="" uc="" stop="" res det="" diag
+  stop="$(stopped_by_launcher "$1" "$2")" || stop=""
+  [ "$stop" = force ] && return 0   # 강제 종료는 cmd_force_quit이 적어요
+  cs="$(crash_read summary "$4" 2>/dev/null | awk -F'\t' 'tolower($1) == "azurpromilia.exe"' | tail -1)" || true
+  if [ -n "$cs" ]; then res=crash; det="$(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')"
+  elif uc="$(unity_crash_since "$1")"; then res=crash; det="$uc"
+  elif [ "$3" = 1 ]; then res=hang
+  elif [ -n "$stop" ]; then res=quit
+  elif [ "$dur" -lt 60 ]; then res=early
+  else res=ok; fi
+  if [ -f "$SAFE_SESSION" ]; then det="${det:+$det }$(safe_mark)"; fi
+  launch_note "$res" "$dur" "$det"
+  if [ "$res" = crash ]; then
+    diag="$(crash_diagnose "$4" AzurPromilia.exe "게임이 켜진 지 ${dur}초에 충돌")"
+    echo "$2 ${diag##*/} AzurPromilia.exe" > "$CRASH_FLAG"
+    echo "$(date '+%F %T') 게임이 충돌해서 꺼졌어요 ($det). 진단: ${diag##*/}" >> "$STALL_LOG"
+    vprot_fast_auto_off "$diag" 충돌해서
+    local test_note=""
+    if test_engine_auto_off "$diag" 충돌해서; then test_note=" 시험 엔진의 실험은 다음부터 꺼 둘게요."; fi
+    osascript -e "display notification \"충돌한 곳을 기록해 뒀어요. 런처에서 진단을 보낼 수 있어요.${test_note}\" with title \"아주르 프로밀리아가 충돌해서 꺼졌어요\"" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+play_failed_note() { # <게임시작 누른 시각> <지금> <충돌 기록 시작 바이트> [자세히]  게임이 안 켜졌어요. 넥슨 프로그램이 충돌했으면 0
+  local cs exe diag
+  versions_note "게임이 안 켜짐" || true
+  cs="$(crash_read summary "$3" 2>/dev/null | awk -F'\t' 'tolower($1) ~ /^(ngm|ngm64|sig|nexonplug|azurpromilia)\.exe$/' | tail -1)" || true
+  if [ -z "$cs" ]; then
+    launch_note nostart $(( $2 - $1 )) "${4:-로그인이나 점검 대기}"
+    return 1
+  fi
+  exe="$(printf '%s' "$cs" | cut -f1)"
+  launch_note crash $(( $2 - $1 )) "$exe $(printf '%s' "$cs" | cut -f2,3 | tr '\t' ' ')$([ -f "$SAFE_SESSION" ] && echo " $(safe_mark)")"
+  diag="$(crash_diagnose "$3" "$exe" "게임시작 뒤 $exe 충돌")"
+  echo "$2 ${diag##*/} $exe" > "$CRASH_FLAG"
+  echo "$(date '+%F %T') 게임이 안 켜졌어요. 충돌한 프로그램: $exe, 진단: ${diag##*/}" >> "$STALL_LOG"
+  return 0
+}
+cmd_crash_seen() { rm -f "$CRASH_FLAG"; }   # 런처가 충돌 진단을 보낼지 물었어요
+
+keep_recent() { # <이름 앞부분(hang, crash)> <남길 개수>  기록 폴더에 그 진단의 가장 최근 파일만 남겨요
+  { ls -1t "$LOG_DIR/$1"-*.txt 2>/dev/null || true; } | tail -n +$(($2 + 1)) | while IFS= read -r old; do
+    rm -f "$old"
+  done
+  return 0
+}
+# sample의 Call graph는 함수 깊이만큼 들여써요. 게임은 Wine과 Rosetta를 거쳐 스택이 깊어서(들여쓰기 1,000칸 넘게)
+# 진단 하나가 40~50MB였고 그중 89%가 들여쓰기였어요 (2026-12-04). GitHub 이슈에 붙일 수 있는 파일은 25MB까지라서
+# 들여쓰기를 깊이 숫자로 바꿔요 ("깊이 샘플수 함수"). 스레드 머리줄과 다른 부분은 그대로 두고, Binary Images부터는 버려요.
+# sample은 Wine의 시스템 호출 입구(__wine_syscall_dispatcher)에서 거슬러 올라가지 못하고 같은 줄을 되풀이하다가
+# 깊이 512에서 멈춰요 (이슈 #4: 스레드마다 같은 줄 507번, 파일 5MB). 그래서 바로 아래 깊이로 이어지는 같은 줄은
+# 한 줄로 접고 몇 번이었는지 적어요. 맨 앞에는 스레드마다 가장 많이 머문 경로의 끝(지금 기다리는 곳)을 모아 둬요.
+sample_compact() {
+  awk 'function flush() { if (rn) { line[++n] = sprintf("%4d %s", rd, rt) (rn > 1 ? sprintf("   (같은 줄 %d번, 깊이 %d~%d)", rn, rd, rd + rn - 1) : ""); rn = 0 } }
+    function endthread() { if (th != "") { k = th " | " (leaf == "" ? "?" : leaf); if (!(k in cnt)) ord[++nk] = k; cnt[k]++ } th = "" }
+    function out() { flush(); endthread()
+      if (nk) { print "스레드별 지금 머무는 곳 (가장 많이 머문 경로의 끝, 같은 것은 묶어요):"
+        for (i = 1; i <= nk; i++) printf "%5d× %s\n", cnt[ord[i]], ord[i]; print "" }
+      for (i = 1; i <= n; i++) print line[i]; n = 0; nk = 0; split("", cnt); split("", ord) }
+    /^Binary Images:/ { if (cg) out(); exit }
+    /^Call graph:/ { cg = 1; n = 0; line[++n] = "Call graph: (줄 앞 숫자는 함수 깊이예요)"; next }
+    cg && /^(Total number in stack|Sort by top of stack)/ { out(); cg = 0 }
+    cg && match($0, /^    [+!:| ]+/) {
+      d = (RLENGTH - 4) / 2; t = substr($0, RLENGTH + 1)
+      if (rn && t == rt && d == rd + rn) { rn++ } else { flush(); rd = d; rt = t; rn = 1 }
+      if (onpath && d == last + 1) { last = d; f = t; sub(/^[0-9]+ /, "", f); sub(/  \[0x[0-9a-f]+\]$/, "", f); if (f !~ /^\?\?\?/) leaf = f } else onpath = 0
+      next }
+    cg && /^    [0-9]+ Thread_/ { flush(); endthread(); th = $0; sub(/^ +[0-9]+ Thread_[0-9]+:? */, "", th); if (th == "") th = "(이름 없음)"; leaf = ""; onpath = 1; last = 0; line[++n] = $0; next }
+    cg { flush(); line[++n] = $0; next }
+    { print }
+    END { if (cg) out() }'
+}
+# 게임 진단: 명령줄(로그인 토큰)은 읽지 않아요. sample의 경로에서 사용자 이름을, 스레드 이름의 주소 뒤 값을 가려요.
+HANG_KEEP=5    # 진단 파일은 최근 것만 남겨요 (굳음 하나 6MB쯤, 충돌 하나 수십 KB)
+CRASH_KEEP=10
+hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
+  local g="$1" why="${2:-멈춤}" f ws
+  f="$LOG_DIR/hang-$(date +%Y%m%d-%H%M%S).txt"
+  ws="$(ps -axo pid=,comm= | awk '/Azur Promilia Launcher\/wine\/.*bin\/wineserver$/ {print $1; exit}')"
+  {
+    echo "### 게임 진단 ($why) $(date '+%F %T')"
+    echo "런처 $(launcher_version), 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo '?')"
+    echo "설정: engine=$(engine_installed 2>/dev/null || echo '?') test_off=$([ -f "$TEST_AUTO_OFF" ] && echo 1 || echo 0) sem_reuse=$(setting sem_reuse) vprot_fast=$(setting vprot_fast) avx2=$(setting avx2) hdr=$(setting hdr) retina=$(setting retina) cpu_limit=$(setting cpu_limit) upscale=$(setting upscale) staging_cap=$(staging_cap_state) hidden_fps=$(hidden_fps_state) init_guard=$(init_guard_state) proxy=$(setting http_proxy)$([ -f "$SAFE_SESSION" ] && echo ' (안전하게 켬)')"
+    # 굳은 게 아니라 충돌한 뒤 처리 중일 수도 있어요 (예전 Wine 설정의 오류 창, Unity나 넥슨의 충돌 보고)
+    local ch s; s="$(head -1 "$PLAY_OPEN" 2>/dev/null)" || true
+    if ch="$(crash_handler_running)"; then echo "주의: 충돌 처리기($ch)가 떠 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."
+    elif [[ "$s" =~ ^[0-9]+$ ]] && ch="$(unity_crash_since "$s")"; then echo "주의: 이번 판에 $ch 기록이 있어요. 게임이 충돌한 뒤 처리 중일 수 있어요."; fi
+    echo; echo "## 넥슨·게임 버전"; component_versions
+    echo; echo "## 최근 실행"; launch_recent 6
+    echo; echo "## 지금 상태"; stall_snapshot "$g"
+    echo; echo "## 스레드 (CPU, 상태, 시간)"; ps -M -p "$g" 2>/dev/null | cut -c1-57
+    echo; echo "## 게임 콜 스택 (sample 2초)"
+    sample "$g" 2 2>/dev/null | sample_compact
+    if [ -n "$ws" ]; then echo; echo "## wineserver 콜 스택 (sample 1초)"; sample "$ws" 1 2>/dev/null | sample_compact; fi
+  } 2>/dev/null | sed -E "s#$HOME#~#g; s#/Users/[^/ ]+#/Users/*#g; s#([?&][A-Za-z_]+=)[^ &)]+#\1…#g" > "$f"
+  keep_recent hang "$HANG_KEEP"
+  echo "$f"
+}
+start_game_watcher() {
+  local old; old="$(cat "$GAME_WATCH_PID" 2>/dev/null)" || true
+  [ -n "$old" ] && kill -0 "$old" 2>/dev/null && return 0
+  ( trap '' HUP; game_watch_loop ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$GAME_WATCH_PID"
+}
+stall_snapshot() { # <게임 pid>  명령줄(로그인 토큰)은 읽지 않고 숫자만 남겨요
+  local g="$1" cpu thr mtl ws
+  cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ')"
+  thr="$(ps -M -p "$g" 2>/dev/null | cut -c1-57 | awk 'NR>1 {c=(NF>=8?$4:$2); if (c+0>5) {n++; s=s sprintf("%.0f ",c)}} END{printf "%d개 [%s]", n, s}')"
+  mtl="$(ps -axo %cpu=,comm= | awk '/MTLCompilerService/ {s+=$1} END{printf "%.0f", s}')"
+  ws="$(ps -axo %cpu=,comm= | awk '/WindowServer$/ {printf "%.0f", $1}')"
+  echo "$(date '+%T')   게임 CPU ${cpu:-?}%, 바쁜 스레드 ${thr}, Metal 셰이더 컴파일러 ${mtl}%, WindowServer ${ws}%"
+}
+# plugmin.exe를 Wine으로 실행하되 15초 안에 안 끝나면 그만둬요. Wine이 바쁘거나 멈춰 있어도 감시가 같이 멈추지 않게.
+# 지금 셸(과 앞으로 띄울 자식)을 백그라운드 우선순위로 내리거나(bg_self) 되돌려요(fg_self).
+# 백그라운드 우선순위의 프로세스는 효율 코어에서만 돌아요. 고성능 코어가 4개뿐인 맥에서 게임이 쓸 코어를
+# 런처의 잔일(프로세스 목록 훑기 등)이 건드리지 않게 하려는 거예요.
+# (bash 3.2에는 하위 셸의 번호를 주는 변수가 없어서, 바로 띄운 sh의 부모 번호로 "지금 셸"을 가리켜요.)
+# shellcheck disable=SC2016
+bg_self() { sh -c 'taskpolicy -b -p "$PPID"' >/dev/null 2>&1 || true; }
+# shellcheck disable=SC2016
+fg_self() { sh -c 'taskpolicy -B -p "$PPID"' >/dev/null 2>&1 || true; }
+
+plugmin_run() { # [인자...]  plugmin.exe가 출력한 것은 PLUGMIN_OUT에 준 파일에 남겨요 (안 주면 버려요)
+  [ -f "$PLUGMIN" ] || return 1
+  # Wine 프로그램은 보통 우선순위로 띄워요 (감시가 백그라운드로 돌아도, 여기서 뜨는 Wine과 wineserver는 느려지면 안 돼요).
+  ( fg_self; w "$PLUGMIN" "$@" ) >"${PLUGMIN_OUT:-/dev/null}" 2>/dev/null &
+  local p=$! i
+  for i in $(seq 1 30); do kill -0 "$p" 2>/dev/null || { wait "$p"; return $?; }; sleep 0.5; done
+  kill "$p" 2>/dev/null; return 124
+}
+# 게임시작 뒤 게임이 켜질 때까지 넥슨 플러그 창을 내려 둬요 (런처에서 게임으로 곧장 넘어가게). 그런데 로그인이 풀리면
+# 넥슨 플러그가 로그인 창을 띄우고 사용자도 로그인하려고 창을 꺼내는데, 3초마다 다시 내려서 로그인할 수 없었어요
+# (2026-12-04 제보). 그래서 이번 게임시작에서 한 번 내린 창이 다시 보이면 감시가 이번에는 더 숨기지 않아요.
+# 새로 뜬 창(처음 뜬 창, 로그인 뒤 바뀐 창)은 내려요.
+PLUG_SHOWN="$APP_HOME/.plug-shown"   # plugmin /list가 적은 넥슨 플러그 창 (감시가 잠깐 써요)
+plug_hide_tick() { # <이번 게임시작에서 내린 창들(빈칸으로 나눔)>
+  # 돌려주는 값: 0 새로 보인 창을 내렸어요 (내린 창을 출력해요), 1 보이는 창이 없어요, 2 내렸던 창이 다시 보여요
+  local shown h
+  rm -f "$PLUG_SHOWN"
+  PLUGMIN_OUT="$PLUG_SHOWN" plugmin_run /list || true
+  # 창 번호(16진수)로 시작하는 줄만 봐요 (Wine이 다른 말을 섞어도 창으로 세지 않게)
+  shown="$(tr -d '\r' < "$PLUG_SHOWN" 2>/dev/null | awk '$1 ~ /^[0-9A-Fa-f]+$/ { print $1 }' | tr '\n' ' ')"
+  rm -f "$PLUG_SHOWN"
+  [ -n "${shown// /}" ] || return 1
+  for h in $shown; do
+    case " $1 " in *" $h "*) return 2 ;; esac
+  done
+  plugmin_run || return 1
+  echo "$shown"
+}
+play_request_nohide() { # 지금 게임시작 요청은 넥슨 플러그를 더 숨기지 않아요 (기다리는 시간은 그대로)
+  local req="" limit=""
+  [ -f "$PLAY_REQUEST" ] || return 0
+  read -r req limit _ < "$PLAY_REQUEST" 2>/dev/null || true
+  [[ "$req" =~ ^[0-9]+$ ]] || return 0
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=60
+  echo "$req $limit 0" > "$PLAY_REQUEST"
+}

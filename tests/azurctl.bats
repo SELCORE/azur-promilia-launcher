@@ -1500,6 +1500,22 @@ sample_fixture() {
   [ -e "$AZUR_HOME/logs/crash-20261201-000000.txt" ]
 }
 
+@test "굳음 진단: Wine 시스템 호출 입구에서 되풀이되는 줄은 접고, 스레드마다 머무는 곳을 맨 앞에 모아요" {
+  local out i
+  out="$( { printf '%s\n' 'Call graph:' '    32 Thread_7: Worker'
+    for i in $(seq 1 507); do printf '    %*s+ 32 __wine_syscall_dispatcher  (in ntdll.so) + 389  [0x9]\n' $((2*i-2)) ''; done
+    printf '    %*s+ 32 NtWaitForSingleObject  (in ntdll.so) + 261  [0x1]\n' 1014 ''
+    printf '    %*s+ 32 ???  (in <unknown binary>)  [0x7]\n' 1016 ''
+    printf '%s\n' '    32 Thread_8: Worker' '    + 32 start  (in dyld) + 1  [0x2]' '    +   20 NtWaitForSingleObject  (in ntdll.so) + 261  [0x1]' '    +   12 other  (in x) + 1  [0x3]' '' 'Binary Images:'; } | lib sample_compact)"
+  [[ "$out" == *$'   1 32 __wine_syscall_dispatcher  (in ntdll.so) + 389  [0x9]   (같은 줄 507번, 깊이 1~507)\n 508 32 NtWaitForSingleObject'* ]] || false
+  [ "$(grep -c __wine_syscall_dispatcher <<<"$out")" = 1 ]
+  # 같은 이름·같은 곳의 스레드는 묶고, 갈라지는 스레드는 많이 머문 쪽(먼저 나온 쪽)을 봐요
+  [[ "$out" == *$'    2× Worker | NtWaitForSingleObject  (in ntdll.so) + 261\n'* ]] || false
+  [[ "$out" == *$'   2 12 other'* ]] || false
+  # 요약이 콜 스택보다 앞에 와요
+  [[ "${out%%Call graph*}" == *"스레드별 지금 머무는 곳"* ]] || false
+}
+
 # ---- 게임시작 뒤 넥슨 플러그 숨기기 (로그인 창을 계속 내리던 문제) ----
 
 # plugmin.exe 대신: /list는 $AZUR_HOME/list.txt를 그대로 내놓고(Wine처럼 줄 끝에 \r), 최소화는 횟수만 세요
@@ -2375,4 +2391,86 @@ SH
   run env WORK="$w" CX_VER=99.0.0 CX_SHA256="$(shasum -a 256 "$w/crossover-sources-99.0.0.tar.gz" | cut -d' ' -f1)" bash "$script" fetch
   [[ "$output" == *"crossover-sources-99.0.0.tar.gz sha256 ok"* ]] || false
   [[ "$output" == *"Wine source: wine-99"* ]] || false
+}
+
+# ---- 폴더 지우기 (safe_rm) ----
+
+@test "safe_rm: 빈 경로, 상대 경로, .., 홈과 큰 폴더, 허용 밖 경로는 지우지 않고 멈춰요" {
+  export HOME="$TMP/home"; mkdir -p "$HOME/Library/Caches" "$HOME/keep"
+  local bad
+  for bad in "" "rel/x" "/" "$HOME" "$HOME/" "$HOME//" "$HOME/Library" "$HOME/Library/Caches" "$HOME/keep/../keep" "$HOME/./keep" "/Users" "/Applications/Foo.app" "/Volumes/Ext"; do
+    run lib safe_rm "$bad"
+    [ "$status" -ne 0 ] || { echo "지워졌어요: '$bad'"; false; }
+    [[ "$output" == *"멈췄어요"* ]] || false
+  done
+  [ -d "$HOME/keep" ] && [ -d "$HOME/Library/Caches" ]
+  # 여러 개 중 하나라도 이상하면 그 앞까지만 지우고 멈춰요
+  mkdir -p "$HOME/a" "$HOME/b"
+  run lib safe_rm "$HOME/a" "" "$HOME/b"
+  [ "$status" -ne 0 ] && [ ! -e "$HOME/a" ] && [ -d "$HOME/b" ]
+}
+
+@test "safe_rm: 홈 아래와 임시 폴더 아래는 지워요 (빈칸, 끝의 /, 없는 경로도)" {
+  export HOME="$TMP/home"; mkdir -p "$HOME/x y/z" "$HOME/w"
+  run lib safe_rm "$HOME/x y" "$HOME/w/" "$HOME/none"
+  [ "$status" -eq 0 ] && [ ! -e "$HOME/x y" ] && [ ! -e "$HOME/w" ]
+  local t; t="$(mktemp -d)"; mkdir -p "$t/in"
+  run lib safe_rm "$t"
+  [ "$status" -eq 0 ] && [ ! -e "$t" ]
+}
+
+# ---- 받은 Windows 실행 파일 서명 (경고만) ----
+
+@test "sig_check: 서명을 확인하지 못해도 멈추지 않고 경고와 기록만 남겨요" {
+  mkdir -p "$TMP/x"; printf 'not a pe' > "$TMP/x/NGM.exe"
+  run lib sig_check "$TMP/x/NGM.exe" NEXON
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"@note 주의: NGM.exe의 서명을 확인하지 못했어요"* ]] || false
+  grep -q 'NGM.exe: ' "$AZUR_HOME/logs/signature.log"
+  # 서명 없는 PE
+  python3 -c 'import struct,sys; d=bytearray(512); d[0:2]=b"MZ"; struct.pack_into("<I",d,0x3c,64); d[64:68]=b"PE\0\0"; struct.pack_into("<H",d,88,0x20b); open(sys.argv[1],"wb").write(d)' "$TMP/x/u.exe"
+  run python3 -I "$BATS_TEST_DIRNAME/../pe_sigcheck.py" "$TMP/x/u.exe" NEXON
+  [ "$status" -eq 2 ] && [ "${lines[0]}" = unsigned ]
+}
+
+# ---- 저장 공간 정리 ----
+
+@test "cleanup: 옛 런타임·엔진 꾸러미, 지난 진단, 옛 셰이더 캐시만 고르고, 지금 쓰는 것은 남겨요" {
+  local cur old_hang sc
+  cur="$(lib bash -c 'echo "$RUNTIME_NAME"')"
+  mkdir -p "$AZUR_HOME/cache" "$AZUR_HOME/logs" "$AZUR_HOME/engine-packages" "$AZUR_HOME/.update"
+  head -c 2048 /dev/zero > "$AZUR_HOME/cache/$cur.tar.xz"
+  head -c 4096 /dev/zero > "$AZUR_HOME/cache/azur-runtime-old-p9.tar.xz"
+  head -c 4096 /dev/zero > "$AZUR_HOME/cache/azur-engine-overlay-old.tar.xz"
+  : > "$AZUR_HOME/engine-packages/azur-engine-overlay-old-p13.tar.xz"; : > "$AZUR_HOME/engine-packages/notes.txt"
+  local lite; lite="$(lib eval 'engine_spec lite; basename "$E_FILE"')"
+  : > "$AZUR_HOME/engine-packages/$lite"
+  : > "$AZUR_HOME/logs/hang-20261101-000000.txt"; touch -t 202611010000 "$AZUR_HOME/logs/hang-20261101-000000.txt"
+  : > "$AZUR_HOME/logs/hang-new.txt"; : > "$AZUR_HOME/logs/setup.log"; touch -t 202611010000 "$AZUR_HOME/logs/setup.log"
+  sc="$TMP/ucache/dxmt/AzurPromilia.exe"; mkdir -p "$sc"
+  head -c 4096 /dev/zero > "$sc/shaders_18.db"; : > "$sc/shaders_18.db-wal"; touch -t 202611010000 "$sc/shaders_18.db" "$sc/shaders_18.db-wal"
+  : > "$sc/shaders_32.db"; : > "$sc/shaders_32.db-wal"
+  export AZUR_USER_CACHE_DIR="$TMP/ucache"
+
+  run lib cmd_cleanup
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"item runtime "* ]] && [[ "$output" == *"item engines "* ]] && [[ "$output" == *"item logs "* ]] || false
+  [[ "$output" == *"item shaders "* ]] && [[ "$output" == *"item leftovers "* ]] && [[ "$output" == *"total "* ]] || false
+  [ -e "$AZUR_HOME/cache/azur-runtime-old-p9.tar.xz" ]   # 보기만 해서는 지우지 않아요
+
+  run lib eval 'cmd_running() { echo no; }; cmd_cleanup --apply'
+  [ "$status" -eq 0 ]
+  [[ "$output" == "정리했어요: "* ]] || false
+  [ ! -e "$AZUR_HOME/cache/azur-runtime-old-p9.tar.xz" ] && [ -e "$AZUR_HOME/cache/$cur.tar.xz" ]
+  [ ! -e "$AZUR_HOME/cache/azur-engine-overlay-old.tar.xz" ] && [ ! -e "$AZUR_HOME/engine-packages/azur-engine-overlay-old-p13.tar.xz" ] && [ -e "$AZUR_HOME/engine-packages/$lite" ] && [ -e "$AZUR_HOME/engine-packages/notes.txt" ] && [ ! -e "$AZUR_HOME/.update" ]
+  [ ! -e "$AZUR_HOME/logs/hang-20261101-000000.txt" ] && [ -e "$AZUR_HOME/logs/hang-new.txt" ] && [ -e "$AZUR_HOME/logs/setup.log" ]
+  [ ! -e "$sc/shaders_18.db" ] && [ ! -e "$sc/shaders_18.db-wal" ] && [ -e "$sc/shaders_32.db" ] && [ -e "$sc/shaders_32.db-wal" ]
+  run lib cmd_cleanup
+  [ "$output" = "total 0" ]
+  # 게임이 켜져 있으면 지우지 않아요, 모르는 항목은 멈춰요
+  run lib eval 'cmd_running() { echo yes; }; cmd_cleanup --apply'
+  [ "$status" -ne 0 ]
+  run lib cmd_cleanup --apply prefix
+  [ "$status" -ne 0 ] && [[ "$output" == *"모르는 항목"* ]] || false
 }
