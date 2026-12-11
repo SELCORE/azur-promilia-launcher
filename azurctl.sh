@@ -47,17 +47,19 @@ AZ_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
 
 # Wine + DXMT 런타임: CodeWeavers가 공개한 CrossOver 소스로 이 저장소의 GitHub Actions에서 직접 빌드하고
 # DXMT 공식 릴리스를 넣은 것이에요 (runtime/build-runtime.sh). 이 저장소의 릴리스에서 받아요.
-RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p13r2"
-RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
+RUNTIME_TAG="runtime-cx26.3.0-dxmt0.80-p16"
+RUNTIME_NAME="azur-runtime-cx26.3.0-dxmt0.80-p16"
 RUNTIME_URL="https://github.com/SELCORE/azur-promilia-launcher/releases/download/$RUNTIME_TAG/$RUNTIME_NAME.tar.xz"
-RUNTIME_SHA256="772ffeda4cd3d18400a38a81d1c454bc5d44e3750f7579064623f1a518ab55a1"
-RUNTIME_BYTES=295934228
+RUNTIME_SHA256="95003298fee9b975d2b986057ecdd6a21355638a406254fed5956251c411cb7b"
+RUNTIME_BYTES=295934284
 
 PLUG_URL="https://platform.nexon.com/NexonPlug/Install/InstallData/65538.z00"
 NGM_URL="https://platform.nexon.com/NGM/Bin"
 NGM_EXE='C:\ProgramData\Nexon\NGM\NGM.exe'
 UA="Mozilla/5.0"
 # Wine에서는 Chromium 계열(넥슨 플러그, WebView2) 화면의 GPU 렌더링이 검게 나와서 소프트웨어 렌더링을 써요.
+# 넥슨 플러그 4.1.0.77(2026-12-09)부터는 넥슨 플러그가 실행 옵션을 무시해요. 런타임 p16의 Wine 16번(cef-args)이
+# 다시 읽게 해서 이 옵션이 들어요 (이슈 #8).
 GL_FLAGS="--use-gl=swiftshader --use-angle=swiftshader --in-process-gpu"
 
 say()  { printf '\n==> %s\n' "$*"; }

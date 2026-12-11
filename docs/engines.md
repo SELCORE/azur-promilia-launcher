@@ -10,10 +10,10 @@
 
 | 층 | 하는 일 | 소스 | 우리가 고친 곳 |
 |---|---|---|---|
-| Wine | Windows API를 macOS로 옮겨요 (x86_64, Rosetta 2 위에서 돌아요) | CodeWeavers CrossOver 26.3.0 | `runtime/patches/apply.py` (1~15번) |
+| Wine | Windows API를 macOS로 옮겨요 (x86_64, Rosetta 2 위에서 돌아요) | CodeWeavers CrossOver 26.3.0 | `runtime/patches/apply.py` (1~16번) |
 | DXMT | Direct3D 11을 Metal로 옮겨요 | DXMT 0.80 | `runtime/patches/dxmt-apply.py` (1~12번) |
 
-이 둘을 묶은 압축 파일이 **런타임**이에요 (`azur-runtime-cx26.3.0-dxmt0.80-p13r2.tar.xz`, 약 296MB). `runtime/build-runtime.sh`가 만들어요.
+이 둘을 묶은 압축 파일이 **런타임**이에요 (`azur-runtime-cx26.3.0-dxmt0.80-p16.tar.xz`, 약 296MB). `runtime/build-runtime.sh`가 만들어요.
 
 **엔진**은 "런타임 + 켜 둔 기능"이에요. 엔진마다 런타임을 따로 두지 않아요.
 
@@ -29,7 +29,9 @@
 | `wine/lib/wine/x86_64-unix/winemetal.so` | DXMT 11번 패치가 든 것 |
 | `wine/SOURCES.txt` | 리비전과 소스 출처 |
 
-DXMT 파일 두 개가 든 까닭은 기본 런타임 p13r2가 DXMT 10번 패치까지만 넣고 빌드한 것이라서예요. 기본 런타임을 12번까지 넣어 다시 빌드하면 저사양 꾸러미는 기본값 파일만 든 2KB짜리가 돼요.
+DXMT 파일 두 개가 든 까닭은 기본 런타임의 DXMT 파일이 DXMT 10번 패치까지만 넣고 빌드한 것이라서예요. 기본 런타임을 12번까지 넣어 다시 빌드하면 저사양 꾸러미는 기본값 파일만 든 2KB짜리가 돼요.
+
+기본 런타임 p16은 p13r2에서 32비트 `ntdll.dll` 하나만 바꾼 거예요 (Wine 16번). 그래서 p13r2에 맞춰 만든 꾸러미(p15-lite, p13r2-test, DXMT 개발판 p15)를 그대로 써요. 꾸러미에 32비트 `ntdll.dll`이 없어서 겹치지 않아요.
 
 ### 기본값 파일이 읽히는 방식
 
@@ -49,7 +51,7 @@ Wine 12번 패치(`engine-defaults`)가 하는 일이에요.
 
 ## 2. 기본 엔진
 
-기본 런타임 p13r2 그대로예요. 기본값 파일이 없어요.
+기본 런타임 p16 그대로예요. 기본값 파일이 없어요.
 
 ### Wine 패치 (`runtime/patches/apply.py`)
 
@@ -68,6 +70,7 @@ Wine 12번 패치(`engine-defaults`)가 하는 일이에요.
 | 13 | syscall-stats | Wine이 쓰는 시간을 게임을 멈추지 않고 세요 | `WINE_AZUR_STATS=<폴더>` | 꺼짐 |
 | 14 | vprot-range-fast | 메모리 장부를 한꺼번에 고쳐요 | `WINE_AZUR_VPROT_FAST=1` | 꺼짐 (설정 vprot_fast, 실험) |
 | 15 | qpc-user | QueryPerformanceCounter를 시스템 콜 없이 계산해요 | `WINE_AZUR_QPC_USER=1` | 꺼짐 (시험 엔진이 켜요) |
+| 16 | cef-args | 넥슨 플러그 4.1.0.77이 런처가 준 실행 옵션을 다시 읽게 해요 (검은 화면 고침, 32비트 넥슨 플러그에만) | `WINE_AZUR_CEF_ARGS=0`이면 끔 | 켜짐 |
 
 7번은 넣었다가 뺀 패치라 번호만 남아 있어요.
 
@@ -86,7 +89,7 @@ Wine 12번 패치(`engine-defaults`)가 하는 일이에요.
 | 11 | hidden-fps | 창이 안 보일 때 프레임을 낮춰요 | `DXMT_HIDDEN_FPS=N` | **코드가 없어요** |
 | 12 | init-guard | 빠진 초기화를 다시 해요 | `DXMT_INIT_GUARD=1` | **코드가 없어요** |
 
-11번과 12번은 기본 런타임 p13r2의 DXMT 파일에 들어 있지 않아요. 기본 엔진에서 그 환경 변수를 줘도 아무 일도 안 생겨요.
+11번과 12번은 기본 런타임 p16의 DXMT 파일(p13r2와 같아요)에 들어 있지 않아요. 기본 엔진에서 그 환경 변수를 줘도 아무 일도 안 생겨요.
 
 ### 런처가 기본 엔진에 넘기는 것
 

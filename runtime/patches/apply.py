@@ -179,6 +179,25 @@ Running it again on an already patched tree is fine: patches that are already in
    0.13 ms of a 60 FPS frame) and 21 ms (2.1%) on a slower one. That is below what an FPS A/B can
    show (the game's FPS moves 2% from one run to the next), so no FPS effect is claimed. An
    experiment of the test engine (p13), not of the default one.
+
+16. cef-args (dlls/ntdll/loader.c)
+   Nexon Plug 4.1.0.77 (Nexon's install data of 2026-12-09) passes command_line_args_disabled=1 to
+   cef_initialize, so Chromium drops the switches the launcher gives it (--in-process-gpu and
+   software GL). Its GPU process then draws into a window of the browser process, which the Mac
+   driver cannot do (DXMT: "cross-process swapchain not supported yet"), and the Nexon Plug window
+   stays black (issue #8, an M1 Pro).
+   When NexonPlug.exe's browser process (no --type= switch) loads libcef.dll, the copy of that field
+   in CefSettingsTraits::set is made to copy 0. These are the same 12 bytes and the same change as
+   CrossOver's CW HACK 19252 for the 32-bit CEF 111 of Ubisoft Connect (23854 does it for Epic's),
+   at the place they are in Nexon's CEF 109. The bytes are compared first: another CEF build is left
+   as it is, and one line on stderr says so. The file on disk is not changed, and other programs are
+   not touched. Nexon Plug is a 32-bit program, so this is in the 32-bit ntdll only; its libcef.dll
+   is the same file in 4.1.0.76 and 4.1.0.77.
+   On by default, unlike the experiments above: without it Nexon Plug 4.1.0.77 cannot be used.
+   WINE_AZUR_CEF_ARGS=0 leaves libcef.dll as it is (p16).
+   In a test prefix on an M5 Pro with Nexon Plug 4.1.0.77 and the launcher's switches: as shipped,
+   a separate GPU process, the DXMT error above and an empty window; with these three bytes changed
+   (xor eax,eax; nop), no GPU process, no error and the login screen.
 """
 import os
 import sys
@@ -1976,6 +1995,89 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
     NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }
+""")
+
+# ---------------------------------------------------------------- 16. cef-args
+insert_before("dlls/ntdll/loader.c", "cef-args",
+              "/*************************************************************************\n *\t\tbuild_module\n",
+              r'''#ifdef __i386__
+/* azur cef-args: see runtime/patches/apply.py (16)
+ * Nexon Plug 4.1.0.77 sets cef_settings_t.command_line_args_disabled, so Chromium drops the switches
+ * the launcher passes (--in-process-gpu, software GL) and the window stays black. In its browser
+ * process libcef.dll copies 0 for that field instead: the same 12 bytes and the same change as
+ * CW HACK 19252 (in apply_binary_patches) for another 32-bit CEF build. */
+static BOOL azur_cef_args_has( const UNICODE_STRING *str, const WCHAR *what, SIZE_T len )
+{
+    SIZE_T i, n = str->Buffer ? str->Length / sizeof(WCHAR) : 0;
+
+    for (i = 0; i + len <= n; i++) if (!wcsnicmp( str->Buffer + i, what, len )) return TRUE;
+    return FALSE;
+}
+
+static void azur_cef_args( WINE_MODREF *wm )
+{
+    /* CefSettingsTraits::set: mov eax,[edi+0x3c]; mov [esi+0x3c],eax  ->  xor eax,eax; nop; ... */
+    static const BYTE before[] = { 0x8b, 0x47, 0x38, 0x89, 0x46, 0x38, 0x8b, 0x47, 0x3c, 0x89, 0x46, 0x3c };
+    static const BYTE after[]  = { 0x8b, 0x47, 0x38, 0x89, 0x46, 0x38, 0x31, 0xc0, 0x90, 0x89, 0x46, 0x3c };
+    static const ULONG_PTR offsets[] =
+    {
+        0x112993,   /* CEF 109 of Nexon Plug 4.1.0.76 and 4.1.0.77 (libcef.dll of 167,478,784 bytes) */
+    };
+    static const WCHAR name[] = {'W','I','N','E','_','A','Z','U','R','_','C','E','F','_','A','R','G','S'};
+    static const WCHAR exe[] = {'\\','N','e','x','o','n','P','l','u','g','.','e','x','e'};
+    static const WCHAR type[] = {' ','-','-','t','y','p','e','='};
+    RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    const UNICODE_STRING *image = params ? &params->ImagePathName : NULL;
+    WCHAR value[4];
+    SIZE_T len = 0;
+    unsigned int i;
+
+    if (!image || !image->Buffer || image->Length < sizeof(exe) ||
+        wcsnicmp( image->Buffer + (image->Length - sizeof(exe)) / sizeof(WCHAR), exe, ARRAY_SIZE(exe) ))
+        return;
+    if (azur_cef_args_has( &params->CommandLine, type, ARRAY_SIZE(type) )) return;  /* a Chromium child process */
+    if (!RtlQueryEnvironmentVariable( NULL, name, ARRAY_SIZE(name), value, ARRAY_SIZE(value), &len ) &&
+        len == 1 && value[0] == '0')
+        return;
+
+    for (i = 0; i < ARRAY_SIZE(offsets); i++)
+    {
+        BYTE *target = (BYTE *)wm->ldr.DllBase + offsets[i];
+        void *addr = target;
+        SIZE_T size = sizeof(after);
+        ULONG old;
+
+        if (wm->ldr.SizeOfImage < offsets[i] + sizeof(before) || memcmp( target, before, sizeof(before) ))
+            continue;
+        if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_EXECUTE_READWRITE, &old ))
+        {
+            MESSAGE( "azur cef-args: could not change libcef.dll, so Nexon Plug may ignore its command line switches\n" );
+            return;
+        }
+        memcpy( target, after, sizeof(after) );
+        NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, old, &old );
+        MESSAGE( "azur cef-args: Nexon Plug reads its command line switches again (libcef.dll +%#lx)\n",
+                 (unsigned long)offsets[i] );
+        return;
+    }
+    MESSAGE( "azur cef-args: libcef.dll is not a CEF build this runtime knows, so Nexon Plug may ignore its command line switches\n" );
+}
+#endif
+
+''', "azur cef-args: see runtime/patches/apply.py (16)")
+patch("dlls/ntdll/loader.c", "cef-args call",
+      """        apply_binary_patches( wm );
+    }
+#endif
+""",
+      """        apply_binary_patches( wm );
+    }
+#endif
+
+#ifdef __i386__
+    /* azur cef-args (apply.py 16) */
+    if (!wcscmp( wm->ldr.BaseDllName.Buffer, L"libcef.dll" )) azur_cef_args( wm );
+#endif
 """)
 
 print("all patches applied")

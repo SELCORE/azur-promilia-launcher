@@ -44,7 +44,9 @@
 #                  p12까지 켜던 두 가지(장치 읽기 때 메모리 잠금, 화면 색 정보 캐시)는 게임에서 효과가 없어서 뺐어요.
 # 꾸러미는 정해진 기본 런타임(ENGINE_BASE)에 맞춰 만든 것이라, RUNTIME_NAME을 올리면 꾸러미도 새로 만들어야 해요.
 # 맞는 꾸러미가 없으면(체크섬을 비우면) 그 엔진은 고를 수 없고, 골라 둔 설정이 있어도 기본 엔진으로 돌아요.
-ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p13r2"
+# p16은 p13r2에서 32비트 ntdll.dll 하나만 바꿨어요 (Wine 16번). 꾸러미에는 그 파일이 없어서, p13r2에 맞춰 만든 꾸러미를
+# 그대로 쓰고 받는 곳도 p13r2-engines 릴리스 그대로예요.
+ENGINE_BASE="azur-runtime-cx26.3.0-dxmt0.80-p16"
 ENGINE_URL_BASE="https://github.com/SELCORE/azur-promilia-launcher/releases/download/runtime-cx26.3.0-dxmt0.80-p13r2-engines"
 ENGINE_NAMES="lite test dxmt d3dmetal"
 # 저사양 꾸러미 p15-lite: 기본값 파일에 더해 DXMT 11번 패치(안 보일 때 프레임 낮추기)가 든 winemetal.so와, 11번과

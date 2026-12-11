@@ -40,7 +40,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CX_VER="${CX_VER:-26.3.0}"
 DXMT_VER="${DXMT_VER:-v0.80}"
-PATCH_REV="${PATCH_REV:-p15}"   # bump when runtime/patches changes (p15: dxmt-apply.py 12; the standard runtime is p13r2: p13 packed again)
+PATCH_REV="${PATCH_REV:-p16}"   # bump when runtime/patches changes (p16: apply.py 16, the standard runtime: p13r2 with a new 32-bit ntdll.dll; p15: dxmt-apply.py 12)
 VARIANT="${VARIANT:-}"          # "" (standard engine), "lite" (low-spec engine) or "test" (test engine)
 WORK="${WORK:-$PWD/runtime-work}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -358,7 +358,8 @@ cmd_repack_server() {
 # Re-package an existing runtime with only the named files replaced (no full Wine or DXMT install).
 # Used when a revision changes a few modules (p8: d3d11.dll for auto HDR, winecoreaudio.so).
 #   dxmt/<arch>/<file>  from $WORK/dxmt-install (run 'dxmt' first)
-#   dlls/<dir>/<file>   Wine module built from the patched source (run 'fetch' and 'configure' first)
+#   dlls/<dir>/<file>   Wine module built from the patched source (run 'fetch' and 'configure' first);
+#                       a .so goes to x86_64-unix, a file under i386-windows/ to i386-windows, others to x86_64-windows
 cmd_repack_files() {
   local base="${1:?usage: repack-files <runtime .tar.xz> <file>...}" f src dst minos wine_mod="" replaced=(); shift
   [ $# -gt 0 ] || [ -n "${OVERLAY_ONLY:-}" ] || die "name the files to replace"
@@ -386,6 +387,7 @@ cmd_repack_files() {
             dst="$DIST/lib/wine/x86_64-unix/${f##*/}"
             minos="$(otool -l "$src" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/&&!done{print $2; done=1}')"
             [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || die "$f targets macOS $minos, expected $MACOSX_DEPLOYMENT_TARGET" ;;
+          */i386-windows/*) dst="$DIST/lib/wine/i386-windows/${f##*/}" ;;   # p16: the 32-bit ntdll.dll
           *) dst="$DIST/lib/wine/x86_64-windows/${f##*/}" ;;
         esac ;;
     esac
