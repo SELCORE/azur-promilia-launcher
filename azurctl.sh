@@ -110,7 +110,7 @@ wserver() { wine_env "$WINE_DIR/bin/wineserver" "$@"; }
 reg_add() { w reg add "$@" /f >/dev/null 2>&1 || die "레지스트리 설정 실패: $*"; }
 need_wine()   { [ -x "$WINE_DIR/bin/wine" ] || die "Wine이 없어요. 먼저 ./azurctl.sh install-runtime"; }
 need_prefix() { need_wine; [ -d "$DRIVE_C" ] || die "Wine 환경이 없어요. 먼저 ./azurctl.sh init-prefix"; }
-running_in_prefix() { w tasklist 2>/dev/null | grep -qiE "^($1)\.exe"; }
+running_in_prefix() { w tasklist 2>/dev/null | grep -iE "^($1)\.exe" >/dev/null; }
 
 fetch_parallel() { # url dest 이름 전체바이트  조각을 동시에 받아 이어 붙여요. 하나라도 실패하면 1
   local url="$1" dest="$2" name="$3" total="$4" n=4 i a b chunk part_pids=() size f ok=1
@@ -182,7 +182,7 @@ fetch() { # url dest [이름]  터미널이면 curl 진행 막대, 앱에서 돌
   local head ranges=no
   head="$(curl -fsSLI --max-time 15 -A "$UA" "$url" 2>/dev/null)" || head=""
   total="$(printf '%s\n' "$head" | awk 'tolower($1) == "content-length:" { v = $2 } END { gsub(/\r/, "", v); print v + 0 }')"
-  printf '%s\n' "$head" | tr -d '\r' | grep -qi '^accept-ranges: *bytes' && ranges=yes
+  printf '%s\n' "$head" | tr -d '\r' | grep -i '^accept-ranges: *bytes' >/dev/null && ranges=yes
   # 큰 파일은 4조각으로 나눠 동시에 받아요. 한 연결로 23MB/s 나오던 GitHub에서 42MB/s까지 나왔어요.
   if [ "$ranges" = yes ] && [ "${total:-0}" -gt 50000000 ] && fetch_parallel "$url" "$dest" "$name" "$total"; then
     return 0
@@ -1463,7 +1463,7 @@ cmd_force_quit() {
 }
 cmd_minimize_plug() { need_prefix; [ -f "$PLUGMIN" ] || die "plugmin.exe가 없어요 (mingw-w64로 빌드한 앱에 들어 있어요)."; w "$PLUGMIN" >/dev/null 2>&1 && echo "넥슨 플러그를 최소화했어요." || echo "최소화할 넥슨 플러그 창이 없어요."; }
 
-on_battery() { pmset -g batt 2>/dev/null | head -1 | grep -q 'Battery Power'; }
+on_battery() { pmset -g batt 2>/dev/null | head -1 | grep 'Battery Power' >/dev/null; }
 
 # 주 화면의 주사율(Hz). 런처 앱이 AZUR_DISPLAY_HZ로 알려 주고, 터미널에서 돌 때는 직접 물어봐요. 모르면 0
 # (MacBook Air와 대부분의 외장 모니터는 60, ProMotion 화면은 120이에요.)
@@ -1754,7 +1754,7 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
 }
 
 cmd_running() { # 이 런처의 wineserver가 떠 있으면 yes, 서버 없이 Wine 프로세스만 남았으면 stale, 아니면 no
-  if ps -axo command= | grep -F "$WINE_DIR/" | grep -q 'wineserver'; then echo yes
+  if ps -axo command= | grep -F "$WINE_DIR/" | grep 'wineserver' >/dev/null; then echo yes
   elif [ -n "$(our_wine_pids)" ]; then echo stale
   else echo no; fi
 }
