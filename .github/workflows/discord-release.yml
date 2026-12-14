@@ -1,0 +1,52 @@
+name: discord release post
+
+# 런처 릴리스(태그 v0.6.6.0 같은 모양)가 게시되면 디스코드 공지 채널에 올리고 업데이트 알림 역할을 맨션해요.
+# 런타임(runtime-...)과 엔진 꾸러미(engine-...) 릴리스는 건너뛰어요. 이 저장소의 릴리스는 모두 prerelease라 그건 거르지 않아요.
+# 저장소 설정에서 읽는 값 (Settings > Secrets and variables > Actions):
+#   secret   DISCORD_WEBHOOK   채널 웹훅 주소 (/github 없이). 파일에 절대 쓰지 마세요.
+#   variable DISCORD_ROLE_ID   맨션할 역할 ID. 비어 있으면 맨션 없이 올려요.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "이미 있는 릴리스를 다시 올려요. 예: v0.6.6.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    env:
+      WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+      ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Post to Discord
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "DISCORD_WEBHOOK secret is not set; nothing posted"; exit 0; fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "$TAG is not a launcher release; skipped"; exit 0; fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          # 디스코드 카드 본문은 4096자까지라 앞부분만 넣고 나머지는 링크로 봐요.
+          jq --arg role "$ROLE_ID" '
+            (.body // "" | gsub("\r"; "")) as $notes
+            | {
+                content: ((if $role != "" then "<@&\($role)> " else "" end)
+                          + "**Azur Promilia Launcher \(.tag_name)** 나왔어요. 런처의 업데이트 버튼을 누르거나 아래 링크에서 받으세요."),
+                allowed_mentions: { parse: [], roles: (if $role != "" then [$role] else [] end) },
+                embeds: [{
+                  title: (.name // .tag_name),
+                  url: .html_url,
+                  description: (if ($notes | length) > 3800 then $notes[0:3800] + "\n\n… 전체 내용은 GitHub에서 보세요" else $notes end),
+                  color: 5793266,
+                  timestamp: .published_at
+                }]
+              }' release.json > payload.json
+          curl -fsS -X POST -H "Content-Type: application/json" --data @payload.json "$WEBHOOK" -o /dev/null
+          echo "Posted $TAG to Discord"
