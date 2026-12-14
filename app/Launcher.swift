@@ -2424,7 +2424,7 @@ struct ContentView: View {
                 Text("GitHub 이슈는 누구나 볼 수 있어요. 보내기 전에 훑어보고, 보이고 싶지 않은 부분은 빼거나 오른쪽에서 줄을 지워 주세요.")
                     .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
-                Text("로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 맥 기종, 설정, CPU를 많이 쓰는 프로그램 이름, 최근 기록은 들어 있어요.")
+                Text("로그인 토큰, 이메일, 맥 사용자 이름은 가려져 있어요. 맥 기종, 설정, CPU를 많이 쓰는 프로그램 이름, 최근 기록, 시스템 멈춤 기록(종류와 시각, 까닭)은 들어 있어요.")
                     .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.6))
                     .fixedSize(horizontal: false, vertical: true)
                 Text("넣을 부분").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7)).padding(.top, 4)

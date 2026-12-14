@@ -1892,6 +1892,8 @@ cmd_report() {
     echo; echo "#### 최근 실행"; echo '```'; launch_recent 10; echo '```'
     echo; echo "#### 넥슨·게임 버전"; echo '```'; component_versions
     echo "-- 바뀐 기록 (마지막 5줄)"; tail -5 "$VERSIONS_LOG" 2>/dev/null; echo '```'
+    # 맥 화면 전체가 멈춘 경우: WindowServer 강제 종료, 커널 패닉, GPU 복구 (종류, 시각, 까닭만)
+    echo; echo "#### 시스템 멈춤 기록 (최근 7일)"; echo '```'; system_reports 7; echo '```'
     if [ -s "$CRASH_TXT" ]; then
       echo; echo "#### 최근 충돌 (Wine 디버거: 프로그램, 예외, 위치. 마지막 3개)"; echo '```'
       crash_read summary 0 | tail -3; echo '```'

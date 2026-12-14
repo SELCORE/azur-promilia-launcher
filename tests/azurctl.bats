@@ -13,6 +13,7 @@ setup() {
   export AZUR_DISPLAY_HZ=0   # 화면 주사율은 모르는 것으로 (테스트하는 맥의 화면에 따라 결과가 달라지지 않게)
   export AZUR_DISPLAY_SCALE=0   # 화면 배율도 모르는 것으로
   export AZUR_GAMEPOLICYCTL="$TMP/no-gamepolicyctl"   # 진짜 맥의 게임 모드 정책은 절대 건드리지 않아요
+  export AZUR_SYSREPORT_DIR="$TMP/no-sysreports"   # 테스트하는 맥의 진짜 시스템 보고서는 읽지 않아요
   mkdir -p "$AZUR_HOME"
 }
 
@@ -1901,6 +1902,152 @@ PY
   [[ "$output" == *"#### 최근 실행"*"충돌  30초  page fault"* ]] || false
   [[ "$output" == *"#### 넥슨·게임 버전"*"plug=없음"* ]] || false
   [[ "$output" == *"#### 최근 충돌"*"NGM.exe"* ]] || false
+}
+
+# ---- 시스템 멈춤 기록 (system_reports) ----
+
+# 가짜 시스템 보고서. 모양은 공개된 실제 보고서(macOS 15~27)를 따랐어요. 시각은 "지금부터 N초 전"이에요.
+#   sysrep <폴더> <종류> <N초 전> [값...]
+sysrep() {
+  mkdir -p "$1"
+  python3 -I - "$@" <<'PY'
+import json, os, sys, time
+d, kind, ago, *v = sys.argv[1:]
+t = time.time() - int(ago)
+lt = time.localtime(t)
+name, iso = time.strftime("%Y-%m-%d-%H%M%S", lt), time.strftime("%Y-%m-%d %H:%M:%S", lt)
+zone = time.strftime("%z", lt)
+def put(n, *parts):
+    with open(os.path.join(d, n), "w") as f:
+        f.write("\n".join(p if isinstance(p, str) else json.dumps(p) for p in parts))
+head = {"timestamp": iso + ".00 " + zone, "os_version": "macOS 27.2.1 (26B131)", "incident_id": "SECRET-INCIDENT"}
+if kind == "watchdog":
+    put("WindowServer-%s.ips" % name, dict(head, bug_type="409", app_name="WindowServer"),
+        {"procName": "WindowServer", "pid": 223, "captureTime": iso + ".1234 " + zone, "crashReporterKey": "SECRET-KEY",
+         "termination": {"namespace": "WATCHDOG", "code": 1, "indicator": "monitoring timed out for service", "details": [
+             "(1 monitored services unresponsive): checkin with service: WindowServer (0 induced crashes) returned not alive with context:",
+             "unresponsive dispatch queue(s): com.apple.SkyLight.mtl_submit",
+             v[0] + " seconds since last successful checkin, 770 total successful checkins since 7823 seconds ago"]},
+         "stackshot": {"processByPid": {"9": {"procname": "SecretApp"}}}})
+elif kind == "spin":
+    put("WindowServer_%s_Secret-MacBook.userspace_watchdog_timeout.spin" % name,
+        "Date/Time:        " + iso, "Reason:           (1 monitored services unresponsive): checkin with service: WindowServer returned not alive with context: unresponsive work processor(s): WindowServer main thread 40 seconds since last successful checkin, 5 total",
+        "Command:          WindowServer", "PID:              223")
+elif kind == "crash":
+    put("WindowServer-%s.ips" % name, dict(head, bug_type="309", app_name="WindowServer"),
+        {"captureTime": iso + ".1234 " + zone, "exception": {"type": "EXC_CRASH", "signal": "SIGABRT"},
+         "termination": {"namespace": "SIGNAL", "indicator": "Abort trap: 6", "byProc": "WindowServer"}})
+elif kind == "panic":
+    put("panic-full-%s.0002.panic" % name, dict(head, bug_type="210"),
+        {"crashReporterKey": "SECRET-KEY", "panicString": v[0].replace("|", "\n"), "otherString": "A" * 1000})
+elif kind == "gpu":
+    put("gpuEvent-%s-%s.ips" % (v[0][:16], name), dict(head, bug_type="284"),
+        {"process_name": v[0], "timestamp": int(t), "registers": {}, "analysis": {"restart_reason": 4, "restart_reason_desc": v[1]}})
+PY
+}
+
+@test "시스템 멈춤 기록: WindowServer 강제 종료를 까닭, 횟수와 함께 한 줄로 묶어요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  sysrep "$TMP/sys/Retired" watchdog 3700 40
+  sysrep "$TMP/sys" watchdog 3650 80
+  sysrep "$TMP/sys" spin 3648            # 위 .ips와 짝이라 따로 세지 않아요
+  sysrep "$TMP/sys" spin 7200            # .ips가 없으면 이걸 봐요
+  run lib system_reports 7
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 2 ]
+  [[ "${lines[0]}" == *"화면 처리(WindowServer)가 응답하지 않아 macOS가 끔  40초 무응답  unresponsive work processor(s): WindowServer main thread"* ]] || false
+  [[ "${lines[1]}" == *"2번  80초 무응답  unresponsive dispatch queue(s): com.apple.SkyLight.mtl_submit"* ]] || false
+  [[ "$output" != *[Ss]ecret* ]] || false
+  [[ "$output" != *SECRET* ]] || false
+  [[ "$output" != *"게임 중"* ]] || false
+}
+
+@test "시스템 멈춤 기록: 커널 패닉은 까닭만, GPU 복구는 다른 앱의 이름을 가려요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  sysrep "$TMP/sys" panic 9000 'panic(cpu 0 caller 0xfffffe004218df90): userspace watchdog timeout: no successful checkins from WindowServer (2 induced crashes) in 120 seconds|service: logd|Panicked task 0xfffffe16704e5398: 2972 pages, 6 threads: pid 1084: SecretApp|      Kernel Extensions in backtrace:|         com.apple.iokit.IOGPUFamily(162.11)[ABC]@0xfffffe0->0xfffffe1|            dependency: com.apple.iokit.IOSurface|last started kext'
+  sysrep "$TMP/sys" panic 8000 'panic(cpu 1 caller 0xfffffe00486b885c): DCPEXT1--  - iomfb_mailbox(53)|apt firmware: dual_pipe.c:317 bad'
+  sysrep "$TMP/sys" gpu 5003 AzurPromilia.exe "firmware-detected lockup"
+  sysrep "$TMP/sys" gpu 5001 AzurPromilia.exe "BIF0 page fault"
+  sysrep "$TMP/sys" gpu 4000 SecretApp "MMU interrupt"
+  sysrep "$TMP/sys" crash 3000
+  run lib system_reports 7
+  [ "${#lines[@]}" -eq 5 ]
+  [[ "${lines[0]}" == *"커널 패닉  userspace watchdog timeout: no successful checkins from WindowServer (2 induced crashes) in 120 seconds · GPU 드라이버가 관련된 듯" ]] || false
+  [[ "${lines[1]}" == *"커널 패닉  DCPEXT1-- - iomfb_mailbox(53) apt firmware: dual_pipe.c:317 bad" ]] || false
+  [[ "${lines[2]}" == *"GPU 멈춤 복구 (AzurPromilia.exe)  2번  firmware-detected lockup / BIF0 page fault" ]] || false
+  [[ "${lines[3]}" == *"GPU 멈춤 복구 (다른 앱)  MMU interrupt" ]] || false
+  [[ "${lines[4]}" == *"화면 처리(WindowServer) 충돌  EXC_CRASH · SIGABRT · Abort trap: 6" ]] || false
+  [[ "$output" != *[Ss]ecret* ]] || false
+  [[ "$output" != *SECRET* ]] || false
+}
+
+@test "시스템 멈춤 기록: 게임을 켠 동안의 것을 표시하고, 오래된 것과 다른 보고서는 빼요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  mkdir -p "$AZUR_HOME/logs"
+  echo "$(( $(date +%s) - 3352 )) $(( $(date +%s) - 3000 ))" > "$AZUR_HOME/playtime.log"
+  sysrep "$TMP/sys" watchdog 3010 40     # 게임이 켜져 있을 때
+  sysrep "$TMP/sys" watchdog 9000 40     # 게임이 꺼져 있을 때
+  sysrep "$TMP/sys" watchdog 777600 40   # 9일 전
+  touch "$TMP/sys/WindowServer_2026-12-15-000000_Mac.cpu_resource.diag" "$TMP/sys/.contents.panic"
+  run lib system_reports 7
+  [ "${#lines[@]}" -eq 2 ]
+  [[ "${lines[0]}" != *"게임 중"* ]] || false
+  [[ "${lines[1]}" == *"← 게임 중이거나 끝난 직후" ]] || false
+}
+
+@test "시스템 멈춤 기록: 맥째로 멈춘 판은 다시 켠 뒤에도 게임 중으로 표시해요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  sysrep "$TMP/sys" watchdog 3590 40
+  sysrep "$TMP/sys" panic 3200 'panic(cpu 1 caller 0xfe): "bad" @IOGPU.cpp:2468'   # 다시 켜진 뒤의 시각
+  echo "$(( $(date +%s) - 9000 ))" > "$AZUR_HOME/.play-open"
+  touch -t "$(date -r "$(( $(date +%s) - 3600 ))" +%Y%m%d%H%M.%S)" "$AZUR_HOME/.play-open"
+  run lib system_reports 7
+  [[ "${lines[0]}" == *"← 게임 중이거나 끝난 직후" ]] || false
+  [[ "${lines[1]}" == *'"bad" @IOGPU.cpp:2468  ← 게임 중이거나 끝난 직후' ]] || false
+  before="$output"
+  lib play_close                       # 감시가 다시 시작하면 열린 판을 플레이 시간 기록으로 옮겨요
+  [ ! -f "$AZUR_HOME/.play-open" ]
+  run lib system_reports 7
+  [ "$output" = "$before" ]
+}
+
+@test "시스템 멈춤 기록: 다른 앱의 GPU 복구가 많아도 패닉과 강제 종료는 남고, 잇단 .spin은 모두 세요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  sysrep "$TMP/sys" panic 90000 'panic(cpu 1 caller 0xfe): bad pid 1084: SecretApp, /Volumes/Secret Disk/x'
+  sysrep "$TMP/sys" panic 89000 "panic(cpu 1 caller 0xfe): Secret Helper (Renderer)[1084]: busy timeout[1], (60s)"
+  sysrep "$TMP/sys" panic 88000 "panic(cpu 1 caller 0xfe): $(head -c 100000 /dev/zero | tr '\0' A)"   # 느려지지 않는지
+  for i in 0 50 100 150; do sysrep "$TMP/sys" spin $((80000 - i)); done
+  for i in $(seq 1 14); do sysrep "$TMP/sys" gpu $((i * 600)) WineskinSecret "MMU interrupt"; done
+  run lib system_reports 7
+  [ "${#lines[@]}" -eq 13 ]
+  [[ "${lines[0]}" == *"커널 패닉  bad pid 1084, [경로]" ]] || false
+  [[ "${lines[1]}" == *"커널 패닉  [1084]: busy timeout[1], (60s)" ]] || false
+  [[ "${lines[3]}" == *"macOS가 끔  4번  40초 무응답"* ]] || false
+  [[ "${lines[4]}" == *"GPU 멈춤 복구 (다른 앱)"* ]] || false
+  [ "${lines[12]}" = "(그 밖에 6건은 뺐어요)" ]
+  [[ "$output" != *Secret* ]] || false
+}
+
+@test "시스템 멈춤 기록: 폴더가 없거나 비었거나, 깨졌거나, 읽을 수 없어도 보고서는 끝까지 나와요" {
+  export AZUR_SYSREPORT_DIR="$TMP/sys"
+  run lib system_reports 7
+  [ "$output" = "(시스템 보고서 폴더가 없어요)" ]
+  mkdir -p "$TMP/sys"
+  run lib system_reports 7
+  [ "$output" = "(최근 7일 동안 없어요)" ]
+  sysrep "$TMP/sys" watchdog 100 40
+  f="$(ls "$TMP"/sys/*.ips)"; printf 'not json{' > "$f"
+  run "$AZ" report
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"#### 시스템 멈춤 기록 (최근 7일)"$'\n```\n(읽지 못한 보고서 1개)\n```'* ]] || false
+  [ "$(id -u)" = 0 ] && return 0
+  chmod 000 "$f"
+  run lib system_reports 7
+  [ "$output" = "(읽지 못한 보고서 1개)" ]
+  chmod 000 "$TMP/sys"
+  run lib system_reports 7
+  chmod 755 "$TMP/sys"
+  [[ "$output" == "(읽을 수 없어요."* ]] || false
 }
 
 # ---- 프레임 기록 (frames) ----

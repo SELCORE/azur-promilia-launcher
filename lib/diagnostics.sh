@@ -111,6 +111,227 @@ unity_crash_since() { # <켠 시각>  그 뒤로 게임 엔진(Unity)이 스스�
   return 1
 }
 
+# ---- 시스템 멈춤 기록 ----
+# 게임만이 아니라 맥 화면 전체가 멈추면(이슈 #10) 원인은 macOS의 시스템 보고서에 남아요. 그 파일에는 다른 앱 이름과
+# 기기 식별자가 들어 있어서, 종류·시각·멈춘 이유만 한 줄로 뽑아요. 파일 이름(컴퓨터 이름이 들기도 해요)은 쓰지 않아요.
+# - WindowServer-*.ips: bug_type 409이거나 termination이 WATCHDOG이면 응답이 없어 macOS가 끈 것, 아니면 충돌
+# - WindowServer_*.userspace_watchdog_timeout.spin: 같은 일의 글 보고서. 짝이 되는 .ips가 없을 때만 봐요
+# - panic-*.panic, Kernel*.panic: 커널 패닉 (맥이 다시 켜져요). 시각은 다시 켜진 뒤일 수 있어요
+# - gpuEvent-*.ips: GPU 작업이 멈춰 macOS가 GPU를 되살린 것. 다른 앱의 이름은 "다른 앱"으로 적어요
+# 폴더는 관리자 계정만 읽을 수 있어요. macOS가 보낸 파일은 Retired 폴더로 옮겨서 거기도 봐요.
+SYSREPORT_DIR="${AZUR_SYSREPORT_DIR:-/Library/Logs/DiagnosticReports}"
+system_reports() { # [며칠]  최근 시스템 멈춤을 한 줄씩. 게임을 켠 동안이거나 끝난 직후면 "← 게임 중"
+  python3 -I - "$SYSREPORT_DIR" "${1:-7}" "$PLAY_LOG" "$PLAY_OPEN" <<'PY'
+import json, os, re, sys, time
+from datetime import datetime
+root, days, play_log, play_open = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+now = time.time()
+since = now - days * 86400
+MAX_LINES, MAX_BYTES = 12, 16 << 20
+LIMIT = {"ws": 20, "spin": 20, "panic": 10, "gpu": 300}   # 종류마다 새 것부터 이만큼만 읽어요
+OURS = ("azurpromilia.exe", "nexonplug.exe", "ngm.exe", "ngm64.exe", "wine", "wine64", "wine-preloader",
+        "wine64-preloader", "wineserver", "windowserver")   # 이 이름과 똑같을 때만 적고, 나머지는 "다른 앱"이에요
+
+def kind_of(n):
+    if n.startswith("WindowServer-") and n.endswith(".ips"): return "ws"
+    if n.startswith("WindowServer_") and n.endswith(".userspace_watchdog_timeout.spin"): return "spin"
+    if n.startswith(("panic-", "Kernel-", "Kernel_")) and n.endswith(".panic"): return "panic"
+    if n.startswith("gpuEvent-") and n.endswith(".ips"): return "gpu"
+    return None
+
+def name_time(n):
+    m = re.search(r"(\d{4}-\d\d-\d\d)-(\d{6})", n)
+    try:
+        return time.mktime(time.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M%S")) if m else None
+    except (ValueError, OverflowError):
+        return None
+
+def stamp(s):   # "2026-12-15 00:18:49.1234 +0900"
+    m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? ([+-]\d{4})", s) if isinstance(s, str) else None
+    try:
+        return datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S %z").timestamp() if m else None
+    except (ValueError, OverflowError):
+        return None
+
+def clean(s, n=160):   # 공개 이슈에 붙는 글이라 앱·디스크·컴퓨터 이름이 될 만한 것을 자르기 전에 가려요
+    s = s[:1000].encode("utf-8", "replace").decode("utf-8")   # 빈칸 없이 아주 긴 줄에서 아래 정규식이 느려지지 않게
+    s = re.sub(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", "[식별자]", s)
+    s = re.sub(r"\S+@[\w-]+\.[A-Za-z]{2,}\b(?!:\d)", "[이메일]", s)
+    s = re.sub(r"/(?:Users|Volumes|Applications)/[^\n]*", "[경로]", s)
+    s = re.sub(r"[\w.-]+\.local\b", "[컴퓨터]", s)
+    s = re.sub(r"\b(pid:? *\d+)(?:: *[^,\n]+| *\([^)\n]*\))", r"\1", s)
+    s = re.sub(r"\bproc \S+:(\d+)", r"proc \1", s)
+    s = re.sub(r"(?:[^\s:,()\[\]]+ ){0,4}[^\s:,()\[\]]*(?:\([^)\n]*\))? ?\[(\d{2,})\]", r"[\1]", s)
+    s = re.sub(r"0x[0-9a-fA-F]+", "0x…", s)
+    s = re.sub(r"[\x00-\x1f\x7f`]+", " ", s)   # 줄바꿈과 ```는 이슈 본문을 깨뜨려요
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+def obj(v): return v if isinstance(v, dict) else {}
+def texts(v): return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+def watchdog(lines):
+    """감시에 걸린 까닭: (응답 없던 초, 글)"""
+    text = "\n".join(lines)
+    m = re.search(r"(\d+) seconds since last succes+ful checkin", text)
+    sec = int(m.group(1)) if m else None
+    m = re.search(r"unresponsive [^\n:]{1,60}: *[^\n]+|is_alive_func [^\n]+|Display \d+ not ready", text)
+    return sec, clean(m.group(0)) if m else ""
+
+def read(path):
+    with open(path, "rb") as f:
+        raw = f.read(MAX_BYTES).decode("utf-8", "replace")
+    head, _, rest = raw.partition("\n")
+    def load(s):
+        try:
+            return obj(json.loads(s))
+        except (ValueError, RecursionError):
+            return {}
+    return load(head), load(rest), raw
+
+def parse(kind, path, named):
+    if kind == "spin":
+        with open(path, "rb") as f:
+            raw = f.read(16384).decode("utf-8", "replace")
+        m = re.search(r"(?m)^Reason:\s*(.+)$", raw)
+        sec, why = watchdog([re.sub(r"(?<=[a-z)]) ?(?=unresponsive |is_alive_func )", "\n", m.group(1))] if m else [])
+        m = re.search(r"(?m)^Date/Time:\s*(.+)$", raw)
+        t = stamp(m.group(1)) if m else None
+        return {"what": "watchdog", "t": t or named, "sec": sec, "why": why, "spin": True}
+    head, body, raw = read(path)
+    if kind != "panic" and not head and not body:   # 깨진 파일을 충돌로 잘못 세지 않게
+        raise ValueError(path)
+    t = stamp(body.get("captureTime")) or stamp(head.get("timestamp")) or named
+    if kind == "ws":
+        term, exc = obj(body.get("termination")), obj(body.get("exception"))
+        e = {"t": t, "sec": None}
+        if str(head.get("bug_type")) == "409" or term.get("namespace") == "WATCHDOG":
+            e["what"] = "watchdog"
+            e["sec"], e["why"] = watchdog(texts(term.get("details")) or texts(term.get("reasons")))
+        elif not body:
+            raise ValueError(path)   # 본문을 못 읽으면 강제 종료인지 충돌인지 몰라요
+        else:
+            e["what"] = "crash"
+            e["why"] = clean(" · ".join(str(x) for x in (exc.get("type"), exc.get("signal"), term.get("indicator")) if x))
+        return e
+    if kind == "gpu":
+        a, p = obj(body.get("analysis")), body.get("process_name")
+        p = p if isinstance(p, str) else ""
+        who = p if p.lower() in OURS else "다른 앱" if p else "?"
+        return {"what": "gpu", "t": t, "who": who, "why": clean(str(a.get("restart_reason_desc") or "?"), 60)}
+    s = body.get("panicString") or body.get("macOSPanicString")
+    if not isinstance(s, str):
+        m = re.search(r"panic\(cpu[^\n]*", raw)   # JSON이 아니거나 잘린 파일
+        s = m.group(0).split("\\n")[0].replace("\\/", "/") if m else "?"
+    lines = s.split("\n")
+    why = re.sub(r"^panic\(cpu[^)]*\): *", "", lines[0])
+    if "DCP" in why and len(lines) > 1 and not re.match(r"Debugger |Panicked |Memory ID|service:", lines[1]):   # 화면 칩의 패닉은 까닭이 둘째 줄에 있어요
+        why += " " + lines[1]
+    why = clean(why)
+    m = re.search(r"Kernel Extensions in backtrace:\n((?:[ \t]+.*\n?)+)", s)
+    if m and re.search(r"(?m)^\s+com\.apple\.(?:AGX|iokit\.IOGPU)", m.group(1)):
+        why += " · GPU 드라이버가 관련된 듯"
+    return {"what": "panic", "t": t, "why": why}
+
+def plays():   # 게임이 켜져 있던 동안 [(시작, 끝)]. 맥째로 멈추면 launches.log에는 안 남아서 플레이 시간 기록을 봐요
+    out, num = [], re.compile(r"[0-9]{1,12}")
+    try:
+        with open(play_log, errors="replace") as f:
+            for l in f:
+                p = l.split()
+                if len(p) >= 2 and num.fullmatch(p[0]) and num.fullmatch(p[1]): out.append((int(p[0]), int(p[1])))
+    except OSError:
+        pass
+    try:
+        with open(play_open, errors="replace") as f:
+            s = f.readline().strip()
+        if num.fullmatch(s): out.append((int(s), os.path.getmtime(play_open)))   # 고친 시각이 마지막으로 게임을 본 때예요
+    except OSError:
+        pass
+    return out
+
+files, opened = {}, False
+for d in (root, os.path.join(root, "Retired")):
+    try:
+        names = os.listdir(d)
+    except FileNotFoundError:
+        continue
+    except OSError:
+        if d == root:
+            print("(읽을 수 없어요. 관리자 계정에서만 볼 수 있는 폴더예요)")
+            sys.exit(0)
+        continue
+    opened = True
+    for n in names:
+        k, t = kind_of(n), name_time(n)
+        # 시각을 모르면 파일 시각으로. 이름과 안쪽 시각이 조금 달라서 하루 넉넉히 골라요
+        if k and n not in files:
+            p = os.path.join(d, n)
+            if not os.path.isfile(p): continue
+            if t is None:
+                try: t = os.path.getmtime(p)
+                except OSError: continue
+            if t >= since - 86400:
+                files[n] = (k, t, p)
+if not opened:
+    print("(시스템 보고서 폴더가 없어요)")
+    sys.exit(0)
+
+events, unread, skipped = [], 0, 0
+for k in LIMIT:
+    # 새 것부터. GPU는 파일 이름이 게임이나 넥슨 플러그인 것 먼저 (다른 앱이 잇달아 남겨도 묻히지 않게)
+    mine = sorted((v for v in files.values() if v[0] == k),
+                  key=lambda v: (k == "gpu" and not os.path.basename(v[2])[9:].lower().startswith(OURS[:4]), -v[1]))
+    skipped += max(0, len(mine) - LIMIT[k])
+    for _, t, p in mine[:LIMIT[k]]:
+        e = None
+        for q in (p, os.path.join(root, "Retired", os.path.basename(p))):   # 읽는 사이에 옮겨졌을 수 있어요
+            try:
+                e = parse(k, q, t)
+                break
+            except FileNotFoundError:
+                continue
+            except Exception:
+                break
+        if e is None:
+            unread += 1
+        elif e["t"] >= since and not (k == "spin" and any(
+                o["what"] == "watchdog" and "spin" not in o and abs(o["t"] - e["t"]) <= 20 for o in events)):
+            events.append(e)
+
+events.sort(key=lambda e: e["t"])
+groups = []
+for e in events:   # 한 번 멈추면 같은 보고서가 잇달아 나와요 (WindowServer는 40~50초마다, GPU는 몇 초에 여러 개)
+    gap = {"watchdog": 120, "gpu": 60}.get(e["what"], 0)
+    g = next((g for g in reversed(groups) if g["what"] == e["what"] and g.get("who") == e.get("who")), None)
+    if gap and g and e["t"] - g["last"] <= gap:
+        g["n"] += 1
+        g["last"] = e["t"]
+        if e.get("sec"): g["sec"] = max(g["sec"] or 0, e["sec"])
+        if e["why"] and e["why"] not in g["whys"]: g["whys"].append(e["why"])
+    else:
+        groups.append(dict(e, n=1, last=e["t"], whys=[e["why"]] if e["why"] else []))
+
+LABEL = {"watchdog": "화면 처리(WindowServer)가 응답하지 않아 macOS가 끔", "crash": "화면 처리(WindowServer) 충돌",
+         "panic": "커널 패닉", "gpu": "GPU 멈춤 복구"}
+ran = plays()
+# 다 못 적으면 다른 앱의 GPU 복구부터 빼고, 시각 순서로 적어요
+keep = sorted(groups, key=lambda g: (g["what"] == "gpu", g.get("who") in ("다른 앱", "?"), -g["t"]))[:MAX_LINES]
+for g in sorted(keep, key=lambda g: g["t"]):
+    bits = [time.strftime("%m-%d %H:%M:%S", time.localtime(g["t"])), LABEL[g["what"]] + (" (%s)" % g["who"] if "who" in g else "")]
+    if g["n"] > 1: bits.append("%d번" % g["n"])
+    if g.get("sec"): bits.append("%d초 무응답" % g["sec"])
+    bits += [" / ".join(g["whys"][:3])] if g["whys"] else []
+    after = 600 if g["what"] == "panic" else 120   # 패닉 보고서의 시각은 맥이 다시 켜진 뒤일 수 있어요
+    if any(a <= g["last"] and g["t"] <= b + after for a, b in ran): bits.append("← 게임 중이거나 끝난 직후")
+    print("  ".join(bits))
+if not groups and not unread: print("(최근 %d일 동안 없어요)" % days)
+if len(groups) > MAX_LINES: print("(그 밖에 %d건은 뺐어요)" % (len(groups) - MAX_LINES))
+if skipped: print("(보고서가 많아 %d개는 읽지 않았어요)" % skipped)
+if unread: print("(읽지 못한 보고서 %d개)" % unread)
+PY
+}
+
 launcher_version() {
   if [ -n "${AZUR_APP_VERSION:-}" ]; then echo "$AZUR_APP_VERSION"; return 0; fi
   /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SCRIPT_DIR/../Info.plist" 2>/dev/null || echo '?'
