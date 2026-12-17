@@ -2,6 +2,7 @@
 // 창 하나짜리 macOS 앱이에요. 실제 작업은 앱 안의 Contents/Resources/azurctl.sh가 해요.
 import AppKit
 import Carbon.HIToolbox
+import Security
 import SwiftUI
 import AVFoundation
 
@@ -261,7 +262,7 @@ struct AzurLauncherApp: App {
 }
 
 /// 넥슨 플러그의 브라우저 로그인(구글, 애플 등)이 끝나면 Safari가 ngm:// (한국) 또는 nexonplug:// (일본)
-/// 링크를 이 앱에 넘겨요.
+/// 링크를 이 앱에 넘겨요. 맥용 넥슨 게임(메이플스토리 등)을 켜는 링크도 nexonplug://라서, 그건 맥용 넥슨 플러그로 돌려보내요 (MacNexonLink).
 /// SwiftUI는 링크가 올 때마다 창을 새로 열어서, 링크 이벤트를 여기서 먼저 받아요.
 /// 링크에 로그인 토큰이 들어 있어서 화면이나 기록에 남기지 않아요.
 @MainActor
@@ -409,6 +410,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let urls = pending
         pending = []
         urls.forEach(deliver)
+    }
+}
+
+/// 넥슨 홈페이지는 맥에서 게임 시작을 누르면 nexonplug://?game=<게임 번호>@…&… 링크를 열어요 (platform.nexon.com/ngm/js/npf_ngm.js).
+/// 원래 맥용 넥슨 플러그가 받는 링크인데, 이 런처도 nexonplug://를 등록해서 macOS가 이쪽으로 보낼 수 있어요 (이슈 #11).
+enum MacNexonLink {
+    /// 맥용 게임을 켜는 링크면 그 게임 번호
+    static func gameCode(_ link: String) -> String? {
+        guard link.lowercased().hasPrefix("nexonplug:"), let q = link.firstIndex(of: "?") else { return nil }
+        for part in link[link.index(after: q)...].split(separator: "&") where part.lowercased().hasPrefix("game=") {
+            let code = part.dropFirst(5).prefix { $0.isASCII && $0.isNumber }
+            return code.isEmpty ? nil : String(code)
+        }
+        return nil
+    }
+
+    /// 이 런처가 켤 수 없는 게임의 링크인지 (2887: 아주르 프로밀리아)
+    static func isOtherGame(_ link: String) -> Bool { gameCode(link).map { $0 != "2887" } ?? false }
+
+    /// 맥용 넥슨 플러그 (넥슨의 Install_NexonPlug.pkg가 /Library/Application Support/Nexon/Plug에 깔아요)
+    static let macPlugIDs = ["com.nexon.plug", "com.nexon.plug.helper"]
+
+    /// 링크를 넘겨도 되는 맥용 넥슨 플러그. 링크에 로그인 토큰이 들어 있어서, 이름과 서명이 맞는 앱에만 넘겨요.
+    static func macPlugApp(for url: URL) -> URL? {
+        let ws = NSWorkspace.shared
+        let handlers = ws.urlsForApplications(toOpen: url).filter { macPlugIDs.contains(Bundle(url: $0)?.bundleIdentifier ?? "") }
+        return (handlers + ws.urlsForApplications(withBundleIdentifier: macPlugIDs[0])).first(where: isSignedMacPlug)
+    }
+
+    /// Apple이 발급한 인증서로 서명한 넥슨 플러그인지 (직접 서명했거나 이름만 같은 앱은 안 돼요)
+    static func isSignedMacPlug(_ app: URL) -> Bool {
+        let rule = "anchor apple generic and (" + macPlugIDs.map { "identifier \"\($0)\"" }.joined(separator: " or ") + ")"
+        var code: SecStaticCode?, req: SecRequirement?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &req) == errSecSuccess, let req else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), req) == errSecSuccess
     }
 }
 
@@ -619,16 +656,35 @@ final class LauncherModel: ObservableObject {
     @Published var autoPlay = false
     /// 넥슨 플러그 게임 화면과 같은 그림 (background, game_logo, game_banner). 넥슨 공개 API에서 받아 이 맥에만 저장해요.
     @Published var art: [String: NSImage] = [:]
-    @Published var keyColor = Color(hex: "#21639a")
+    /// 넥슨이 그 그림에 맞춰 정한 색 (그림이 바뀌면 같이 바뀌어요)
+    @Published private var artColor: Color?
+    static let videoColor = Color(hex: "#21639a")
+    /// 하단 바와 그림 아래쪽의 색. 넥슨의 색은 넥슨 그림에 맞춘 거라 영상이 배경일 때는 쓰지 않아요.
+    var keyColor: Color { showsSiteArt ? Self.videoColor : (artColor ?? Self.videoColor) }
+    /// 배경으로 넥슨 플러그 그림 대신 공식 사이트 영상을 쓸지 (기본은 그림)
+    @AppStorage("siteVideoBackground") var videoBackground = false
+    var showsSiteArt: Bool { videoBackground && siteStill != nil }
+    /// 런처 디스코드 서버 초대 링크
+    static let discordURL = URL(string: "https://discord.gg/y9mxJv2ctT")!
     /// 공식 사이트(azurpromilia.jp) 첫 화면 영상. 처음 한 번 공식 사이트에서 받아 cache/art/site에만 둬요 (저장소·릴리스에는 없어요).
     static let siteVideoURL = "https://webusstatic.yo-star.com/azurpromilia-jp/azurpromilia-jp-official-2026/prod/azurpromiliajpofficial2026/assets/video-DV-GyjAY.mp4"
     @Published var siteVideo: URL?
-    /// 영상의 첫 장면 (영상을 멈췄을 때, 받는 동안에는 넥슨 플러그 그림)
+    /// 영상의 첫 장면 (준비·업데이트 화면의 배경, 영상 파일을 바꾸는 동안)
     @Published var siteStill: NSImage?
-    var backgroundArt: NSImage? { siteStill ?? art["background"] }
+    var backgroundArt: NSImage? { showsSiteArt ? siteStill : art["background"] }
     var siteArtDir: URL { appHome.appendingPathComponent("cache/art/site") }
 
+    @Published private(set) var loadingSiteArt = false
+    @Published private(set) var videoFailed = false
+    /// 영상을 배경으로 켰을 때만 불러요 (안 쓰면 받지 않아요)
     func loadSiteArt() async {
+        if loadingSiteArt || siteVideo != nil { return }
+        loadingSiteArt = true
+        videoFailed = false
+        defer {
+            loadingSiteArt = false
+            videoFailed = siteVideo == nil
+        }
         let dir = siteArtDir, fm = FileManager.default
         let video = dir.appendingPathComponent("hero.mp4"), still = dir.appendingPathComponent("hero.jpg")
         let urlFile = dir.appendingPathComponent("hero.url")
@@ -650,8 +706,10 @@ final class LauncherModel: ObservableObject {
         // 못 찾으면 전에 찾은 주소(없으면 위의 주소)를 그대로 써요.
         let d = UserDefaults.standard
         if Date().timeIntervalSince1970 - d.double(forKey: "siteVideoChecked") > 7 * 86400 {
-            if let found = await Self.discoverSiteVideo() { d.set(found, forKey: "siteVideoFound") }
-            d.set(Date().timeIntervalSince1970, forKey: "siteVideoChecked")
+            let found = await Self.discoverSiteVideo()
+            if let found { d.set(found, forKey: "siteVideoFound") }
+            // 못 찾았으면 하루 뒤에 다시 찾아요 (켤 때마다 사이트를 뒤지지 않게)
+            d.set(Date().timeIntervalSince1970 - (found == nil ? 6 * 86400 : 0), forKey: "siteVideoChecked")
         }
         let wanted = d.string(forKey: "siteVideoFound") ?? Self.siteVideoURL
         if hadVideo && (try? String(contentsOf: urlFile, encoding: .utf8)) == wanted { return }
@@ -788,7 +846,7 @@ final class LauncherModel: ObservableObject {
         }
         Task { await checkForUpdate() }
         Task { await loadArt() }
-        Task { await loadSiteArt() }
+        if videoBackground { Task { await loadSiteArt() } }
         Task { await refreshPlayTime() }
         Task { await loadNews() }
     }
@@ -892,7 +950,7 @@ final class LauncherModel: ObservableObject {
         for k in keys where art[k] == nil {
             if let img = NSImage(contentsOf: dir.appendingPathComponent(k)) { art[k] = img }
         }
-        if let c = try? String(contentsOf: dir.appendingPathComponent("key_color"), encoding: .utf8) { keyColor = Color(hex: c) }
+        if let c = try? String(contentsOf: dir.appendingPathComponent("key_color"), encoding: .utf8) { artColor = Color(hex: c) }
         guard let api = URL(string: "https://public.api.nexon.com/nexonplug/sdkapi/contents/nx-plug/v2/game/2887") else { return }
         var req = URLRequest(url: api)
         req.setValue("nx-plug", forHTTPHeaderField: "client-type")
@@ -904,19 +962,25 @@ final class LauncherModel: ObservableObject {
               let result = json["result"] as? [String: Any],
               let images = result["images"] as? [String: Any] else { return }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // 색은 배경 그림에 맞춘 거라 그 그림이 있을 때 같이 바꿔요
+        func useColor() {
+            guard let c = result["key_color"] as? String, c.hasPrefix("#"), c.count == 7 else { return }
+            artColor = Color(hex: c)
+            try? c.write(to: dir.appendingPathComponent("key_color"), atomically: true, encoding: .utf8)
+        }
         for k in keys {
             guard let s = images[k] as? String, let u = URL(string: s), u.scheme == "https" else { continue }
             let urlFile = dir.appendingPathComponent(k + ".url")
-            if (try? String(contentsOf: urlFile, encoding: .utf8)) == s, art[k] != nil { continue }
+            if (try? String(contentsOf: urlFile, encoding: .utf8)) == s, art[k] != nil {
+                if k == "background" { useColor() }
+                continue
+            }
             guard let (d, resp) = try? await URLSession.shared.data(from: u),
                   (resp as? HTTPURLResponse)?.statusCode == 200, let img = NSImage(data: d) else { continue }
             try? d.write(to: dir.appendingPathComponent(k))
             try? s.write(to: urlFile, atomically: true, encoding: .utf8)
             art[k] = img
-        }
-        if let c = result["key_color"] as? String, c.hasPrefix("#"), c.count == 7 {
-            keyColor = Color(hex: c)
-            try? c.write(to: dir.appendingPathComponent("key_color"), atomically: true, encoding: .utf8)
+            if k == "background" { useColor() }
         }
     }
 
@@ -1993,6 +2057,7 @@ final class LauncherModel: ObservableObject {
     /// 브라우저 로그인을 마치고 돌아온 ngm:// / nexonplug:// 링크를 넥슨 플러그에 넘겨요 (azurctl.sh open-url).
     /// 넥슨 플러그가 꺼져 있으면 켜면서 넘겨요.
     func openPlugURL(_ url: String) {
+        if MacNexonLink.isOtherGame(url) { openInMacPlug(url); return }
         Task {
             // 엔진을 바꾸는 등 런처가 작업 중이면 넥슨 플러그를 켜지 않아요 (startBlockedReason).
             // 로그인 결과를 버리지 않게 끝날 때까지(30분까지) 기다렸다가 넘겨요.
@@ -2013,6 +2078,23 @@ final class LauncherModel: ObservableObject {
                 await bringPlugForward()
             }
             await refreshRunning()
+        }
+    }
+
+    /// 다른 넥슨 게임을 켜는 링크를 맥용 넥슨 플러그로 그대로 넘겨요. 링크에 로그인 토큰이 들어 있어서 화면이나 기록에 남기지 않아요.
+    private func openInMacPlug(_ link: String) {
+        autoPlayed = true   // 이 링크 때문에 런처가 켜졌어도 "바로 게임 시작"으로 아주르 프로밀리아를 켜지 않아요
+        guard let url = URL(string: link), let app = MacNexonLink.macPlugApp(for: url) else {
+            // errorText를 쓰면 준비 화면이 "준비하다가 멈췄어요"로 보여요
+            notice = "다른 넥슨 게임을 켜는 링크예요. 이 런처는 아주르 프로밀리아만 켤 수 있어요.\n"
+                + "맥용 넥슨 플러그를 설치하고 한 번 연 뒤 다시 눌러 주세요."
+            return
+        }
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                self.notice = "맥용 넥슨 플러그를 열지 못해서 게임을 켜는 링크를 넘기지 못했어요."
+            }
         }
     }
 
@@ -2188,8 +2270,6 @@ struct ContentView: View {
     @EnvironmentObject var m: LauncherModel
     @State private var showSettings = false
     @State private var newsTab = 0   // 0 전체, 1 공지, 2 이벤트
-    /// 배경 영상을 움직일지 (끄면 첫 장면만 보여줘요)
-    @AppStorage("motionBackground") private var motionBackground = true
 
     static let width: CGFloat = 960
     static let heroHeight: CGFloat = 412   // 제목 줄 아래부터. 그림은 제목 줄 뒤까지 이어져요.
@@ -2254,7 +2334,7 @@ struct ContentView: View {
     var heroArt: some View {
         let h = Self.heroHeight + 40
         return ZStack {
-            if motionBackground, let v = m.siteVideo {
+            if m.showsSiteArt, let v = m.siteVideo {
                 // 공식 사이트 첫 화면 영상. 게임 중이거나 다른 화면이 덮고 있으면 멈춰요.
                 LoopingVideo(url: v, playing: !m.gameRunning && m.state != .needsSetup
                              && !m.showUpdate && m.engineTarget == nil)
@@ -2265,7 +2345,7 @@ struct ContentView: View {
                 Image(nsImage: bg)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: Self.width, height: h, alignment: m.siteStill == nil ? .top : .center)
+                    .frame(width: Self.width, height: h, alignment: m.showsSiteArt ? .center : .top)
                     .clipped()
             } else {
                 LinearGradient(colors: [m.keyColor.opacity(0.9), .black], startPoint: .top, endPoint: .bottom)
@@ -2282,15 +2362,15 @@ struct ContentView: View {
             topBar
 
             // 공식 사이트 그림 위에는 로고를 얹지 않아요 (인물 얼굴을 가려서).
-            if m.siteStill == nil { Group {
+            if !m.showsSiteArt { Group {
                 if let logo = m.art["game_logo"] {
-                    Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(width: 340)
+                    Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(width: 220)
                 } else {
                     Text("아주르 프로밀리아").font(.system(size: 46, weight: .black)).foregroundStyle(.white)
                 }
             }
             .shadow(color: .black.opacity(0.5), radius: 12)
-            .position(x: Self.width * 0.56, y: Self.heroHeight * 0.38) }
+            .position(x: Self.width * 0.5, y: Self.heroHeight * 0.42) }
 
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
@@ -3032,8 +3112,8 @@ struct ContentView: View {
                         }
                         .disabled(m.acting || (!m.plugRunning && m.startBlockedReason != nil))
                         Button("종료") { m.stop() }.disabled(m.acting || !(m.running || m.stale))
-                        Button("스크린샷") { m.openScreenshots() }
-                            .help("게임 중 ⌘⇧9로 게임 화면을 저장해요. 누르면 저장한 폴더를 열어요.")
+                        Button("디스코드") { NSWorkspace.shared.open(LauncherModel.discordURL) }
+                            .help("런처 디스코드 서버 초대 링크를 브라우저로 열어요 (초대 코드 y9mxJv2ctT)")
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 12))
@@ -3249,7 +3329,6 @@ struct SettingsPanel: View {
     }
     /// 마지막으로 본 탭 (다음에 설정을 열 때 그 탭으로)
     @AppStorage("settingsTab") private var tab: Tab = .general
-    @AppStorage("motionBackground") private var motionBackground = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3375,9 +3454,18 @@ struct SettingsPanel: View {
             line
             row("스크린샷 단축키 ⌘⇧9", "게임 화면만 사진 › Azur Promilia 폴더에 저장해요. 처음 한 번 화면 기록 권한을 물어요.",
                 $m.screenshotKey) { m.save("screenshot_key", $0) }
+            Button("스크린샷 폴더 열기") { m.openScreenshots() }
+                .controlSize(.small)
+                .padding(.horizontal, 14).padding(.bottom, 10)
             line
-            row("움직이는 배경", "공식 사이트 첫 화면 영상을 배경으로 틀어요. 게임 중에는 멈춰요. 끄면 첫 장면만 보여줘요.",
-                $motionBackground) { _ in }
+            row("움직이는 배경", "넥슨 플러그 그림 대신 공식 사이트 첫 화면 영상을 배경으로 틀어요. 켜면 영상을 받아요. 게임 중에는 멈춰요.",
+                $m.videoBackground) { on in if on { Task { await m.loadSiteArt() } } }
+            if m.videoBackground && (m.loadingSiteArt || m.videoFailed) && m.siteVideo == nil {
+                Text(m.loadingSiteArt ? "영상을 받는 중이에요. 다 받으면 배경이 바뀌어요."
+                     : "영상을 받지 못했어요. 인터넷을 확인하고 껐다가 다시 켜 주세요.")
+                    .font(.system(size: 11)).foregroundStyle(Self.sub)
+                    .padding(.horizontal, 14).padding(.bottom, 10)
+            }
         }
 
         section("버전") {
