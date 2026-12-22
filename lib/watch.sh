@@ -80,6 +80,7 @@ stall_tick() { # <게임 pid> <지금> <Player.log>
   return 0
 }
 
+PLUG_MISS_MAX=4   # 게임이 없을 때 넥슨 플러그가 이만큼 연달아(3초마다) 안 보이면 감시를 끝내요
 game_watch_loop() {
   set +e +o pipefail
   local g last="" started=0 done_at="" now t req limit hide front focused=""
@@ -90,17 +91,53 @@ game_watch_loop() {
   mkdir -p "$LOG_DIR"
   # 감시는 급하지 않아요. 3초마다 프로세스 목록을 훑는 일(코어의 2%쯤)을 효율 코어로 보내요.
   bg_self
-  play_close   # 지난번 감시가 갑자기 끝나서 남은 판이 있으면 마지막으로 본 때로 닫아요
+  # 감시가 없던 사이 다시 띄운 감시(watch_heal)면 게임이 이미 돌 수 있어요. 그때는 열린 판을 이어받아요
+  # (닫고 새로 열면 한 판이 둘로 나뉘고, 금방 끈 판(early)으로 잘못 적혀요).
+  local adopt="" ws="" cur_ws
+  if [ -f "$PLAY_OPEN" ] && our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' >/dev/null; then
+    adopt="$(head -1 "$PLAY_OPEN" 2>/dev/null)"; [[ "$adopt" =~ ^[0-9]+$ ]] || adopt=""
+  fi
+  [ -n "$adopt" ] || play_close   # 지난번 감시가 갑자기 끝나서 남은 판이 있으면 마지막으로 본 때로 닫아요
   sleep 4   # 넥슨 플러그 프로세스가 뜰 때까지
   local noted=""
   # 충돌 기록은 이번 감시 동안 덧붙는 것만 봐요. 5MB가 넘으면 새로 시작해요.
   if [ "$(crash_size)" -gt 5242880 ]; then mv -f "$CRASH_TXT" "$CRASH_TXT.old" 2>/dev/null; fi
   local crash_mark; crash_mark="$(crash_size)"
   local frames_mark=0   # 이번 판이 시작될 때 넥슨 플러그 기록의 크기 (프레임 기록은 여기서부터 골라요)
-  while our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null; do
-    # 넥슨 플러그가 이 wineserver에서 돌았다고 적어 둬요 (plug_session_leftover가 봐요)
-    if [ -z "$noted" ]; then wineserver_pid > "$PLUG_SERVER" 2>/dev/null || true; noted=1; fi
+  # 넥슨 플러그가 한 번 안 보였다고 바로 끝내지 않아요. 예전에는 3초마다 한 번 확인에서 못 찾으면 감시가 끝나서, 넥슨 플러그가
+  # 스스로 다시 켜지거나 잠깐 넘겨주는 사이에 감시가 사라지고 그 뒤 "게임이 끝나면"(Wine 끄기)이 안 먹었어요 (0.6.6.2까지).
+  # 이제 Wine이 떠 있는 동안은 넥슨 플러그가 안 보여도 게임을 계속 보고, 게임이 끝나면 "게임이 끝나면"도 그대로 해요.
+  # 게임도 넥슨 플러그도 PLUG_MISS_MAX번(약 12초) 연달아 안 보이거나 Wine이 꺼지면 끝나요.
+  local plug_miss=0 plug_up=""
+  while :; do
+    plug_up=""; our_pgrep 'C:\\Nexon\\NexonPlug\\NexonPlug.exe' >/dev/null && plug_up=1
+    if [ -n "$plug_up" ]; then
+      plug_miss=0
+      cur_ws="$(wineserver_pid)"
+      # 감시가 도는 사이 Wine이 꺼졌다 새로 켜졌어요 (끄고 바로 게임시작). 지난 Wine의 판은 정리하고 새 Wine을 처음부터 봐요.
+      # 그대로 두면 새 넥슨 플러그를 지난 판의 상태로 보고 "게임이 끝나면"을 새 세션에 해 버려요.
+      if [ -n "$noted" ] && [ -n "$cur_ws" ] && [ "$cur_ws" != "$ws" ]; then
+        if [ -n "$last" ]; then
+          game_ended_note "$started" "$(stat -f %m "$PLAY_OPEN" 2>/dev/null || date +%s)" "$hung" "$crash_mark"
+          frames_save "$started" "$frames_mark" "$last"
+        fi
+        play_close; game_mode_force_end; rm -f "$HANG_FLAG"
+        last=""; noted=""; stalled=0; low=0; hung=0; stall_noted=0; plug_req=""; plug_hidden=""; adopt=""
+        net_seen=""; net_since=0; net_done=""; net_host=""; crash_mark="$(crash_size)"
+      fi
+      # 넥슨 플러그가 이 wineserver에서 돌았다고 적어 둬요 (plug_session_leftover가 봐요)
+      if [ -z "$noted" ]; then ws="$cur_ws"; echo "$ws" > "$PLUG_SERVER" 2>/dev/null || true; noted=1; fi
+    elif [ "$(cmd_running)" = no ]; then
+      break   # Wine이 통째로 꺼졌어요 (런처의 종료 등)
+    fi
     g="$(our_pgrep 'C:\\Nexon\\AzurPromilia\\AzurPromilia.exe' | head -1)"
+    if [ -n "$g" ] || [ -n "$last" ]; then
+      plug_miss=0
+    elif [ -z "$plug_up" ]; then
+      plug_miss=$((plug_miss + 1))
+      [ "$plug_miss" -ge "$PLUG_MISS_MAX" ] && break
+      sleep 3; continue
+    fi
     now=$(date +%s)
     # 게임 바로 시작: 게임이 켜질 때까지 넥슨 플러그를 숨겨 둬요. 1분이 지나도 안 켜지면 다시 띄워요.
     if [ -f "$PLAY_REQUEST" ]; then
@@ -146,7 +183,7 @@ game_watch_loop() {
       if [ "$g" != "$last" ] && { [ ! -f "$GAME_BASE" ] || [ "$(head -1 "$GAME_BASE")" != "# $(game_stamp)" ]; }; then
         game_baseline &
       fi
-      if [ "$g" != "$last" ]; then last="$g"; started=$now; done_at=""; stalled=0; low=0; hung=0; stall_noted=0; focused=""; rm -f "$HANG_FLAG"; frames_mark="$(stat -f %z "$LOG_DIR/nexonplug.log" 2>/dev/null || echo 0)"; game_mode_force_begin; versions_note "게임 시작" & fi
+      if [ "$g" != "$last" ]; then last="$g"; started=$now; [ -n "$adopt" ] && { started="$adopt"; adopt=""; }; done_at=""; stalled=0; low=0; hung=0; stall_noted=0; focused=""; rm -f "$HANG_FLAG"; frames_mark="$(stat -f %z "$LOG_DIR/nexonplug.log" 2>/dev/null || echo 0)"; game_mode_force_begin; versions_note "게임 시작" & fi
       # 패드가 바로 먹게: 게임이 맥에서 앞에 있을 때만 Wine의 앞 창을 게임으로 (다른 앱으로 간 사용자는 건드리지 않아요)
       if [ -f "$PLUGMIN" ]; then
         for t in 20 40 70; do
@@ -168,8 +205,9 @@ game_watch_loop() {
       # 넥슨 서버가 응답하지 않아 로딩에서 멈췄으면 남은 것까지 끄고 게임시작을 다시 해요. 새 감시가 이어받아요.
       if net_tick "$g" "$started" "$now" "$pl" && net_restart "$net_host" "$started" "$now"; then
         play_close "$now"
-        rm -f "$GAME_WATCH_PID" "$HANG_FLAG"; fg_self
+        rm -f "$HANG_FLAG"; fg_self
         AZUR_STOP_WHY=net cmd_stop >/dev/null 2>&1
+        watch_release   # 새 게임시작이 새 감시를 띄울 수 있게 (이 감시는 곧 끝나요)
         if [ -f "$SAFE_SESSION" ]; then cmd_play --safe >/dev/null 2>&1; else cmd_play >/dev/null 2>&1; fi
         exit 0
       fi
@@ -182,10 +220,10 @@ game_watch_loop() {
       last=""; stalled=0; low=0; hung=0; stall_noted=0; rm -f "$HANG_FLAG"
       play_close "$now"
       game_mode_force_end
-      if [ "$t" = 1 ]; then rm -f "$GAME_WATCH_PID"; fg_self; game_ended_cleanup 1; exit 0; fi
+      if [ "$t" = 1 ]; then fg_self; game_ended_cleanup 1; watch_release; exit 0; fi
       case "$(setting after_game)" in
         restore) [ -f "$PLUGMIN" ] && plugmin_run /restore ;;
-        quit) rm -f "$GAME_WATCH_PID"; fg_self; cmd_stop >/dev/null 2>&1; exit 0 ;;
+        quit) fg_self; cmd_stop >/dev/null 2>&1; watch_release; exit 0 ;;   # 번호 파일은 다 끈 뒤에 지워요 (그사이 watch_heal이 감시를 또 띄우지 않게)
       esac
     fi
     # 기록이 너무 커지지 않게 (1MB 넘으면 뒤쪽 절반만 남겨요)
@@ -207,5 +245,5 @@ game_watch_loop() {
     play_failed_note "$req" "$(date +%s)" "$crash_mark" "넥슨 플러그가 꺼짐" >/dev/null
   fi
   game_mode_force_end
-  rm -f "$GAME_WATCH_PID" "$LOGIN_NEEDED" "$SAFE_SESSION"   # 넥슨 플러그가 꺼졌어요
+  watch_release; rm -f "$LOGIN_NEEDED" "$SAFE_SESSION"   # 넥슨 플러그가 꺼졌어요
 }

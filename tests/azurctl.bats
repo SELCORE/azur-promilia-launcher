@@ -2621,3 +2621,119 @@ SH
   run lib cmd_cleanup --apply prefix
   [ "$status" -ne 0 ] && [[ "$output" == *"모르는 항목"* ]] || false
 }
+
+# 게임 감시를 가짜 넥슨 플러그·게임으로 돌려요. $T/plug, $T/game 파일에 틱마다의 상태(1=보임, 0=안 보임)를 한 줄씩 적어요.
+watch_sim() { # <게임이 끝나면 설정>
+  local T="$TMP/sim"; mkdir -p "$T" "$AZUR_HOME/prefix/drive_c" "$AZUR_HOME/logs"
+  printf 'after_game=%s\n' "$1" > "$AZUR_HOME/settings.conf"
+  T="$T" lib eval '
+    tick() { local n; n=$(( $(cat "$T/n.$1" 2>/dev/null || echo 0) + 1 )); echo $n > "$T/n.$1"; [ "$(sed -n "${n}p" "$T/$1")" = 1 ]; }
+    our_pgrep() { case "$1" in *NexonPlug*) tick plug && echo 100 ;; *AzurPromilia*) tick game && echo 200 ;; *) return 1 ;; esac; }
+    cmd_running() { [ -f "$T/wine_off" ] && echo no || echo yes; }
+    sleep() { :; }; cmd_stop() { echo stop >> "$T/actions"; }; plugmin_run() { echo "plugmin $*" >> "$T/actions"; }
+    game_ended_note() { echo "note $1" >> "$T/actions"; }; frames_save() { :; }; play_close() { :; }; game_mode_force_end() { :; }
+    game_mode_force_begin() { :; }; versions_note() { :; }; plug_snapshot() { :; }; game_baseline() { :; }; net_tick() { return 1; }
+    bg_self() { :; }; fg_self() { :; }; crash_size() { echo 0; }; stall_tick() { :; }
+    wineserver_pid() { local n; n=$(cat "$T/n.plug" 2>/dev/null || echo 1); [ -f "$T/ws" ] && sed -n "${n}p" "$T/ws" || echo 1; }
+    ( game_watch_loop )'
+}
+
+@test "게임 감시: 넥슨 플러그가 잠깐 안 보여도 끝나지 않고, 게임이 끝나면 Wine 끄기를 해요" {
+  local T="$TMP/sim"; mkdir -p "$T"
+  # 넥슨 플러그가 3번째 확인에서 한 번 안 보이고(스스로 다시 켜짐), 게임은 2~5번째 확인 동안 돌아요
+  printf '1\n1\n0\n1\n1\n1\n1\n1\n' > "$T/plug"
+  printf '0\n1\n1\n1\n1\n0\n0\n0\n' > "$T/game"
+  run watch_sim quit
+  [ "$status" -eq 0 ]
+  grep -qx stop "$T/actions"
+}
+
+@test "게임 감시: 넥슨 플러그가 안 보이는 동안에도 게임을 계속 보고, 게임만 없으면 몇 번 뒤에 끝나요" {
+  local T="$TMP/sim"; mkdir -p "$T"
+  # 넥슨 플러그 없이 게임만 돌다가 넥슨 플러그가 돌아온 뒤 게임이 끝나요 → Wine 끄기
+  printf '1\n0\n0\n0\n0\n0\n1\n1\n' > "$T/plug"
+  printf '1\n1\n1\n1\n1\n1\n0\n0\n' > "$T/game"
+  run watch_sim quit
+  grep -qx stop "$T/actions"
+  # 게임 없이 넥슨 플러그가 계속 안 보이면 감시만 끝나요 (아무것도 끄지 않아요)
+  rm -f "$T"/n.* "$T/actions"
+  printf '1\n0\n0\n0\n0\n0\n0\n0\n0\n' > "$T/plug"
+  printf '0\n0\n0\n0\n0\n0\n0\n0\n0\n' > "$T/game"
+  run watch_sim quit
+  [ "$status" -eq 0 ]
+  [ ! -e "$T/actions" ]
+  [ "$(cat "$T/n.game")" -le 6 ]
+  # 넥슨 플러그가 없는 동안 게임이 끝나도(Wine은 떠 있음) Wine 끄기를 해요
+  rm -f "$T"/n.* "$T/actions"
+  printf '1\n0\n0\n0\n0\n0\n0\n0\n0\n' > "$T/plug"
+  printf '1\n1\n1\n0\n0\n0\n0\n0\n0\n' > "$T/game"
+  run watch_sim quit
+  grep -qx stop "$T/actions"
+  # Wine이 통째로 꺼졌으면 바로 끝나요
+  rm -f "$T"/n.* "$T/actions" "$AZUR_HOME/.play-open"; touch "$T/wine_off"
+  run watch_sim quit
+  [ "$(cat "$T/n.game")" -le 1 ]
+}
+
+@test "게임 감시 번호 파일: 번호가 다른 프로세스에 다시 쓰여도 감시가 켜지고, 지난 감시는 새 파일을 지우지 않아요" {
+  mkdir -p "$AZUR_HOME"
+  sleep 30 & local other=$!
+  # 예전 모양(pid만)인데 그 번호가 bash가 아닌 프로세스예요 → 죽은 감시로 봐요
+  echo "$other" > "$AZUR_HOME/.game-watcher.pid"
+  run lib watcher_alive; [ "$status" -ne 0 ]
+  # 새 모양인데 시작 시각이 달라요 (번호를 다른 프로세스가 다시 씀) → 죽은 감시
+  echo "$other tok Mon_Jan_1_00:00:00_2001" > "$AZUR_HOME/.game-watcher.pid"
+  run lib watcher_alive; [ "$status" -ne 0 ]
+  # 시작 시각까지 같으면 산 감시
+  echo "$other tok $(LC_ALL=C TZ=UTC ps -o lstart= -p "$other" | tr -s ' ' '_')" > "$AZUR_HOME/.game-watcher.pid"
+  run lib watcher_alive; [ "$status" -eq 0 ]
+  # 끝나는 감시는 자기 표가 적힌 파일만 지워요
+  AZUR_WATCH_TOKEN=old run lib watch_release
+  [ -e "$AZUR_HOME/.game-watcher.pid" ]
+  AZUR_WATCH_TOKEN=tok run lib watch_release
+  [ ! -e "$AZUR_HOME/.game-watcher.pid" ]
+  kill "$other" 2>/dev/null || true
+  # 감시를 새로 띄우면 번호, 표, 시작 시각을 적어요
+  run lib eval 'game_watch_loop() { exec sleep 5; }; start_game_watcher; read -r p t s < "$GAME_WATCH_PID"; [ -n "$t" ] && [ -n "$s" ] && watcher_alive && kill "$p"'
+  [ "$status" -eq 0 ]
+}
+
+@test "게임 감시: 감시 도중 Wine이 새로 켜지면 지난 판을 정리하고 새 Wine을 처음부터 봐요" {
+  local T="$TMP/sim"; mkdir -p "$T"
+  # 1~3번째: 첫 Wine에서 게임이 돌다가, 4번째부터 새 wineserver(번호 2)에서 넥슨 플러그만 떠요 → Wine 끄기를 새 세션에 하지 않아요
+  printf '1\n1\n1\n1\n1\n1\n1\n0\n0\n0\n0\n0\n' > "$T/plug"
+  printf '1\n1\n1\n0\n0\n0\n0\n0\n0\n0\n0\n0\n' > "$T/game"
+  printf '1\n1\n1\n2\n2\n2\n2\n2\n2\n2\n2\n2\n' > "$T/ws"
+  run watch_sim quit
+  [ "$status" -eq 0 ]
+  ! grep -qx stop "$T/actions"
+  grep -q '^note ' "$T/actions"
+}
+
+@test "게임 감시: 게임 중에 다시 띄운 감시는 열린 판을 이어받아요 (한 판을 둘로 나누지 않아요)" {
+  local T="$TMP/sim"; mkdir -p "$T" "$AZUR_HOME"
+  local s0=$(( $(date +%s) - 600 ))
+  echo "$s0" > "$AZUR_HOME/.play-open"
+  # 처음 확인(이어받을지 보기)부터 게임이 돌고 있어요
+  printf '1\n1\n1\n1\n1\n1\n' > "$T/plug"; printf '1\n1\n1\n0\n0\n0\n' > "$T/game"
+  run watch_sim restore
+  grep -qx "note $s0" "$T/actions"   # 판의 시작은 처음 연 때 그대로예요
+}
+
+@test "watch_heal: 감시가 없으면 런처 밖에서 감시를 다시 띄우되, 15초에 한 번까지만 해요" {
+  mkdir -p "$AZUR_HOME"
+  printf '#!/bin/bash\necho "$@" >> "%s/started"\n' "$TMP" > "$TMP/fake-azurctl"; chmod +x "$TMP/fake-azurctl"
+  # bash -c 의 마지막 인자가 $0이에요: watch_heal은 "$SCRIPT_DIR/$(basename "$0")" watch-start 를 띄워요
+  heal() { AZ="$AZ" TMP="$TMP" A="$1" bash -c 'AZUR_LIB_ONLY=1 source "$AZ"; AZUR_LIB_ONLY=0; SCRIPT_DIR="$TMP"
+    watcher_alive() { [ "$A" = alive ]; }; watch_heal; watch_heal; wait' fake-azurctl; sleep 0.3; }
+  heal dead
+  [ "$(cat "$TMP/started")" = watch-start ]       # 두 번 불러도 한 번만
+  touch -t 200101010000 "$AZUR_HOME/.watch-heal"  # 15초가 지났어요
+  heal dead
+  [ "$(grep -c watch-start "$TMP/started")" = 2 ]
+  touch -t 200101010000 "$AZUR_HOME/.watch-heal"
+  heal alive                                       # 감시가 살아 있으면 띄우지 않아요
+  [ "$(grep -c watch-start "$TMP/started")" = 2 ]
+  # 함수만 불러왔을 때(테스트)는 아무것도 띄우지 않아요
+  run lib watch_heal; [ "$status" -eq 0 ]
+}

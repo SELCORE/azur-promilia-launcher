@@ -609,12 +609,75 @@ hang_diagnose() { # <게임 pid> [이유]  진단 파일 경로를 출력해요
   keep_recent hang "$HANG_KEEP"
   echo "$f"
 }
-start_game_watcher() {
-  local old; old="$(cat "$GAME_WATCH_PID" 2>/dev/null)" || true
-  [ -n "$old" ] && kill -0 "$old" 2>/dev/null && return 0
-  ( trap '' HUP; game_watch_loop ) </dev/null >/dev/null 2>&1 &
-  echo $! > "$GAME_WATCH_PID"
+# 감시 번호 파일: "<pid> <표> <시작 시각>". 예전에는 pid만 적어서, 감시가 정리 없이 끝난 뒤(재부팅, 로그아웃, 강제 종료)
+# 그 번호를 다른 프로세스가 쓰게 되면 감시가 영영 안 켜졌고 "게임이 끝나면"도 안 먹었어요 (0.6.6.2까지).
+# 이제 시작 시각까지 같아야 살아 있는 감시로 봐요. 표는 감시가 자기 파일만 지우게 하려고 둬요 (watch_release).
+# 시작 시각은 언어와 시간대를 고정해서 읽어요 (한국어 맥에서는 "2026년 12월 ..."처럼 나와서, 앱과 launchd 작업의 환경이 다르면
+# 같은 감시도 다른 프로세스로 보여요).
+watch_started_at() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_'; }
+watch_file() { # 번호 파일의 "<pid> <표> <시작 시각>"을 출력해요 (없으면 아무것도 안 해요. 없는 파일을 < 로 읽으면 오류 문구가 나와요)
+  [ -f "$GAME_WATCH_PID" ] && cat "$GAME_WATCH_PID" 2>/dev/null; return 0
 }
+watcher_alive() { # 번호 파일의 감시가 아직 돌면 0
+  local pid="" tok="" st=""
+  read -r pid tok st <<<"$(watch_file)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  if [ -n "$st" ]; then [ "$(watch_started_at "$pid")" = "$st" ]
+  else case "$(ps -o comm= -p "$pid" 2>/dev/null)" in *bash) return 0 ;; *) return 1 ;; esac; fi   # 예전 모양 (pid만): 감시는 bash예요
+}
+# 감시를 띄우는 곳이 여럿이에요 (넥슨 플러그를 켤 때, watch_heal). 동시에 와도 하나만 띄우게 잠가요.
+# 꺼진 프로세스가 남긴 잠금(10초 넘게 그대로)은 치워요.
+watch_lock() {
+  local tries=0
+  until mkdir "$GAME_WATCH_PID.lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 40 ] || [ $(( $(date +%s) - $(stat -f %m "$GAME_WATCH_PID.lock" 2>/dev/null || date +%s) )) -gt 10 ]; then
+      rmdir "$GAME_WATCH_PID.lock" 2>/dev/null || true; tries=0
+    fi
+    sleep 0.25
+  done
+}
+start_game_watcher() {
+  mkdir -p "$APP_HOME" 2>/dev/null || true
+  watch_lock
+  if watcher_alive; then rmdir "$GAME_WATCH_PID.lock" 2>/dev/null; return 0; fi
+  local tok p; tok="$$.$RANDOM.$(date +%s)"
+  ( trap '' HUP; AZUR_WATCH_TOKEN="$tok" game_watch_loop ) </dev/null >/dev/null 2>&1 &
+  p=$!
+  echo "$p $tok $(watch_started_at "$p")" > "$GAME_WATCH_PID.tmp" && mv -f "$GAME_WATCH_PID.tmp" "$GAME_WATCH_PID"
+  rmdir "$GAME_WATCH_PID.lock" 2>/dev/null
+  return 0
+}
+watch_release() { # 감시가 끝날 때: 번호 파일이 아직 이 감시 것이면 지워요 (그사이 새 감시가 적었으면 그대로 둬요)
+  local pid="" tok=""
+  read -r pid tok _ <<<"$(watch_file)"
+  [ -n "$pid" ] || return 0
+  if [ -z "$tok" ] || [ "$tok" = "${AZUR_WATCH_TOKEN:-}" ]; then rm -f "$GAME_WATCH_PID"; fi
+  return 0
+}
+watch_stop() { # 감시를 끝내고 번호 파일을 지워요 (안전하게 켜기처럼 새 감시가 꼭 필요할 때)
+  local pid=""
+  read -r pid _ <<<"$(watch_file)"
+  if watcher_alive; then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$GAME_WATCH_PID"
+}
+# 넥슨 플러그나 게임이 도는데 감시가 없으면 다시 띄워요. 감시는 런처가 넥슨 플러그를 켤 때만 시작되는데, 넥슨 플러그가 스스로
+# 다시 켜지거나 Wine 안에서 켜지면(넥슨 링크, NGM) 감시 없이 돌아서 "게임이 끝나면"이 안 먹었어요. 상태 확인(live)이 불러요.
+# live는 앱 안에서 돌아서 감시를 바로 띄우면 앱을 끌 때 같이 죽어요. 그래서 넥슨 플러그처럼 런처 밖(launchd)에서 띄우는
+# watch-start 명령으로 넘겨요. 15초에 한 번까지만 해요 (live는 몇 초마다, 앱과 메뉴 막대가 따로 불러요).
+WATCH_HEAL="$APP_HOME/.watch-heal"
+watch_heal() {
+  [ "${AZUR_LIB_ONLY:-0}" = 1 ] && return 0   # 테스트처럼 함수만 불러왔을 때는 명령을 띄우지 않아요
+  watcher_alive && return 0
+  [ -f "$WATCH_HEAL" ] && [ $(( $(date +%s) - $(stat -f %m "$WATCH_HEAL" 2>/dev/null || echo 0) )) -lt 15 ] && return 0
+  # 동시에 불린 live 둘이 함께 띄우지 않게: 잠금 디렉터리를 먼저 만든 쪽만 띄워요
+  mkdir "$WATCH_HEAL.lock" 2>/dev/null || { [ $(( $(date +%s) - $(stat -f %m "$WATCH_HEAL.lock" 2>/dev/null || echo 0) )) -gt 15 ] && rmdir "$WATCH_HEAL.lock" 2>/dev/null; return 0; }
+  touch "$WATCH_HEAL" 2>/dev/null
+  rmdir "$WATCH_HEAL.lock" 2>/dev/null
+  ( "$SCRIPT_DIR/$(basename "$0")" watch-start ) </dev/null >/dev/null 2>&1 &
+  return 0
+}
+cmd_watch_start() { need_prefix; start_game_watcher; }
 stall_snapshot() { # <게임 pid>  명령줄(로그인 토큰)은 읽지 않고 숫자만 남겨요
   local g="$1" cpu thr mtl ws
   cpu="$(ps -o %cpu= -p "$g" 2>/dev/null | tr -d ' ')"

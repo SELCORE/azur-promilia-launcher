@@ -1190,9 +1190,7 @@ cmd_play() {
     # 정해지니 켜져 있으면 끄고 새로 켜요. 지난 감시도 끝내요 (새 넥슨 플러그를 지난 판의 상태로 보지 않게).
     export AZUR_SAFE=1
     if [ "$(cmd_running)" != no ]; then cmd_stop >/dev/null 2>&1 || true; fi
-    local old; old="$(cat "$GAME_WATCH_PID" 2>/dev/null)" || true
-    if [ -n "$old" ]; then kill "$old" 2>/dev/null || true; fi
-    rm -f "$GAME_WATCH_PID"
+    watch_stop
   fi
   # 게임 감시가 넥슨 플러그를 바로 최소화해서, 런처에서 게임으로 곧장 넘어가요. 정해진 시간 안에 게임이 안 켜지면
   # (로그인이 필요하거나 점검 중) 넥슨 플러그를 다시 띄워요. 처음 켤 때는 Wine과 넥슨 플러그가 뜨고 로그인하는 데
@@ -1750,6 +1748,7 @@ cmd_live() { # 앱과 메뉴 막대가 쓰는 한 줄 상태
   fi
   read -r trouble twhat risky tat <<<"$(launch_trouble 2>/dev/null)" || true
   if [ -f "$SAFE_SESSION" ] && [ "$plug" = yes ]; then safe=yes; read -r _ safe_engine < "$SAFE_SESSION" 2>/dev/null || true; fi
+  if [ "$plug" = yes ] || [ "$game" = yes ]; then watch_heal; fi   # 감시 없이 도는 넥슨 플러그나 게임 (watch_heal)
   echo "running=$(cmd_running) plug=$plug game=$game game_cpu=${gcpu:-0} game_mem=${gmem:-0} battery=$(on_battery && echo yes || echo no) stage=$stage play_age=$age hang=$hang first=$first shaders=$shaders semoff=$semoff vprotoff=$vprotoff crash=${crash:-none} crash_exe=${crash_exe:-none} trouble=${trouble:-none} trouble_what=${twhat:-none} risky=${risky:-none} trouble_at=${tat:-0} safe=$safe safe_engine=${safe_engine:-none} testoff=$testoff"
 }
 
@@ -2096,7 +2095,7 @@ env = {"AZUR_DETACHED": "1", "AZUR_RC_FILE": rcf, "PATH": os.environ.get("PATH")
 for k in ("TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "WINEDEBUG", "DXMT_LOG_LEVEL", "DXMT_PACING_LOG", "DXMT_MIN_FRAME_LATENCY", "AZUR_APP_VERSION",
           "WINE_COREAUDIO_FOLLOW_DEFAULT", "WINE_AZUR_SEMAPHORE_REUSE", "WINENCPU", "AZUR_DISPLAY_HZ", "AZUR_DISPLAY_SCALE",
           "WINE_AZUR_HID_MAX_HZ", "WINE_AZUR_STATS", "WINE_AZUR_VPROT_FAST", "DXMT_STAGING_CAP_MB", "DXMT_HIDDEN_FPS", "DXMT_INIT_GUARD",
-          "WINE_AZUR_QPC_USER", "AZUR_NO_ENGINE_DEFAULTS"):
+          "WINE_AZUR_QPC_USER", "AZUR_NO_ENGINE_DEFAULTS", "AZUR_HOME"):
     if os.environ.get(k):
         env[k] = os.environ[k]
 with open(plist, "wb") as f:
@@ -2136,14 +2135,14 @@ if [ -n "${AZUR_RC_FILE:-}" ]; then
   trap 'echo $? > "$AZUR_RC_FILE"' EXIT
 elif [ -z "${AZUR_DETACHED:-}" ] && [ "${AZUR_NO_DETACH:-0}" != 1 ]; then
   case "$sub" in
-    plug|play|open-url|game-direct|winecfg)
+    plug|play|open-url|game-direct|winecfg|watch-start)
       rc=0; run_detached "$sub" "$@" || rc=$?
       [ "$rc" != 125 ] && exit "$rc"
       warn "launchd 작업으로 실행하지 못해서 바로 실행해요 (런처를 끄면 게임도 멈출 수 있어요)." ;;
   esac
 fi
 case "$sub" in
-  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|self-rollback|cleanup|force-quit|show-plug|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import|versions|crash-seen|frames)
+  setup|install-runtime|init-prefix|install-webview2|install-plug|install-ngm|configure|link-game|import-crossover|plug|game-direct|stop|status|status-code|detect-sources|winecfg|settings|get|set|running|install-fonts|install-mono|download-status|report|uninstall|apply-settings|open-url|minimize-plug|play|live|playtime|verify-runtime|repair-runtime|self-update|self-rollback|cleanup|force-quit|show-plug|check-files|recommend|wine-terminal|home-info|move-home|setup-plan|engine|engine-plan|gptk-import|versions|crash-seen|frames|watch-start)
     "cmd_${sub//-/_}" "$@" ;;
   *) sed -n '2,25p' "$0"; exit 1 ;;
 esac
