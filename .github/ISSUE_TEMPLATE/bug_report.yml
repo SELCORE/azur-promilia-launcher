@@ -38,6 +38,22 @@ body:
         - 그 밖에
     validations:
       required: true
+  - type: input
+    id: mac
+    attributes:
+      label: 맥과 macOS
+      description: 런처의 "문제 보고"로 열면 채워져 있어요. 직접 적을 때는 Apple 메뉴 → 이 Mac에 관하여를 봐 주세요.
+      placeholder: 예) MacBook Air / Apple M2 / 메모리 8GB / macOS 27.2.1
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 런처 버전과 엔진
+      description: 런처 설정 화면 아래쪽과 설정 → 엔진에 있어요.
+      placeholder: 예) 런처 0.6.6.3 / 엔진 default
+    validations:
+      required: true
   - type: textarea
     id: report
     attributes:

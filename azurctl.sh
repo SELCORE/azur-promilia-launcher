@@ -1865,6 +1865,13 @@ redact() {
          -e 's/([A-Za-z]:\\[Uu]sers\\)[^\\ "]+/\1*/g' \
          -e 's/(user_sn|UID|uid)([":= ]+)[0-9]{5,}/\1\2[가림]/g'
 }
+# 보고를 중간부터 잘라 붙여도(이슈 #12) 사양이 남게 맨 끝에 한 줄로 다시 적어요. 앱은 이 줄을 늘 넣어요.
+SYSREPORT_DAYS=14   # 제보하고 답을 주고받는 동안 빠지지 않게 2주 것을 넣어요
+report_spec_line() {
+  local s="" k
+  for k in engine hdr upscale retina fps sem_reuse avx2 cpu_limit vprot_fast frame_log; do s="$s $k=$(setting "$k")"; done
+  echo "사양 요약: 런처 ${AZUR_APP_VERSION:-알 수 없음} · macOS $(sw_vers -productVersion) · $(sysctl -n hw.model) / $(sysctl -n machdep.cpu.brand_string) / $(( $(sysctl -n hw.memsize) / 1073741824 ))GB · 런타임 $(cat "$WINE_DIR/.azur-runtime" 2>/dev/null || echo 없음) · 엔진 $(engine_label) ·$s"
+}
 cmd_report() {
   {
     set +e +o pipefail   # 보고서는 일부 항목이 비어도 끝까지 만들어요 (이 블록은 파이프라인이라 따로 실행돼요)
@@ -1892,7 +1899,7 @@ cmd_report() {
     echo; echo "#### 넥슨·게임 버전"; echo '```'; component_versions
     echo "-- 바뀐 기록 (마지막 5줄)"; tail -5 "$VERSIONS_LOG" 2>/dev/null; echo '```'
     # 맥 화면 전체가 멈춘 경우: WindowServer 강제 종료, 커널 패닉, GPU 복구 (종류, 시각, 까닭만)
-    echo; echo "#### 시스템 멈춤 기록 (최근 7일)"; echo '```'; system_reports 7; echo '```'
+    echo; echo "#### 시스템 멈춤 기록 (최근 ${SYSREPORT_DAYS}일)"; echo '```'; system_reports "$SYSREPORT_DAYS"; echo '```'
     if [ -s "$CRASH_TXT" ]; then
       echo; echo "#### 최근 충돌 (Wine 디버거: 프로그램, 예외, 위치. 마지막 3개)"; echo '```'
       crash_read summary 0 | tail -3; echo '```'
@@ -1917,6 +1924,7 @@ cmd_report() {
       grep -E 'Exception|\[Error\]|error|Crash' "$pl" | tail -25 | cut -c1-240 || true
       echo '```'
     fi
+    echo; report_spec_line
   } | redact
 }
 

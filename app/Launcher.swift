@@ -1497,7 +1497,10 @@ final class LauncherModel: ObservableObject {
             }
         }
         for l in text.components(separatedBy: "\n") {
-            if l.hasPrefix("#### ") { push(); title = String(l.dropFirst(5)); lines = [l] } else { lines.append(l) }
+            if l.hasPrefix("#### ") { push(); title = String(l.dropFirst(5)); lines = [l] }
+            // 맨 끝의 사양 요약은 제목 없는 부분으로 따로 둬서, 앞 부분을 빼도 늘 들어가요
+            else if l.hasPrefix("사양 요약:") { push(); title = ""; lines = [l] }
+            else { lines.append(l) }
         }
         push()
         return out
@@ -1528,6 +1531,28 @@ final class LauncherModel: ObservableObject {
         reportText = Self.reportJoin(reportSections)
     }
 
+    /// 이슈 양식을 열면서 "맥과 macOS", "런처 버전과 엔진" 칸을 미리 채워요 (보고를 잘라 붙여도 사양이 남게, 이슈 #12).
+    static func reportIssueURL(repo: String, appVersion: String, engine: String) -> URL? {
+        func sys(_ name: String) -> String {
+            var size = 0
+            guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+            var buf = [CChar](repeating: 0, count: size)
+            guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "" }
+            return String(cString: buf)
+        }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let mac = "\(sys("hw.model")) / \(sys("machdep.cpu.brand_string")) / 메모리 \(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)GB / macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+        var c = URLComponents(string: "https://github.com/\(repo)/issues/new")
+        c?.queryItems = [
+            URLQueryItem(name: "template", value: "bug_report.yml"),
+            URLQueryItem(name: "mac", value: mac),
+            URLQueryItem(name: "version", value: "런처 \(appVersion) / 엔진 \(engine)"),
+        ]
+        let query = c?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")   // GitHub은 +를 빈칸으로 읽어요
+        c?.percentEncodedQuery = query
+        return c?.url
+    }
+
     /// 미리 보기의 "복사하고 양식 열기": 보이는 글 그대로 복사하고 logs/report.md에도 남겨요.
     func sendReport() {
         let out = reportText
@@ -1536,7 +1561,7 @@ final class LauncherModel: ObservableObject {
         try? out.write(to: file, atomically: true, encoding: .utf8)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(out, forType: .string)
-        if let url = URL(string: "https://github.com/\(repo)/issues/new?template=bug_report.yml") {
+        if let url = Self.reportIssueURL(repo: repo, appVersion: appVersion, engine: engineInstalled) {
             NSWorkspace.shared.open(url)
         }
         showReport = false

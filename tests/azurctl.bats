@@ -1902,6 +1902,10 @@ PY
   [[ "$output" == *"#### 최근 실행"*"충돌  30초  page fault"* ]] || false
   [[ "$output" == *"#### 넥슨·게임 버전"*"plug=없음"* ]] || false
   [[ "$output" == *"#### 최근 충돌"*"NGM.exe"* ]] || false
+  # 맨 끝 줄은 사양 요약이에요 (보고를 중간부터 잘라 붙여도 남게)
+  last="$(printf '%s\n' "$output" | tail -1)"
+  [[ "$last" == "사양 요약: 런처 "*" · macOS "*"GB · 런타임 "*" · 엔진 "*" engine=default hdr=0 "*"frame_log=0" ]] || false
+  [[ "$output" == *"#### 시스템 멈춤 기록 (최근 14일)"* ]] || false
 }
 
 # ---- 시스템 멈춤 기록 (system_reports) ----
@@ -2039,7 +2043,7 @@ PY
   f="$(ls "$TMP"/sys/*.ips)"; printf 'not json{' > "$f"
   run "$AZ" report
   [ "$status" -eq 0 ]
-  [[ "$output" == *"#### 시스템 멈춤 기록 (최근 7일)"$'\n```\n(읽지 못한 보고서 1개)\n```'* ]] || false
+  [[ "$output" == *"#### 시스템 멈춤 기록 (최근 14일)"$'\n```\n(읽지 못한 보고서 1개)\n```'* ]] || false
   [ "$(id -u)" = 0 ] && return 0
   chmod 000 "$f"
   run lib system_reports 7
